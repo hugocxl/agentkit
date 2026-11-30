@@ -281,6 +281,7 @@ final class AgentPaneView: ThemedView {
             panel.translatesAutoresizingMaskIntoConstraints = true
             panelDocument.addSubview(panel)
         }
+        questions.onResize = { [weak self] duration in self?.resizePanels(duration: duration) }
         taskProgressLine.onPress = { [weak self] in
             guard let self, let id = self.taskProgress.target else { return }
             self.reveal(.item(id))
@@ -387,13 +388,16 @@ final class AgentPaneView: ThemedView {
         }
         let activityHeight: CGFloat = activity.isHidden ? 0 : AgentPanelMetrics.compactHeight
         let panelBudget = max(0, top - activityHeight - 64)
-        let questionHeight = questions.isHidden ? 0 : min(questions.preferredHeight(for: width), max(160, panelBudget))
-        let panels: [(NSView, CGFloat)] = [
+        let otherPanels: [(NSView, CGFloat)] = [
             (taskProgressLine, taskProgressLine.isHidden ? 0 : AgentPanelMetrics.compactHeight),
             (subagents, subagents.isHidden ? 0 : subagents.preferredHeight),
-            (promptQueue, promptQueue.isHidden ? 0 : promptQueue.preferredHeight),
-            (questions, questionHeight)
+            (promptQueue, promptQueue.isHidden ? 0 : promptQueue.preferredHeight)
         ]
+        // The questions take the room the cards above them leave, so their footer with
+        // Submit and Cancel stays on screen and the questions scroll inside their card.
+        let otherHeight = otherPanels.reduce(CGFloat(0)) { $1.1 > 0 ? $0 + $1.1 + gap : $0 }
+        let questionHeight = questions.isHidden ? 0 : min(questions.preferredHeight(for: width), max(160, panelBudget - otherHeight))
+        let panels = otherPanels + [(questions as NSView, questionHeight)]
         var panelY: CGFloat = 0
         for (panel, height) in panels {
             guard height > 0 else { panel.frame = .zero; continue }
@@ -428,6 +432,29 @@ final class AgentPaneView: ThemedView {
                                    width: suggestionWidth, height: composerCard.frame.minY + AgentComposerSuggestionsView.tuck - suggestionTop)
         lastViewportWidth = bounds.width
         super.layout()
+    }
+
+    /// Lays the pane out again after the questions changed height. With a duration, only
+    /// the floating cards move from their old frames to their new ones, so the transcript
+    /// never animates.
+    private func resizePanels(duration: TimeInterval) {
+        let cards: [NSView] = [panelScroll, panelDocument, subagents, promptQueue, questions, taskProgressLine, activity, endButton]
+        let before = cards.map(\.frame)
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+        let after = cards.map(\.frame)
+        guard duration > 0, window != nil, before != after else { return }
+        for (card, frame) in zip(cards, before) { card.frame = frame }
+        questions.needsLayout = true
+        questions.layoutSubtreeIfNeeded()
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = duration
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.8, 0.2, 1)
+            context.allowsImplicitAnimation = true
+            for (card, frame) in zip(cards, after) { card.frame = frame }
+            questions.needsLayout = true
+            questions.layoutSubtreeIfNeeded()
+        }
     }
 
     private static let controlSize = AgentComposerMetrics.controlHeight

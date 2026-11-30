@@ -66,6 +66,45 @@ final class AgentInteractionTests: XCTestCase {
         XCTAssertEqual(sent?["secret"], ["memory-only"])
     }
 
+    /// The form shows one question at a time: Next needs a required answer, Back returns,
+    /// and only the last step submits.
+    func testQuestionFormStepsThroughOneQuestionAtATime() throws {
+        let form = AgentQuestionnaire(questions: [
+            .init(id: "first", title: "First question", options: [.init(label: "One")]),
+            .init(id: "second", title: "Second question", required: false),
+        ])
+        let item = AgentChatItem(id: "form", kind: .approval, text: "Questions", isComplete: false, questionnaire: form)
+        let view = AgentQuestionView(frame: NSRect(x: 0, y: 0, width: 360, height: 400))
+        view.update(item, enabled: true)
+        var sent: [String: [String]]?
+        view.onAnswer = { _, answers, _ in sent = answers }
+        func shows(_ title: String) -> Bool {
+            view.layoutSubtreeIfNeeded()
+            return descendants(view).compactMap { $0 as? NSTextField }.contains { $0.stringValue == title && !$0.isHiddenOrHasHiddenAncestor }
+        }
+        let pills = descendants(view).compactMap { $0 as? PillButton }
+        let primary = try XCTUnwrap(pills.first { $0.title == "Next" })
+        let back = try XCTUnwrap(pills.first { $0.title == "Back" })
+        let one = try XCTUnwrap(descendants(view).compactMap { $0 as? NSButton }.first { $0.title == "One" })
+        XCTAssertTrue(shows("First question"))
+        XCTAssertFalse(shows("Second question"))
+        XCTAssertTrue(back.isHidden)
+        primary.onPress?()
+        XCTAssertTrue(shows("First question"), "A required question needs its answer before Next")
+        one.performClick(nil)
+        primary.onPress?()
+        XCTAssertTrue(shows("Second question"))
+        XCTAssertFalse(shows("First question"))
+        XCTAssertEqual(primary.title, "Submit answers")
+        XCTAssertNil(sent, "Moving to the last step never submits")
+        back.onPress?()
+        XCTAssertTrue(shows("First question"))
+        XCTAssertEqual(one.state, .on, "Going back keeps the answer")
+        XCTAssertTrue(view.submitAnswers())
+        XCTAssertTrue(view.submitAnswers())
+        XCTAssertEqual(sent?["first"], ["One"])
+    }
+
     func testQueueAndFormFitNarrowPanelAndRenderFixtures() throws {
         let surface = AgentPaneView(frame: NSRect(x: 0, y: 0, width: 360, height: 820))
         let window = NSWindow(contentRect: surface.frame, styleMask: [.borderless], backing: .buffered, defer: false)
@@ -73,7 +112,10 @@ final class AgentInteractionTests: XCTestCase {
         window.contentView = surface
         defer { window.contentView = nil; window.close() }
         let prompt = AgentPrompt(text: "Can you improve the subscribe button and preserve all of these attachments?", model: nil, effort: nil, provider: .codex, planMode: false)
-        let form = AgentQuestionnaire(questions: [.init(id: "design", title: "Which design should we use for the subscription button?", options: [.init(label: "Compact", description: "Keep the existing layout and reduce visual weight."), .init(label: "Prominent", description: "Make the action stand out.")])])
+        let form = AgentQuestionnaire(questions: [
+            .init(id: "design", title: "Which design should we use for the subscription button?", options: [.init(label: "Compact (Recommended)", description: "Keep the existing layout and reduce visual weight."), .init(label: "Prominent", description: "Make the action stand out.")], header: "Button"),
+            .init(id: "extras", title: "Which extras should ship with it?", options: [.init(label: "Price hint"), .init(label: "Trial badge")], multiple: true, required: false),
+        ])
         let item = AgentChatItem(id: "q", kind: .approval, text: "Questions for you", isComplete: false, questionnaire: form)
         var snapshot = AgentChatSnapshot(session: SessionId(), project: ProjectId(), provider: .codex)
         snapshot.items = [item]; snapshot.planMode = true; snapshot.status = .waiting

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.12.0 - 2026-11-30
+
+### Added
+
+- A question form that shows one question at a time as option cards, which ACP agents such as Antigravity can now use.
+
 ## 1.11.0 - 2026-11-30
 
 ### Added

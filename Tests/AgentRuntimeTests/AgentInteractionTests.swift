@@ -39,6 +39,20 @@ final class AgentInteractionTests: XCTestCase {
         XCTAssertEqual(mode?.intValue, 0o600)
     }
 
+    /// A header the form can't show is dropped; it never rejects the provider's questions.
+    func testQuestionHeaderIsKeptOrDroppedWithoutFailingTheForm() throws {
+        let form = try AgentQuestionParser.parse(["questions": [
+            ["question": "Which auth?", "header": " Auth method ", "options": [["label": "OAuth"]]],
+            ["question": "Blank header?", "header": "   "],
+            ["question": "Long header?", "header": String(repeating: "x", count: 300)],
+            ["question": "No header?"],
+        ]], claude: true)
+        XCTAssertEqual(form.questions.map(\.header), ["Auth method", nil, nil, nil])
+        // Transcripts that predate headers still read the form.
+        let legacy = try JSONDecoder().decode(AgentQuestionnaire.self, from: Data(#"{"questions":[{"id":"a","title":"T","options":[],"multiple":false,"secret":false,"required":true}]}"#.utf8))
+        XCTAssertNil(legacy.questions.first?.header)
+    }
+
     func testQuestionValidationRejectsMissingRequiredUnknownAndDuplicateQuestions() throws {
         let form = AgentQuestionnaire(questions: [.init(id: "choice", title: "Choose", options: [.init(label: "A")]), .init(id: "note", title: "Anything else?", required: false)])
         XCTAssertNoThrow(try form.validate(answers: ["choice": ["Custom answer"]], cancelled: false))

@@ -122,7 +122,10 @@ final class AgentRefinementTests: XCTestCase {
         form.onAnswer = { _, _, _ in submitted = true }
         form.layoutSubtreeIfNeeded()
         let buttons = descendants(form).compactMap { $0 as? NSButton }
-        try XCTUnwrap(buttons.first { $0.title == "Submit answers" }).performClick(nil)
+        let primary = try XCTUnwrap(buttons.first { $0.title == "Next" })
+        primary.performClick(nil)
+        XCTAssertEqual(primary.title, "Submit answers", "An optional question lets Next move on unanswered")
+        primary.performClick(nil)
         XCTAssertFalse(submitted)
         XCTAssertTrue(window.firstResponder === buttons.first { $0.title == "Required choice" })
     }

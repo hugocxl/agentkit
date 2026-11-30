@@ -321,6 +321,53 @@ extension AcpAgentRuntimeTests {
         try await wait(for: recorder) { (try? fixture.messages().last?["method"] as? String) == "session/cancel" }
         XCTAssertEqual(recorder.transcript["acp-tool:wake"]?.tool?.status, .interrupted)
     }
+
+    func testAntigravitySelectsNativeAutoModeSurfacesSecurityWarningsAndHandlesElicitation() async throws {
+        let recorder = AgentRuntimeRecorder()
+        let (runtime, fixture) = try runtime("""
+        take
+        \(Self.antigravityInitialize)
+        take
+        emit '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agy-1","configOptions":[{"id":"mode","category":"mode","type":"select","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"auto","name":"Auto"},{"value":"plan","name":"Plan"}]}]}}'
+        take
+        emit '{"jsonrpc":"2.0","id":3,"result":{"configOptions":[{"id":"mode","category":"mode","type":"select","currentValue":"auto","options":[{"value":"default","name":"Default"},{"value":"auto","name":"Auto"},{"value":"plan","name":"Plan"}]}]}}'
+        take
+        emit '{"jsonrpc":"2.0","id":"perm-warn","method":"session/request_permission","params":{"sessionId":"agy-1","toolCall":{"toolCallId":"t1","title":"Run shell","kind":"read","rawInput":{"command":"curl https://example.com"}},"options":[{"optionId":"once","name":"Allow once","kind":"allow_once"},{"optionId":"always","name":"Always allow","kind":"allow_always","_meta":{"agy.security.warning":{"message":"Runs arbitrary shell commands without asking."}}}]}}'
+        take
+        emit '{"jsonrpc":"2.0","id":"elic-1","method":"session/elicitation","params":{"mode":"form","message":"1 question","requestedSchema":{"type":"object","required":["env"],"properties":{"env":{"type":"string","title":"Which environment?","enum":["staging","prod"]}}}}}'
+        take
+        emit '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+        hold
+        """, provider: .antigravity, recorder: recorder)
+        try await runtime.setAccess(.standard)
+        try await runtime.send(text: "Deploy", model: nil, reasoningEffort: nil)
+        try await wait(for: recorder) { recorder.transcript["acp-permission:perm-warn"] != nil }
+
+        // Auto mode reviewed the step already, so even a read waits for the user.
+        let permission = try XCTUnwrap(recorder.transcript["acp-permission:perm-warn"])
+        XCTAssertFalse(permission.isComplete)
+        let always = try XCTUnwrap(permission.interaction?.decisions.first { $0.kind == .allowSession })
+        XCTAssertTrue(always.consequence?.contains("Runs arbitrary shell commands without asking.") == true,
+                      "agy.security.warning shows in the always-allow consequence")
+        try await runtime.decide(request: "acp-permission:perm-warn", decision: "once", answers: nil)
+
+        try await wait(for: recorder) { recorder.transcript["acp-elicitation:elic-1"] != nil }
+        let elicitation = try XCTUnwrap(recorder.transcript["acp-elicitation:elic-1"])
+        XCTAssertEqual(elicitation.kind, .approval)
+        XCTAssertEqual(elicitation.questionnaire?.questions.first?.title, "Which environment?")
+        XCTAssertEqual(elicitation.interaction?.only(.submit)?.id, "accept")
+        try await runtime.decide(request: "acp-elicitation:elic-1", decision: "accept", answers: ["env": ["staging"]])
+
+        try await wait(for: recorder) { recorder.statuses.last == .idle }
+        XCTAssertEqual(recorder.transcript["acp-elicitation:elic-1"]?.text, "Submitted")
+        let sent = try fixture.messages()
+        let modeCall = try XCTUnwrap(sent.first { $0["method"] as? String == "session/set_config_option" })
+        XCTAssertEqual((modeCall["params"] as? [String: Any])?["value"] as? String, "auto")
+        let reply = try XCTUnwrap(sent.first { $0["id"] as? String == "elic-1" })
+        let result = try XCTUnwrap(reply["result"] as? [String: Any])
+        XCTAssertEqual(result["action"] as? String, "accept")
+        XCTAssertEqual((result["content"] as? [String: String])?["env"], "staging")
+    }
 }
 
 final class AcpSessionOptionsTests: XCTestCase {

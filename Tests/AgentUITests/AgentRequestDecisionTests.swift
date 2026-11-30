@@ -112,7 +112,7 @@ final class AgentRequestDecisionTests: XCTestCase {
         let radios = descendants(view).compactMap { $0 as? NSButton }.filter { ["Small", "Large"].contains($0.title) }
         let checks = descendants(view).compactMap { $0 as? NSButton }.filter { ["ui", "api"].contains($0.title) }
         let fields = descendants(view).compactMap { $0 as? NSTextField }.filter(\.isEditable)
-        let planField = try XCTUnwrap(fields.first { !($0 is NSSecureTextField) && $0.placeholderString == "Or write your own answer" })
+        let planField = try XCTUnwrap(fields.first { !($0 is NSSecureTextField) && ($0.placeholderAttributedString?.string ?? $0.placeholderString) == "Or write your own answer" })
         let secret = try XCTUnwrap(fields.first { $0 is NSSecureTextField })
         func type(_ text: String, in field: NSTextField) {
             field.stringValue = text
@@ -139,7 +139,8 @@ final class AgentRequestDecisionTests: XCTestCase {
         XCTAssertEqual(view.savedAnswers["q"]?["token"], nil, "A secret stays out of drafts")
         var sent: [String: [String]]?
         view.onAnswer = { _, answers, _ in sent = answers }
-        XCTAssertTrue(view.submitAnswers())
+        // The shortcut moves through each step and submits on the last.
+        for _ in form.questions { XCTAssertTrue(view.submitAnswers()) }
         XCTAssertEqual(sent?["plan"], ["Small"])
         XCTAssertEqual(sent?["token"], ["hunter2"])
 
