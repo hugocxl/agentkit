@@ -141,6 +141,7 @@ final class AgentTranscriptDocument: ThemedView {
             }
         }
     }
+    var onReplyResponse: ((AgentChatItem) -> Void)?
     var onRevert: ((AgentTurnCheckpoint, [String]?) -> Void)?
     var onRetryCheckpoint: ((String) -> Void)?
     /// What holds the provider up, from the snapshot, for the working line.
@@ -745,6 +746,7 @@ final class AgentTranscriptDocument: ThemedView {
             if onOpenSubagent != nil { row.onOpenSubagent = { [weak self] id in self?.onOpenSubagent?(id) } }
             if onEditPrompt != nil, entry.kind == .message { row.onEditPrompt = { [weak self] item in self?.onEditPrompt?(item) } }
             if onForkPrompt != nil, entry.kind == .message { row.onForkPrompt = { [weak self] item in self?.onForkPrompt?(item) } }
+            if onReplyResponse != nil, entry.kind == .message { row.onReplyResponse = { [weak self] item in self?.onReplyResponse?(item) } }
             if onRevert != nil { row.onRevert = { [weak self] checkpoint, paths in self?.onRevert?(checkpoint, paths) } }
             if onRetryCheckpoint != nil { row.onRetryCheckpoint = { [weak self] turn in self?.onRetryCheckpoint?(turn) } }
             if onShowFullOutput != nil { row.onShowFullOutput = { [weak self] id in self?.onShowFullOutput?(id) } }

@@ -2525,6 +2525,7 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         surface.model.menu = menu
         surface.model.menuLogos = menuLogos
         surface.model.providerLogo = noProvider ? nil : selection.provider
+        surface.model.providerConfig = providerConfig(selection.providerKey, kind: selection.provider)
         surface.model.select(nil)
         surface.model.displayedTitle = noProvider ? "No Provider" : modelTitle(displayedSelection)
         surface.model.icon = selection.provider == .claude ? .sparkles : .cpu
@@ -2547,6 +2548,7 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         surface.effort.icon = .brain
         surface.effort.defaultValueTitle = selectedModelDescriptor?.defaultReasoningEffort?.title
         surface.effort.toolTip = "Reasoning effort for the next message"
+        surface.modelPicker.refresh()
     }
 
     func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {

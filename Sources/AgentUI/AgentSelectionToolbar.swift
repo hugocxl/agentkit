@@ -207,6 +207,26 @@ extension AgentPaneView: AgentTextSelectionHost {
         return citation
     }
 
+    /// Quotes the start of an assistant response into the composer as a reply and focuses it.
+    @discardableResult
+    func replyToResponse(_ item: AgentChatItem) -> Bool {
+        guard composer.isEditable, item.kind == .assistant,
+              let environment = citationEnvironmentId, let thread = citationThreadId else { return false }
+        // The rendered text, where citations are found again, rather than the Markdown source.
+        let source = transcript.messageRow(for: item.id)?.textMap.plainText ?? item.text
+        let text = source as NSString
+        var start = 0
+        while start < text.length, CharacterSet.whitespacesAndNewlines.contains(UnicodeScalar(text.character(at: start)) ?? " ") { start += 1 }
+        var length = min(text.length - start, 160)
+        guard length > 0 else { return false }
+        // Never end the quote inside a surrogate pair.
+        if length < text.length - start, (0xD800...0xDBFF).contains(text.character(at: start + length - 1)) { length -= 1 }
+        guard let citation = AgentConversationSelectionSelector.citation(in: source, range: NSRange(location: start, length: length),
+                                                                         environmentId: environment, threadId: thread, messageId: item.id),
+              citation.isValid else { return false }
+        return insertCitation(citation)
+    }
+
     private func canCite(_ selection: AgentTranscriptSelection) -> Bool {
         composer.isEditable && citation(for: selection) != nil
     }

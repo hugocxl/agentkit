@@ -39,6 +39,32 @@ final class AgentFileAttachmentTests: XCTestCase {
         XCTAssertEqual(bubble.frame.minY - cards[1].frame.maxY, 4)
     }
 
+    /// A card with its bytes drags out to Finder: it takes clicks over its preview, which
+    /// still preview, and the promised file holds the attachment under its own name.
+    func testAFetchableCardTakesClicksAndWritesItsPromisedFile() throws {
+        _ = NSApplication.shared
+        let card = AgentFileAttachmentCard(frame: NSRect(origin: .zero, size: AgentFileAttachmentCard.size))
+        card.update(files[1], theme: AgentTheme(systemIsDark: false))
+        card.layoutSubtreeIfNeeded()
+        let middle = NSPoint(x: 60, y: 26)
+        XCTAssertTrue(card.hitTest(middle) === card.preview, "Without bytes the preview button takes the click")
+        card.fetchData = { Data("# Notes".utf8) }
+        XCTAssertTrue(card.hitTest(middle) === card)
+        XCTAssertTrue(card.hitTest(NSPoint(x: card.download.frame.midX, y: card.download.frame.midY)) === card.download)
+
+        let provider = NSFilePromiseProvider(fileType: "net.daringfireball.markdown", delegate: card)
+        XCTAssertEqual(card.filePromiseProvider(provider, fileNameForType: "net.daringfireball.markdown"), "Implementation notes.md")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".md")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let written = expectation(description: "The promise is kept")
+        card.filePromiseProvider(provider, writePromiseTo: url) { error in
+            XCTAssertNil(error)
+            written.fulfill()
+        }
+        wait(for: [written], timeout: 5)
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "# Notes")
+    }
+
     func testFileSizeFormattingMatchesSourceIncludingRoundedUnitBoundary() {
         XCTAssertEqual(AgentFileAttachmentCard.formatBytes(0), "0 B")
         XCTAssertEqual(AgentFileAttachmentCard.formatBytes(1023), "1023 B")

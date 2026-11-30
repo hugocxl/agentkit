@@ -158,4 +158,26 @@ final class AgentDraftStashTests: XCTestCase {
         let preserved = try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasPrefix("index.json.unreadable-") }
         XCTAssertEqual(preserved.count, 1)
     }
+
+    /// Restoring with Replace swaps the composer's draft for the stashed one, so a full stash
+    /// still takes it; anything else added to a full stash is refused.
+    func testAFullStashStillSwapsTheDraftARestoreReplaces() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("st-" + UUID().uuidString.prefix(8))
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let store = AgentDraftStashStore(directory: directory)
+        for index in 0..<AgentDraftStashStore.maximumEntries {
+            try await store.add(AgentStashedDraft(text: "Draft \(index)"), attachments: [])
+        }
+        do { try await store.add(AgentStashedDraft(text: "One too many"), attachments: []); XCTFail("A full stash refuses more") } catch {
+            XCTAssertTrue(error.localizedDescription.contains("full"), error.localizedDescription)
+        }
+        let stashed = try await store.entries()
+        let restoring = try XCTUnwrap(stashed.first?.id)
+        try await store.add(AgentStashedDraft(text: "Current draft"), attachments: [], replacing: restoring)
+        try await store.remove(restoring)
+        let texts = try await store.entries().map(\.text)
+        XCTAssertEqual(texts.count, AgentDraftStashStore.maximumEntries)
+        XCTAssertEqual(texts.last, "Current draft")
+        XCTAssertFalse(texts.contains("Draft 0"))
+    }
 }

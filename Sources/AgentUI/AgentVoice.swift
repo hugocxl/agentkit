@@ -3,7 +3,9 @@ import AppKit
 import AVFoundation
 import Speech
 
-/// Audio is used only after an explicit click. Recognition never sends audio off the Mac.
+/// Audio is used only after an explicit click. Recognition never sends audio off the Mac:
+/// on macOS 26 and later it uses `SpeechAnalyzer` when the language's on-device model is
+/// installed, and otherwise on-device `SFSpeechRecognizer`.
 @MainActor
 final class AgentVoice: NSObject {
     /// The app whose microphone and speech permissions System Settings lists.
@@ -29,6 +31,8 @@ final class AgentVoice: NSObject {
     private var recognition: SFSpeechRecognitionTask?
     private var recognizer: SFSpeechRecognizer?
     private var request: SFSpeechAudioBufferRecognitionRequest?
+    /// Ends a `SpeechAnalyzer` session: its input, its results and the analyzer.
+    private var analyzerStop: (() -> Void)?
     private var partial = ""
 
     func toggleDictation() {
@@ -41,6 +45,16 @@ final class AgentVoice: NSObject {
             guard microphone else {
                 self.stop(); self.onError?("Allow microphone access for \(Self.applicationName) in System Settings → Privacy & Security → Microphone."); return
             }
+            if #available(macOS 26.0, *) {
+                do {
+                    if try await self.startAnalyzer(token: token) { return }
+                } catch {
+                    // A SpeechAnalyzer that can't start leaves dictation to SFSpeechRecognizer.
+                    self.analyzerStop?(); self.analyzerStop = nil
+                    self.engine?.stop(); self.engine?.inputNode.removeTap(onBus: 0); self.engine = nil
+                    guard !Task.isCancelled, self.generation == token else { return }
+                }
+            }
             let permission = await withCheckedContinuation { continuation in
                 SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
             }
@@ -51,6 +65,93 @@ final class AgentVoice: NSObject {
             do { try self.startRecognition(token: token) }
             catch { self.stop(); self.onError?(error.localizedDescription) }
         }
+    }
+
+    /// Starts on-device `SpeechAnalyzer` dictation; false when the language's model isn't
+    /// installed, so `SFSpeechRecognizer` takes over. True also when dictation was stopped
+    /// while it started.
+    @available(macOS 26.0, *)
+    private func startAnalyzer(token: UUID) async throws -> Bool {
+        guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: .current) else { return false }
+        let installed = await SpeechTranscriber.installedLocales
+        guard installed.contains(where: { $0.identifier(.bcp47) == locale.identifier(.bcp47) }) else { return false }
+        guard !Task.isCancelled, generation == token else { return true }
+        let engine = AVAudioEngine()
+        let inputFormat = engine.inputNode.outputFormat(forBus: 0)
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else { throw ModelError("No microphone is available.") }
+        let transcriber = SpeechTranscriber(locale: locale, preset: .progressiveTranscription)
+        let targetFormat = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber], considering: inputFormat) ?? inputFormat
+        guard !Task.isCancelled, generation == token else { return true }
+        let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
+        let analyzer = SpeechAnalyzer(modules: [transcriber])
+        let results = Task { [weak self] in
+            var finalized = ""
+            do {
+                for try await result in transcriber.results {
+                    let segment = String(result.text.characters)
+                    let combined = Self.joinSegments(finalized, segment)
+                    if result.isFinal { finalized = combined }
+                    guard let self, self.generation == token else { return }
+                    if combined != self.partial {
+                        self.partial = combined
+                        self.onPartial?(combined)
+                    }
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard let self, self.generation == token else { return }
+                let hadText = !self.partial.isEmpty
+                self.stop()
+                if !hadText { self.onError?("Dictation stopped: " + error.localizedDescription) }
+            }
+        }
+        let analysis = Task { try? await analyzer.start(inputSequence: stream) }
+        self.engine = engine
+        analyzerStop = {
+            continuation.finish()
+            results.cancel()
+            analysis.cancel()
+            Task { await analyzer.cancelAndFinishNow() }
+        }
+        Self.installTap(on: engine, from: inputFormat, to: targetFormat, continuation: continuation)
+        engine.prepare()
+        try engine.start()
+        stopsAt = Date().addingTimeInterval(Self.limit)
+        state = .listening
+        deadline = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(Self.limit)) } catch { return }
+            guard let self, self.generation == token else { return }
+            self.stop()
+        }
+        return true
+    }
+
+    /// Feeds the microphone to the analyzer from the audio thread, converted to its format.
+    @available(macOS 26.0, *)
+    private nonisolated static func installTap(on engine: AVAudioEngine, from inputFormat: AVAudioFormat, to targetFormat: AVAudioFormat,
+                                               continuation: AsyncStream<AnalyzerInput>.Continuation) {
+        let converter = targetFormat == inputFormat ? nil : AVAudioConverter(from: inputFormat, to: targetFormat)
+        engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { buffer, _ in
+            guard let converter else { continuation.yield(AnalyzerInput(buffer: buffer)); return }
+            let capacity = AVAudioFrameCount(Double(buffer.frameLength) * targetFormat.sampleRate / inputFormat.sampleRate) + 16
+            guard let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return }
+            var provided = false
+            var error: NSError?
+            converter.convert(to: converted, error: &error) { _, status in
+                if provided { status.pointee = .noDataNow; return nil }
+                provided = true
+                status.pointee = .haveData
+                return buffer
+            }
+            if error == nil, converted.frameLength > 0 { continuation.yield(AnalyzerInput(buffer: converted)) }
+        }
+    }
+
+    private nonisolated static func joinSegments(_ finalized: String, _ segment: String) -> String {
+        let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return finalized }
+        return finalized.isEmpty ? trimmed : finalized + " " + trimmed
     }
 
     private func startRecognition(token: UUID) throws {
@@ -100,6 +201,7 @@ final class AgentVoice: NSObject {
         authorization?.cancel(); authorization = nil
         deadline?.cancel(); deadline = nil
         engine?.stop(); engine?.inputNode.removeTap(onBus: 0); engine = nil
+        analyzerStop?(); analyzerStop = nil
         request?.endAudio(); request = nil
         recognition?.cancel(); recognition = nil; recognizer = nil
         let text = partial; partial = ""; stopsAt = nil; state = .idle

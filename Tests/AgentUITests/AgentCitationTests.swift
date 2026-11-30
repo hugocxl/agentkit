@@ -177,6 +177,20 @@ final class AgentCitationTests: XCTestCase {
         XCTAssertTrue(AgentComposerCitation.prompt(from: fixture.pane.composer.attributedString()).contains(citation.markdown))
     }
 
+    /// Reply quotes the start of a response from its rendered text, so the chip finds it again.
+    func testReplyToResponseQuotesItsRenderedStart() throws {
+        let fixture = makePane([answer("a1", "**Short** answer with `code`.")])
+        defer { fixture.close() }
+        XCTAssertTrue(fixture.pane.replyToResponse(answer("a1", "**Short** answer with `code`.")))
+        let citation = try composerCitation(fixture.pane)
+        XCTAssertEqual(citation.messageId, "a1")
+        XCTAssertEqual(citation.text, "Short answer with code.")
+        let plain = try fixture.row("a1").textMap.plainText
+        XCTAssertNotNil(AgentConversationSelectionSelector.find(citation, in: plain))
+        XCTAssertFalse(fixture.pane.replyToResponse(AgentChatItem(id: "u1", kind: .user, text: "Mine", isComplete: true)),
+                       "Only a response takes a reply")
+    }
+
     func testCiteAcrossSectionsOfOneMessageCitesTheSpan() throws {
         let fixture = makePane([answer("a1", mixed)])
         defer { fixture.close() }

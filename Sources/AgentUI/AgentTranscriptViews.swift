@@ -23,6 +23,9 @@ class AgentTimelineRow: ThemedView {
     func editPromptHandlerDidChange() {}
     /// Opens a new conversation holding what came before a user message.
     var onForkPrompt: ((AgentChatItem) -> Void)? { didSet { editPromptHandlerDidChange() } }
+    /// Quotes an assistant response into the composer as a reply.
+    var onReplyResponse: ((AgentChatItem) -> Void)? { didSet { replyResponseHandlerDidChange() } }
+    func replyResponseHandlerDidChange() {}
     /// Reverts a turn's changes: all of its files, or the given paths.
     var onRevert: ((AgentTurnCheckpoint, [String]?) -> Void)? { didSet { revertHandlerDidChange() } }
     /// Records a turn's file changes again after recording failed, by its user message ID.
@@ -114,6 +117,8 @@ final class AgentMessageRow: AgentTimelineRow, NSTextViewDelegate {
     private let copy = PillButton("Copy", style: .plain)
     /// Puts this message's text in the composer; it starts a new prompt, nothing is rewound.
     private let editPrompt = PillButton("", style: .plain)
+    /// Quotes this assistant response into the composer as a reply.
+    private let replyResponse = PillButton("", style: .plain)
     /// Opens a new conversation from before this message, beside this one.
     private let forkPrompt = PillButton("", style: .plain)
     /// The conversation's provider can resume at an earlier message.
@@ -186,6 +191,21 @@ final class AgentMessageRow: AgentTimelineRow, NSTextViewDelegate {
         copy.onFocusChange = { [weak self] focused in
             self?.actionsFocused = focused
             self?.updateActionVisibility()
+        }
+        replyResponse.translatesAutoresizingMaskIntoConstraints = true
+        replyResponse.font = AppFont.footnote
+        replyResponse.toolTip = "Reply to this response"
+        replyResponse.setAccessibilityLabel("Reply to response")
+        replyResponse.imagePosition = .imageOnly
+        replyResponse.isHidden = true
+        addSubview(replyResponse)
+        replyResponse.onFocusChange = { [weak self] focused in
+            self?.actionsFocused = focused
+            self?.updateActionVisibility()
+        }
+        replyResponse.onPress = { [weak self] in
+            guard let self, let item = self.item else { return }
+            self.onReplyResponse?(item)
         }
         editPrompt.translatesAutoresizingMaskIntoConstraints = true
         editPrompt.font = AppFont.footnote
@@ -343,6 +363,7 @@ final class AgentMessageRow: AgentTimelineRow, NSTextViewDelegate {
             let card = attachmentCards[index]
             card.update(attachment, theme: theme)
             card.onOpen = { [weak self] download in self?.onOpenAttachment?(item.id, attachment, download) }
+            card.fetchData = fetchAttachment.map { fetch in { try await fetch(item.id, attachment) } }
         }
         response.isHidden = item.kind != .assistant && item.kind != .user
         copy.isHidden = (item.kind != .assistant && item.kind != .user) || (item.kind == .user && item.text.isEmpty) || !item.isComplete || (item.kind == .assistant && !showsResponseActions)
@@ -351,6 +372,10 @@ final class AgentMessageRow: AgentTimelineRow, NSTextViewDelegate {
         copy.title = ""
         copy.image = AppIcon.copy.image(size: 12, scale: AppIcon.inlineScale)
         copy.imagePosition = .imageOnly
+        replyResponse.isHidden = item.kind != .assistant || item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !item.isComplete || !showsResponseActions || onReplyResponse == nil
+        replyResponse.image = AppIcon.quote.image(size: 12, scale: AppIcon.inlineScale)
+        replyResponse.setTitleColor(theme.fgDim)
         editPrompt.isHidden = item.kind != .user || (item.text.isEmpty && (item.attachments ?? []).isEmpty) || !item.isComplete || onEditPrompt == nil
         editPrompt.image = AppIcon.pencil.image(size: 12, scale: AppIcon.inlineScale)
         editPrompt.setTitleColor(theme.fgDim)
@@ -481,6 +506,7 @@ final class AgentMessageRow: AgentTimelineRow, NSTextViewDelegate {
             timestamp.frame = NSRect(x: 0, y: footerY + 8, width: timestampWidth, height: 18)
             timestamp.alignment = .left
             copy.frame = NSRect(x: timestampWidth + (timestampWidth > 0 ? 4 : -4), y: footerY + 4, width: 28, height: 24)
+            replyResponse.frame = NSRect(x: copy.frame.maxX + 2, y: footerY + 4, width: 28, height: 24)
         } else {
             body.frame = NSRect(x: 0, y: 0, width: width, height: bodyHeight)
         }
@@ -512,9 +538,14 @@ final class AgentMessageRow: AgentTimelineRow, NSTextViewDelegate {
         // Keep controls in the accessibility tree while matching the quiet resting footer.
         let opacity: CGFloat = hovered || actionsFocused || item?.kind == .assistant ? 1 : 0
         copy.alphaValue = opacity
+        replyResponse.alphaValue = opacity
         editPrompt.alphaValue = opacity
         forkPrompt.alphaValue = opacity
         timestamp.alphaValue = opacity
+    }
+
+    override func replyResponseHandlerDidChange() {
+        if item != nil { renderText() }
     }
 
     override func setApprovalsEnabled(_ enabled: Bool) {

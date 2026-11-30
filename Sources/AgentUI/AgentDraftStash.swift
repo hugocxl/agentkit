@@ -80,9 +80,12 @@ actor AgentDraftStashStore {
     }
 
     /// Adds `entry` with the bytes of `attachments`, which its attachment list names.
-    func add(_ entry: AgentStashedDraft, attachments: [AgentChatAttachment]) throws {
+    /// `replacing` names an entry about to leave the stash, as when a restore swaps the
+    /// composer's draft for it: it makes room, so a full stash still takes the swap.
+    func add(_ entry: AgentStashedDraft, attachments: [AgentChatAttachment], replacing: String? = nil) throws {
         var list = try entries()
-        guard list.count < Self.maximumEntries else {
+        let leaving = replacing.map { id in list.contains { $0.id == id } } == true ? 1 : 0
+        guard list.count - leaving < Self.maximumEntries else {
             throw ModelError("The stash is full (\(Self.maximumEntries) drafts). Restore or discard one first.")
         }
         let folder = folder(entry.id)
@@ -320,7 +323,7 @@ extension AgentPaneController {
                 } else {
                     if self.draftIsOccupied {
                         let current = self.captureDraft()
-                        try await store.add(self.stashEntry(from: current), attachments: current.attachments)
+                        try await store.add(self.stashEntry(from: current), attachments: current.attachments, replacing: id)
                     }
                     await self.replaceDraft(with: restore)
                 }

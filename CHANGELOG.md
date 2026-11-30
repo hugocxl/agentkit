@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.12.2 - 2026-11-30
+
+### Changed
+
+- The composer pairs the provider's logo with the context meter, quotes replies and dictates with SpeechAnalyzer.
+
 ## 1.12.1 - 2026-11-30
 
 ### Changed

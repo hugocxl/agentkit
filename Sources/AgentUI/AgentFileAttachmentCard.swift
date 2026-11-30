@@ -1,10 +1,11 @@
 import AgentCore
 import AppKit
+import UniformTypeIdentifiers
 
 /// A file sent with a message, drawn like the composer's chip: an icon box, the name,
-/// its kind and size, and a download button. A click previews it.
+/// its kind and size, and a download button. A click previews it; dragging copies it to Finder.
 @MainActor
-final class AgentFileAttachmentCard: ThemedView {
+final class AgentFileAttachmentCard: ThemedView, NSDraggingSource, NSFilePromiseProviderDelegate {
     static let size = NSSize(width: 256, height: 52)
     let preview = PillButton("", style: .plain)
     let download = PillButton("", style: .plain)
@@ -14,6 +15,10 @@ final class AgentFileAttachmentCard: ThemedView {
     private let detail = makeLabel("", font: AppFont.system(12))
     private(set) var attachment: AgentChatAttachmentDescriptor?
     var onOpen: ((Bool) -> Void)?
+    /// The attachment's bytes, for a copy dragged out; without it the card doesn't drag.
+    var fetchData: (() async throws -> Data)?
+    private var dragOrigin: NSPoint?
+    private var draggedAttachment: AgentChatAttachmentDescriptor?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -79,5 +84,74 @@ final class AgentFileAttachmentCard: ThemedView {
         detail.frame = NSRect(x: textX, y: bounds.midY + 2, width: name.frame.width, height: 16)
         preview.frame = NSRect(x: 0, y: 0, width: max(1, bounds.width - 30), height: bounds.height)
         download.frame = NSRect(x: max(0, bounds.width - 30), y: (bounds.height - 24) / 2, width: 24, height: 24)
+    }
+
+    // MARK: Drag to Finder
+
+    /// A draggable card takes the clicks over its preview button, whose own tracking would
+    /// swallow the drag: a click still previews, and a drag copies the file out.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        return hit === preview && fetchData != nil && attachment != nil ? self : hit
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard fetchData != nil, attachment != nil else { return super.mouseDown(with: event) }
+        dragOrigin = convert(event.locationInWindow, from: nil)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let origin = dragOrigin, let attachment, fetchData != nil else {
+            super.mouseDragged(with: event)
+            return
+        }
+        let point = convert(event.locationInWindow, from: nil)
+        guard hypot(point.x - origin.x, point.y - origin.y) >= 4 else { return }
+        dragOrigin = nil
+        draggedAttachment = attachment
+        let fileType = UTType(mimeType: attachment.mimeType)?.identifier
+            ?? UTType(filenameExtension: (attachment.name as NSString).pathExtension)?.identifier
+            ?? UTType.data.identifier
+        let item = NSDraggingItem(pasteboardWriter: NSFilePromiseProvider(fileType: fileType, delegate: self))
+        let snapshot = NSImage(size: bounds.size)
+        if let rep = bitmapImageRepForCachingDisplay(in: bounds) {
+            cacheDisplay(in: bounds, to: rep)
+            snapshot.addRepresentation(rep)
+        }
+        item.setDraggingFrame(bounds, contents: snapshot)
+        beginDraggingSession(with: [item], event: event, source: self)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard dragOrigin != nil else { return super.mouseUp(with: event) }
+        dragOrigin = nil
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { onOpen?(false) }
+    }
+
+    nonisolated func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        .copy
+    }
+
+    nonisolated func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, fileNameForType fileType: String) -> String {
+        MainActor.assumeIsolated {
+            let name = ((draggedAttachment ?? attachment)?.name ?? "attachment" as String) as NSString
+            return name.lastPathComponent.isEmpty ? "attachment" : name.lastPathComponent
+        }
+    }
+
+    nonisolated func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, writePromiseTo url: URL,
+                                         completionHandler: @escaping @Sendable (Error?) -> Void) {
+        Task { @MainActor in
+            guard let fetchData = self.fetchData else {
+                completionHandler(ModelError("The attachment's contents are unavailable."))
+                return
+            }
+            do {
+                try await fetchData().write(to: url, options: .atomic)
+                completionHandler(nil)
+            } catch {
+                completionHandler(error)
+            }
+        }
     }
 }
