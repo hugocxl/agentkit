@@ -942,7 +942,8 @@ final class AgentSessions: @unchecked Sendable {
         guard entry.snapshot.revision == revision, entries[id] == nil else {
             throw AgentRuntimeError("The conversation changed. Review it before editing from here.")
         }
-        guard entry.snapshot.provider == .claude else {
+        // Claude forks its session at the message; an ACP agent starts afresh and takes the kept history as a handoff.
+        guard entry.snapshot.provider == .claude || entry.snapshot.provider.spec.wire == .acp else {
             throw ServiceError(.badRequest, "\(entry.snapshot.provider.name) can't continue from an earlier message. Use Edit as New Prompt or start a new conversation.")
         }
         guard entry.snapshot.items.contains(where: { $0.id == at && $0.kind == .user && !$0.isProviderTurn }),
@@ -983,7 +984,9 @@ final class AgentSessions: @unchecked Sendable {
         let turns = entry.snapshot.turns ?? []
         let removed = Set(turns[turnIndex...].map(\.userItemID))
         let first = !entry.snapshot.items[..<cut].contains { $0.kind == .user && !$0.isProviderTurn }
-        let point = first ? nil : entry.turnForkPoints[at]
+        let usesHandoff = entry.snapshot.provider.spec.wire == .acp
+        let point = first || usesHandoff ? nil : entry.turnForkPoints[at]
+        let handoffTitle = usesHandoff && !first ? providers(entry.snapshot.providerID, entry.snapshot.provider).title : nil
         var archived = entry.snapshot
         archived.session = id; archived.status = .closed; archived.resetID = nil
         // The conversation keeps its earlier turns' checkpoints, so the archive doesn't show them.
@@ -1014,7 +1017,8 @@ final class AgentSessions: @unchecked Sendable {
             : "Rewound to before a message and restored \(count == 1 ? "1 file" : "\(count) files"). The full conversation is kept in history."))
         let replacement = Saved(turnForkPoints: forkPoints, alwaysAllowedTools: entry.alwaysAllowedTools.isEmpty ? nil : entry.alwaysAllowedTools.sorted(),
             snapshot: fresh, directory: entry.directory, hasSuccessfulTurn: !first,
-            forkSource: point?.session, forkPoint: point?.message, lastProviderMessage: point?.message)
+            forkSource: point?.session, forkPoint: point?.message, lastProviderMessage: point?.message,
+            handoffFrom: handoffTitle)
         let oldEarlier = earlierFile(session: session)
         let newEarlier = root.appendingPathComponent("earlier", isDirectory: true)
             .appendingPathComponent(session.description + "-" + id.description + ".jsonl")
@@ -1058,6 +1062,7 @@ final class AgentSessions: @unchecked Sendable {
                     replacementEntry.forkSource = point?.session
                     replacementEntry.forkPoint = point?.message
                     replacementEntry.lastProviderMessage = point?.message
+                    replacementEntry.handoffFrom = handoffTitle
                     let archiveEntry = Entry(previous, directory: entry.directory)
                     archiveEntry.archived = true
                     archiveEntry.turnForkPoints = entry.turnForkPoints
@@ -1437,7 +1442,8 @@ final class AgentSessions: @unchecked Sendable {
             var turn = AgentChatTurn(userItemID: user.id, startedAt: Date())
             if capturesCheckpoints { turn.checkpointStatus = AgentChatTurn.checkpointCapturing }
             // Claude resumes at the message before this one, or starts afresh before the first.
-            turn.rewindable = provider == .claude && (firstMessage || entry.turnForkPoints[user.id] != nil)
+            turn.rewindable = (provider == .claude && (firstMessage || entry.turnForkPoints[user.id] != nil))
+                || provider.spec.wire == .acp
             entry.snapshot.turns = (entry.snapshot.turns ?? []) + [turn]
             let captureDirectory = entry.directory
             let pendingDirectory = root.appendingPathComponent("checkpoints", isDirectory: true)

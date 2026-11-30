@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.12.1 - 2026-11-30
+
+### Changed
+
+- Antigravity steers running turns, says why a turn failed and supports Edit from Here; model menus load reliably.
+
 ## 1.12.0 - 2026-11-30
 
 ### Added

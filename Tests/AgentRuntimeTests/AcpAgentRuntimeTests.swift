@@ -1,5 +1,6 @@
 import Foundation
 import AgentCore
+import SQLite3
 import XCTest
 @testable import AgentRuntime
 
@@ -367,6 +368,66 @@ extension AcpAgentRuntimeTests {
         let result = try XCTUnwrap(reply["result"] as? [String: Any])
         XCTAssertEqual(result["action"] as? String, "accept")
         XCTAssertEqual((result["content"] as? [String: String])?["env"], "staging")
+    }
+
+    func testAntigravity15SteersActiveTurnSendsAudioAndPreviewsReplacementDiffs() async throws {
+        let recorder = AgentRuntimeRecorder()
+        let (runtime, fixture) = try runtime("""
+        take
+        emit '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"agy","version":"agy_acp_server_1.5.12"},"agentCapabilities":{"promptCapabilities":{"image":true,"audio":true}}}}'
+        take
+        emit '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agy-1"}}'
+        take
+        \(Self.update(#"{"sessionUpdate":"tool_call","toolCallId":"edit-1","title":"replace_file_content","kind":"edit","status":"in_progress","rawInput":{"TargetFile":"/tmp/app.swift","TargetContent":"let x = 1","ReplacementContent":"let x = 2","StartLine":10,"EndLine":10,"toolSummary":"Edit"}}"#))
+        take
+        emit '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+        \(Self.update(#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Steered!"}}"#))
+        emit '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+        hold
+        """, provider: .antigravity, recorder: recorder)
+        let audio = StagedAgentAttachment(attachment: AgentChatAttachment(name: "note.wav", mimeType: "audio/wav", data: Data("RIFF".utf8)),
+                                          url: fixture.directory.appendingPathComponent("note.wav"))
+        try await runtime.send(text: "Fix it", model: nil, reasoningEffort: nil, attachments: [audio])
+        try await wait(for: recorder) { recorder.transcript["acp-tool:edit-1"] != nil }
+        let edit = try XCTUnwrap(recorder.transcript["acp-tool:edit-1"]?.tool)
+        XCTAssertEqual(edit.presentation, .fileChange)
+        XCTAssertEqual(edit.fileChanges?.first?.path, "/tmp/app.swift")
+        XCTAssertEqual(edit.fileChanges?.first?.diff, "@@ -10,1 +10,1 @@\n-let x = 1\n+let x = 2")
+        XCTAssertFalse(edit.input?.contains("toolSummary") ?? true)
+
+        try await runtime.steer(text: "Actually make it 3", attachments: [])
+        try await wait(for: recorder) { recorder.statuses.last == .idle }
+        let prompts = try fixture.messages().filter { $0["method"] as? String == "session/prompt" }
+        XCTAssertEqual(prompts.count, 2, "agy 1.5+ takes a mid-turn prompt to steer")
+        let first = try XCTUnwrap((prompts[0]["params"] as? [String: Any])?["prompt"] as? [[String: Any]])
+        XCTAssertTrue(first.contains { $0["type"] as? String == "audio" && $0["mimeType"] as? String == "audio/wav" })
+        XCTAssertTrue(recorder.transcript.values.contains { $0.kind == .assistant && $0.text == "Steered!" })
+    }
+
+    func testAntigravityDetectsSilentUpstreamApiErrorFromSessionDatabase() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("agy-db-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let dbURL = dir.appendingPathComponent("agy-sess-1.db")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbURL.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(AntigravityTurnOutcome.lastStepIndex(sessionID: "agy-sess-1", in: dir), -1, "a log without steps yet")
+        XCTAssertEqual(sqlite3_exec(db, "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(db, "INSERT INTO steps VALUES (1, 15, X'6f6b')", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(AntigravityTurnOutcome.lastStepIndex(sessionID: "agy-sess-1", in: dir), 1)
+        XCTAssertNil(AntigravityTurnOutcome.detectError(sessionID: "agy-sess-1", after: 0, in: dir), "an ordinary step is no failure")
+        XCTAssertNil(AntigravityTurnOutcome.lastStepIndex(sessionID: "../escape", in: dir))
+
+        let payload = "RESOURCE_EXHAUSTED (code 429): Quota exceeded. Resets in 4m42s."
+        XCTAssertEqual(sqlite3_exec(db, "INSERT INTO steps VALUES (2, 17, '\(payload)')", nil, nil, nil), SQLITE_OK)
+        let failure = try XCTUnwrap(AntigravityTurnOutcome.detectError(sessionID: "agy-sess-1", after: 1, in: dir))
+        XCTAssertTrue(failure.isRateLimit)
+        XCTAssertEqual(failure.message, "Quota exceeded. Resets in 4m42s.")
+
+        let verify = AntigravityTurnOutcome.parseErrorPayload(#"{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"VALIDATION_REQUIRED","metadata":{"validation_url":"https://accounts.google.com/verify"}}]}}"#)
+        XCTAssertEqual(verify.verificationURL, "https://accounts.google.com/verify")
+        XCTAssertTrue(verify.message.contains("account verification"))
     }
 }
 

@@ -165,10 +165,15 @@ internal final class AcpSessionUpdates {
             activity.category = AgentToolActivity.category(for: title)
         }
         if let raw = update["rawInput"] as? [String: Any], !raw.isEmpty {
-            activity.input = activity.presentation == .command ? (raw["command"] as? String ?? agentRuntimeJSON(raw)) : agentRuntimeJSON(raw)
-            if activity.presentation == .command, raw["command"] == nil, let command = raw["cmd"] as? String { activity.input = command }
-            if let url = raw["url"] as? String { activity.urls = [url] }
-            if let query = (raw["query"] as? String) ?? (raw["pattern"] as? String) { activity.searchPatterns = [query] }
+            let cleaned = Self.stripToolSummary(raw)
+            if activity.presentation == .command {
+                let line = (cleaned["command"] ?? cleaned["cmd"] ?? cleaned["CommandLine"] ?? cleaned["command_line"] ?? cleaned["commandLine"]) as? String
+                activity.input = Self.boundCommandLine(line ?? agentRuntimeJSON(cleaned) ?? "")
+            } else {
+                activity.input = agentRuntimeJSON(cleaned)
+            }
+            if let url = cleaned["url"] as? String { activity.urls = [url] }
+            if let query = (cleaned["query"] as? String) ?? (cleaned["pattern"] as? String) { activity.searchPatterns = [query] }
         }
         let paths = (update["locations"] as? [[String: Any]] ?? []).compactMap { $0["path"] as? String }
         if !paths.isEmpty { activity.filePaths = Array(paths.prefix(64)) }
@@ -177,7 +182,7 @@ internal final class AcpSessionUpdates {
                 guard block["type"] as? String == "content" else { return nil }
                 return Self.text(block["content"])
             }
-            if !texts.isEmpty { activity.output = CodexAgentRuntime.bounded(texts.joined(separator: "\n")) }
+            if !texts.isEmpty { activity.output = Self.boundOutput(texts.joined(separator: "\n")) }
             let diffs = content.compactMap { block -> AgentToolActivity.FileChange? in
                 guard block["type"] as? String == "diff", let path = block["path"] as? String else { return nil }
                 let old = block["oldText"] as? String
@@ -193,11 +198,21 @@ internal final class AcpSessionUpdates {
                     operations: diffs.map { .init(operation: $0.kind ?? "update", path: $0.path) })
             }
         }
+        if activity.fileChanges?.isEmpty ?? true,
+           let raw = update["rawInput"] as? [String: Any],
+           let change = Self.antigravityEditChange(raw: raw, locations: paths) {
+            activity.fileChanges = [change]
+            activity.filePaths = [change.path]
+            activity.presentation = .fileChange
+            activity.category = .edit
+            activity.fileChangeDetails = .init(fileName: change.path, diff: change.diff,
+                operations: [.init(operation: change.kind ?? "update", path: change.path)])
+        }
         if let raw = update["rawOutput"] as? [String: Any] {
             let metadata = raw["metadata"] as? [String: Any]
             if let exit = (raw["exitCode"] ?? raw["exit_code"] ?? metadata?["exit"]) as? Int { activity.exitCode = exit }
             if activity.output == nil, let output = (raw["output"] ?? raw["stdout"]) as? String, !output.isEmpty {
-                activity.output = CodexAgentRuntime.bounded(output)
+                activity.output = Self.boundOutput(output)
             }
         }
         let status = (update["status"] as? String) ?? (previous == nil ? "pending" : nil)
@@ -304,6 +319,63 @@ internal final class AcpSessionUpdates {
         let lines = removed + added
         let limited = lines.count > 4000 ? Array(lines.prefix(4000)) + [AgentToolActivity.diffTruncationMarker] : lines
         return limited.joined(separator: "\n")
+    }
+}
+
+extension AcpSessionUpdates {
+    private static let toolTextLimit = 8_000
+
+    /// Keeps the head of a command line, where the program and its target are.
+    static func boundCommandLine(_ text: String) -> String {
+        guard text.count > toolTextLimit else { return text }
+        return String(text.prefix(toolTextLimit)) + "\n\n[Command truncated]"
+    }
+
+    /// Keeps the tail of tool output, where errors and final results are.
+    static func boundOutput(_ text: String) -> String {
+        guard text.count > toolTextLimit else { return text }
+        return "[Earlier output truncated]\n\n" + String(text.suffix(toolTextLimit))
+    }
+
+    /// Drops Antigravity's `toolSummary` from a tool's input, which only repeats its title.
+    private static func stripToolSummary(_ raw: [String: Any]) -> [String: Any] {
+        guard raw["toolSummary"] != nil else { return raw }
+        var copy = raw
+        copy.removeValue(forKey: "toolSummary")
+        return copy
+    }
+
+    /// A live unified diff from Antigravity's `replace_file_content` or
+    /// `multi_replace_file_content` input, in PascalCase or snake_case, before an ACP `diff`
+    /// block arrives.
+    static func antigravityEditChange(raw: [String: Any], locations: [String]) -> AgentToolActivity.FileChange? {
+        let path = ((raw["TargetFile"] ?? raw["target_file"] ?? raw["path"] ?? raw["file_path"] ?? raw["filePath"]) as? String)
+            .flatMap { $0.isEmpty ? nil : $0 } ?? locations.first
+        guard let path else { return nil }
+        let rawChunks: [[String: Any]]
+        if let list = (raw["ReplacementChunks"] ?? raw["replacement_chunks"]) as? [[String: Any]], !list.isEmpty {
+            rawChunks = list
+        } else if (raw["TargetContent"] ?? raw["target_content"]) != nil,
+                  (raw["ReplacementContent"] ?? raw["replacement_content"]) != nil {
+            rawChunks = [raw]
+        } else {
+            return nil
+        }
+        var lines: [String] = []
+        for chunk in rawChunks {
+            guard let target = (chunk["TargetContent"] ?? chunk["target_content"]) as? String,
+                  let replacement = (chunk["ReplacementContent"] ?? chunk["replacement_content"]) as? String else { continue }
+            let start = ((chunk["StartLine"] ?? chunk["start_line"]) as? Int).flatMap { $0 > 0 ? $0 : nil } ?? 1
+            let oldLines = target.isEmpty ? [] : target.components(separatedBy: "\n")
+            let newLines = replacement.isEmpty ? [] : replacement.components(separatedBy: "\n")
+            lines.append("@@ -\(start),\(oldLines.count) +\(start),\(newLines.count) @@")
+            lines += oldLines.map { "-" + $0 }
+            lines += newLines.map { "+" + $0 }
+            if lines.count > 4000 { break }
+        }
+        guard !lines.isEmpty else { return nil }
+        let limited = lines.count > 4000 ? Array(lines.prefix(4000)) + [AgentToolActivity.diffTruncationMarker] : lines
+        return AgentToolActivity.FileChange(path: path, diff: limited.joined(separator: "\n"), kind: "update")
     }
 }
 

@@ -151,6 +151,12 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
     private var starting: [(Result<Void, Error>) -> Void]?
 
     private var busy = false
+    /// Counts every `session/prompt`, so a prompt a steer superseded doesn't end the turn.
+    private var promptGeneration = 0
+    /// Antigravity's highest logged step before the current prompt, to find an error it ended the turn on silently.
+    private var antigravityStepBeforePrompt: Int?
+    /// Where Antigravity keeps each session's log; tests point it at a fixture.
+    var antigravityConversationsDirectory: URL = AntigravityTurnOutcome.defaultConversationsDirectory
     /// The turn's prompt has answered, but work it started goes on, such as a command the agent
     /// waits on or a scheduled wake, and the agent will reply by itself. Also set for a turn the
     /// agent began on its own. Such a turn ends after a quiet spell.
@@ -255,10 +261,11 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
         }
     }
 
-    private func prompt(text: String, attachments: [StagedAgentAttachment]) throws {
+    private func prompt(text: String, attachments: [StagedAgentAttachment], beginTurn: Bool = true) throws {
         guard let sessionID else { throw AgentRuntimeError("\(name) has no session.") }
         let capabilities = (initialized?["agentCapabilities"] as? [String: Any])?["promptCapabilities"] as? [String: Any]
         let images = capabilities?["image"] as? Bool == true
+        let audio = capabilities?["audio"] as? Bool == true
         let embedded = capabilities?["embeddedContext"] as? Bool == true
         var content: [[String: Any]] = []
         var paths: [StagedAgentAttachment] = []
@@ -266,6 +273,8 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
             let mime = staged.attachment.mimeType.lowercased()
             if images, AgentAttachments.imageTypes.contains(mime) {
                 content.append(["type": "image", "mimeType": mime, "data": staged.attachment.data.base64EncodedString()])
+            } else if audio, AgentAttachments.audioTypes.contains(mime), staged.attachment.data.count <= AgentAttachments.maxAudioBytes {
+                content.append(["type": "audio", "mimeType": mime, "data": staged.attachment.data.base64EncodedString()])
             } else if embedded, mime.hasPrefix("text/") || mime == "application/json",
                       let text = String(data: staged.attachment.data, encoding: .utf8) {
                 content.append(["type": "resource", "resource": ["uri": staged.url.absoluteString, "mimeType": mime, "text": text]])
@@ -282,14 +291,19 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
         sentInstructions = true
         blocks.append(["type": "text", "text": AgentAttachments.prompt(text: text, attachments: paths)])
         blocks += content
-        updates.beginTurn()
+        if beginTurn { updates.beginTurn() }
+        if provider == .antigravity {
+            antigravityStepBeforePrompt = AntigravityTurnOutcome.lastStepIndex(sessionID: sessionID, in: antigravityConversationsDirectory)
+        }
+        promptGeneration += 1
+        let generation = promptGeneration
         try request("session/prompt", params: ["sessionId": sessionID, "prompt": blocks], timeout: nil) { [weak self] result in
-            self?.finishTurn(result)
+            self?.finishTurn(result, generation: generation)
         }
     }
 
-    private func finishTurn(_ result: Result<Any, Error>) {
-        guard busy else { return }
+    private func finishTurn(_ result: Result<Any, Error>, generation: Int) {
+        guard busy, generation == promptGeneration else { return }
         switch result {
         case .success(let value):
             let response = value as? [String: Any] ?? [:]
@@ -310,8 +324,15 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
             case "refusal": onEvent(.item(AgentChatItem(kind: .notice, text: "\(name) refused to continue this request.")))
             case "max_tokens": onEvent(.item(AgentChatItem(kind: .notice, text: "\(name) stopped at its output limit.")))
             case "max_turn_requests": onEvent(.item(AgentChatItem(kind: .notice, text: "\(name) stopped after its most model requests in one turn.")))
+            case "end_turn" where !cancelled && provider == .antigravity:
+                // agy reports an upstream failure as an ordinary reply; its log says what happened.
+                if let sessionID, let previous = antigravityStepBeforePrompt,
+                   let failure = AntigravityTurnOutcome.detectError(sessionID: sessionID, after: previous, in: antigravityConversationsDirectory) {
+                    onEvent(.item(AgentChatItem(kind: .notice, text: failure.message)))
+                }
             default: break
             }
+            antigravityStepBeforePrompt = nil
             completeTurn()
         case .failure(let error):
             if interruptRequested {
@@ -364,17 +385,31 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
         onEvent(.status(.idle))
     }
 
-    /// The protocol has no way to add to a running prompt, so a follow-up waits in the queue. A
-    /// turn whose prompt already answered takes it as its next prompt, as `agy` 1.5 expects.
+    /// Whether the agent steers a running turn with a new `session/prompt`, as `agy acp` 1.5.0+ does.
+    private var steersWithPrompt: Bool {
+        guard provider == .antigravity,
+              let info = initialized?["agentInfo"] as? [String: Any],
+              let rawVersion = info["version"] as? String,
+              let version = AgentProviderVersion.find(in: rawVersion) else { return false }
+        return !AgentProviderVersion.isOlder(version, than: "1.5.0")
+    }
+
+    /// Most ACP agents have no way to add to a running prompt, so a follow-up waits in the queue.
+    /// A held turn, whose prompt already answered, takes it as its next prompt, and `agy` 1.5.0+
+    /// takes a mid-turn `session/prompt` to steer the work under way.
     func steer(text: String, attachments: [StagedAgentAttachment]) async throws {
         try await perform {
-            guard self.busy, self.promptSettled else {
+            guard self.busy, self.promptSettled || self.steersWithPrompt else {
                 throw AgentRuntimeError("\(self.name) can't take a message while it works. Queue it, or send it when this response ends.")
             }
-            self.updates.endTurn(interrupted: false)
-            self.promptSettled = false
-            self.holdGeneration += 1
-            try self.prompt(text: text, attachments: attachments)
+            if self.promptSettled {
+                self.updates.endTurn(interrupted: false)
+                self.promptSettled = false
+                self.holdGeneration += 1
+                try self.prompt(text: text, attachments: attachments, beginTurn: true)
+            } else {
+                try self.prompt(text: text, attachments: attachments, beginTurn: false)
+            }
         }
     }
 

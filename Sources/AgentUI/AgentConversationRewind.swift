@@ -54,7 +54,7 @@ struct AgentRewindPlan: Equatable {
     /// The plan for editing `snapshot` from its user message `item`, or why it can't be.
     static func make(_ snapshot: AgentChatSnapshot, item: AgentChatItem) -> Result<AgentRewindPlan, AgentRewindUnavailable> {
         guard item.kind == .user, !item.isAutomaticTurn, item.isComplete else { return .failure(.init("Only a message you sent can be edited from here.")) }
-        guard snapshot.provider == .claude else {
+        guard snapshot.provider == .claude || snapshot.provider.spec.wire == .acp else {
             return .failure(.init("\(snapshot.provider.name) can't continue from an earlier message. Use Edit as New Prompt instead."))
         }
         let turns = snapshot.turns ?? []
@@ -64,7 +64,7 @@ struct AgentRewindPlan: Equatable {
         guard let rewindable = turns[index].rewindable else {
             return .failure(.init("This agent service can't rewind a conversation."))
         }
-        guard rewindable else { return .failure(.init("Claude Code can't continue from before this message.")) }
+        guard rewindable else { return .failure(.init("\(snapshot.provider.name) can't continue from before this message.")) }
         if snapshot.status == .working || snapshot.status == .waiting || snapshot.queuedPrompts?.isEmpty == false
             || snapshot.subagents?.contains(where: { $0.status == .running }) == true {
             return .failure(.init("Stop active work and remove queued prompts before editing from here."))

@@ -72,6 +72,36 @@ final class AgentRewindTests: AgentRestoreTestCase {
         XCTAssertEqual(launch.forkPoint, "message-1", "The provider continues from the reply before the message")
     }
 
+    /// An ACP agent can't fork its session, so after a rewind it starts afresh and reads the
+    /// kept conversation as a handoff with the next message.
+    func testRewindingAnACPConversationHandsTheKeptHistoryToAFreshSession() async throws {
+        let root = try storeRoot(), runtimes = RestoreTestRuntimes()
+        let repo = try GitTestRepo(commit: false)
+        try repo.write("shared.txt", "original\n")
+        try repo.commit("initial")
+        let directory = repo.path
+        // A handoff delivers the history with the message, so the work writes nothing named after it.
+        let sessions = try sessions(root: root, runtimes: runtimes, directory: { _ in directory }) { _, _, _ in }
+        defer { sessions.shutdown() }
+        let id = SessionId()
+        _ = try await sessions.handle(.create(session: id, project: ProjectId(), provider: .antigravity))
+        var before = try await sessions.handle(.read(session: id))
+        for text in ["one", "two", "three"] { before = try await turn(sessions, id, text) }
+        XCTAssertEqual(before.turns?.map(\.rewindable), [true, true, true])
+        let reply = try await rewind(sessions, id, at: try user(before, "two"), revision: before.revision, restoreFiles: false)
+        let rewound = try XCTUnwrap(reply.snapshot)
+        XCTAssertEqual(rewound.items.filter { $0.kind == .user }.map(\.text), ["one"])
+        XCTAssertNil(rewound.providerSession, "The old session holds the removed turns")
+
+        _ = try await turn(sessions, id, "again")
+        let runtime = try XCTUnwrap(runtimes.all.last)
+        XCTAssertNil(runtime.launches.last?.forkSource)
+        let delivered = try XCTUnwrap(runtime.sent.last)
+        XCTAssertTrue(delivered.contains("one"), "The kept history goes with the next message")
+        XCTAssertTrue(delivered.contains("again"))
+        XCTAssertFalse(delivered.contains("three"), "Removed turns stay out")
+    }
+
     func testRewindRestoringFilesPutsBackEveryRemovedTurnsFilesAndSurvivesRestart() async throws {
         let root = try storeRoot(), runtimes = RestoreTestRuntimes()
         let (sessions, id, repo, before) = try await conversation(root, runtimes: runtimes)

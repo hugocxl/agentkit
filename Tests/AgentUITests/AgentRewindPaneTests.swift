@@ -83,6 +83,12 @@ final class AgentRewindPaneTests: XCTestCase {
 
         XCTAssertEqual(AgentRewindPlan.make(snapshot(provider: .codex), item: second),
                        .failure(.init("Codex can't continue from an earlier message. Use Edit as New Prompt instead.")))
+        guard case .success(let acpPlan) = AgentRewindPlan.make(snapshot(provider: .antigravity), item: second) else {
+            return XCTFail("An ACP agent continues from an earlier message with a handoff")
+        }
+        XCTAssertEqual(acpPlan.messages, ["(1 attachment)", "Third"])
+        XCTAssertEqual(AgentRewindPlan.make(snapshot(provider: .antigravity, rewindable: false), item: second),
+                       .failure(.init("Antigravity CLI can't continue from before this message.")))
         XCTAssertEqual(AgentRewindPlan.make(snapshot(rewindable: nil), item: second),
                        .failure(.init("This agent service can't rewind a conversation.")))
         XCTAssertEqual(AgentRewindPlan.make(snapshot(rewindable: false), item: second),
