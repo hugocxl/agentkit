@@ -344,6 +344,7 @@ extension AcpAgentRuntimeTests {
         try await runtime.send(text: "Deploy", model: nil, reasoningEffort: nil)
         try await wait(for: recorder) { recorder.transcript["acp-permission:perm-warn"] != nil }
 
+        XCTAssertTrue(runtime.canResumeSession, "agy resumes sessions, so an idle one can stop")
         // Auto mode reviewed the step already, so even a read waits for the user.
         let permission = try XCTUnwrap(recorder.transcript["acp-permission:perm-warn"])
         XCTAssertFalse(permission.isComplete)
@@ -395,6 +396,7 @@ extension AcpAgentRuntimeTests {
         XCTAssertEqual(edit.fileChanges?.first?.diff, "@@ -10,1 +10,1 @@\n-let x = 1\n+let x = 2")
         XCTAssertFalse(edit.input?.contains("toolSummary") ?? true)
 
+        XCTAssertFalse(runtime.canResumeSession, "An agent that can't load its session keeps its process")
         try await runtime.steer(text: "Actually make it 3", attachments: [])
         try await wait(for: recorder) { recorder.statuses.last == .idle }
         let prompts = try fixture.messages().filter { $0["method"] as? String == "session/prompt" }

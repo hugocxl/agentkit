@@ -1,5 +1,6 @@
 import Foundation
 import AgentCore
+import os
 
 // Agent Client Protocol (https://agentclientprotocol.com): JSON-RPC 2.0, one message a line
 // on stdio.
@@ -139,7 +140,16 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
     private var sequence = 0
     private var pending: [String: (Result<Any, Error>) -> Void] = [:]
 
-    private var initialized: [String: Any]?
+    private var initialized: [String: Any]? {
+        didSet {
+            let capabilities = initialized?["agentCapabilities"] as? [String: Any] ?? [:]
+            let sessions = capabilities["sessionCapabilities"] as? [String: Any] ?? [:]
+            let resumes = capabilities["loadSession"] as? Bool == true || sessions["resume"] != nil
+            resumable.withLock { $0 = resumes }
+        }
+    }
+    /// Whether the initialized agent loads or resumes sessions, read without its queue.
+    private let resumable = OSAllocatedUnfairLock(initialState: false)
     private var sessionID: String?
     private var options = AcpSessionOptions()
     /// The selection the session started with, which an empty choice returns to.
@@ -340,6 +350,9 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
                 completeTurn()
             } else {
                 updates.endTurn(interrupted: false, failed: true)
+                if let acp = error as? AcpError, acp.isRateLimit {
+                    onEvent(.activity(AgentChatActivity(kind: .rateLimited, resumesAt: acp.resetsAt, message: "Usage limit reached")))
+                }
                 fail(error.localizedDescription)
             }
         }
@@ -428,6 +441,9 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
     func stop() {
         queue.async { self.close() }
     }
+
+    /// Whether the agent can load or resume its session in a fresh process.
+    var canResumeSession: Bool { resumable.withLock { $0 } }
 
     func terminate() {
         let running: AgentProcess? = queue.sync {
@@ -1083,16 +1099,51 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
 struct AcpError: LocalizedError {
     var code: Int
     var message: String
+    /// The agent stopped at a rate or usage limit, which `resetsAt` may say when ends.
+    var isRateLimit: Bool
+    var resetsAt: Date?
 
-    init(code: Int, message: String) {
+    init(code: Int, message: String, isRateLimit: Bool = false, resetsAt: Date? = nil) {
         self.code = code
         self.message = message
+        self.isRateLimit = isRateLimit
+        self.resetsAt = resetsAt
     }
 
-    init(_ error: [String: Any]) {
+    init(_ error: [String: Any], now: Date = Date()) {
         code = (error["code"] as? NSNumber)?.intValue ?? 0
-        let data = (error["data"] as? [String: Any])?["details"] as? String ?? error["data"] as? String
+        let details = error["data"] as? [String: Any]
+        let data = details?["details"] as? String ?? error["data"] as? String
         message = [error["message"] as? String ?? "The agent reported an error.", data].compactMap { $0 }.joined(separator: ": ")
+        let status = (details?["status"] as? String ?? error["status"] as? String ?? "").uppercased()
+        let lower = message.lowercased()
+        isRateLimit = code == 429 || status == "RESOURCE_EXHAUSTED"
+            || ["rate limit", "rate_limit", "quota_exhausted", "resource_exhausted", "usage limit", "too many requests"].contains { lower.contains($0) }
+        resetsAt = Self.reset(in: details, now: now) ?? Self.reset(in: error, now: now)
+    }
+
+    /// When the limit resets: a timestamp in seconds or milliseconds, an ISO 8601 date, or
+    /// seconds to wait.
+    private static func reset(in values: [String: Any]?, now: Date) -> Date? {
+        guard let values else { return nil }
+        for key in ["resetsAt", "resetAt", "resets_at", "reset_at"] {
+            if let number = values[key] as? NSNumber {
+                let seconds = number.doubleValue
+                if seconds > 1_000_000_000_000 { return Date(timeIntervalSince1970: seconds / 1000) }
+                if seconds > 1_000_000_000 { return Date(timeIntervalSince1970: seconds) }
+            }
+            if let text = values[key] as? String {
+                let iso = ISO8601DateFormatter()
+                iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                if let date = iso.date(from: text) { return date }
+                iso.formatOptions = [.withInternetDateTime]
+                if let date = iso.date(from: text) { return date }
+            }
+        }
+        for key in ["retryAfter", "retry_after", "retryAfterSeconds", "retry_after_seconds"] {
+            if let number = values[key] as? NSNumber, number.doubleValue > 0 { return now.addingTimeInterval(number.doubleValue) }
+        }
+        return nil
     }
 
     /// ACP's `auth_required`, -32000, which Gemini CLI also sends when a session can't sign in.

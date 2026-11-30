@@ -22,6 +22,9 @@ protocol AgentSessionRuntime: Sendable {
     func stop()
     /// Stops, then waits until the provider process has exited, for a host about to exit.
     func terminate()
+    /// Whether a fresh process can carry on this conversation, so an idle one can be
+    /// stopped and started again with the next message.
+    var canResumeSession: Bool { get }
     /// Called once, before the first message: what the provider process starts with.
     func prepare(_ launch: AgentLaunch)
     /// Whether a provider process of it may change files `scope` restores: one launching or
@@ -117,6 +120,7 @@ extension AgentSessionRuntime {
     func prepare(_ launch: AgentLaunch) {}
 
     func terminate() { stop() }
+    var canResumeSession: Bool { true }
 
     func mayRun(in scope: AgentRevertScope) -> Bool { false }
     func isStopping(in scope: AgentRevertScope) -> Bool { false }
@@ -214,6 +218,10 @@ final class AgentSessions: @unchecked Sendable {
         /// The runtime stopped during a turn that carries on when it starts again; see
         /// `AgentRestartResume`.
         var resumeAfterRestart = false
+        /// Wall-clock timer for the earliest scheduled retry.
+        var retryTimer: DispatchSourceTimer?
+        /// Stops an idle provider process its conversation can resume in a fresh one.
+        var idleRetireTimer: DispatchSourceTimer?
 
         init(_ snapshot: AgentChatSnapshot, directory: String) {
             self.snapshot = snapshot
@@ -356,11 +364,23 @@ final class AgentSessions: @unchecked Sendable {
     private static let callbackKey = DispatchSpecificKey<ObjectIdentifier>()
     var composerCatalog: (@Sendable (AgentComposerContextRequest) async throws -> AgentComposerContextReply)?
     private var stopping = false
+    /// How long an idle provider process stays alive before it is stopped, to be started
+    /// again with the next message; 0 keeps it.
+    let idleRuntimeTimeout: TimeInterval
+    /// The pause between conversations resuming at once after a restart, so their providers
+    /// don't all start together.
+    let restartResumeStagger: TimeInterval
+    /// Told, on the callbacks queue, when whether any conversation is working changes; a host
+    /// can keep the Mac awake meanwhile.
+    var activeWorkChanged: @Sendable (Bool) -> Void = { _ in }
+    private var hasActiveWork = false
 
     init(root: URL, projectDirectory: @escaping @Sendable (ProjectId) throws -> String,
          changed: @escaping @Sendable (SessionId, UInt64) -> Void = { _, _ in },
          submissionTimeout: TimeInterval = 120,
          interruptTimeout: TimeInterval = 15,
+         idleRuntimeTimeout: TimeInterval = 20 * 60,
+         restartResumeStagger: TimeInterval = 0.15,
          retention: AgentConversationRetention = .keepClosed,
          now: @escaping @Sendable () -> Date = { Date() },
          deletionCleanups: [AgentDeletionCleanup] = [],
@@ -378,6 +398,8 @@ final class AgentSessions: @unchecked Sendable {
         self.projectDirectory = projectDirectory
         self.submissionTimeout = submissionTimeout
         self.interruptTimeout = interruptTimeout
+        self.idleRuntimeTimeout = idleRuntimeTimeout
+        self.restartResumeStagger = restartResumeStagger
         self.changed = changed
         self.retention = retention
         self.now = now
@@ -483,7 +505,15 @@ final class AgentSessions: @unchecked Sendable {
     /// has set up how providers launch, as a resume starts a provider.
     func resumeWorkEndedByRestart() {
         queue.async { [self] in
-            for entry in entries.values where entry.resumeAfterRestart { resumeAfterRestart(entry) }
+            let resuming = entries.values.filter(\.resumeAfterRestart).sorted { $0.snapshot.session < $1.snapshot.session }
+            for (index, entry) in resuming.enumerated() {
+                guard index > 0, restartResumeStagger > 0 else { resumeAfterRestart(entry); continue }
+                let session = entry.snapshot.session
+                queue.asyncAfter(deadline: .now() + restartResumeStagger * Double(index)) { [weak self] in
+                    guard let self, !self.stopping, self.entries[session] === entry, entry.resumeAfterRestart else { return }
+                    self.resumeAfterRestart(entry)
+                }
+            }
         }
     }
 
@@ -1699,6 +1729,7 @@ final class AgentSessions: @unchecked Sendable {
                 }
                 continuation.resume(returning: entry.snapshot)
                 self.drainInbox(entry)
+                if entry.snapshot.status == .idle { self.scheduleIdleRetire(entry) }
             }
         }
     }
@@ -1916,6 +1947,7 @@ final class AgentSessions: @unchecked Sendable {
         }
         drainInbox(entry)
         if case .providerSession = event { persist(entry) }
+        if entry.snapshot.status == .idle { scheduleIdleRetire(entry) } else { cancelIdleRetire(entry) }
     }
 
     /// A new conversation `id` holding `from`'s transcript and choices. Its
@@ -2141,6 +2173,8 @@ final class AgentSessions: @unchecked Sendable {
 
     private func close(_ entry: Entry) {
         guard entry.snapshot.status != .closed else { return }
+        cancelIdleRetire(entry)
+        entry.retryTimer?.cancel(); entry.retryTimer = nil
         entry.deliveryCancelled = true
         entry.closedAt = now()
         // A retry waits for the conversation to be reopened and asked again.
@@ -2345,6 +2379,7 @@ final class AgentSessions: @unchecked Sendable {
     /// Stops the provider process. Agents it still runs stop with it; `reason` says why
     /// in the transcript when that is news to the user.
     private func retireRuntime(_ entry: Entry, reason: String? = nil) {
+        cancelIdleRetire(entry)
         let running = entry.snapshot.subagents?.filter { $0.status == .running }.count ?? 0
         if running > 0, let reason {
             entry.snapshot.items.append(AgentChatItem(kind: .notice, text: AgentRuntime.stoppedAgents(running, because: reason)))
@@ -2699,6 +2734,8 @@ final class AgentSessions: @unchecked Sendable {
             stopping = true
             var runtimes: [any AgentSessionRuntime] = []
             for entry in entries.values {
+                cancelIdleRetire(entry)
+                entry.retryTimer?.cancel(); entry.retryTimer = nil
                 entry.pendingSubmission?.task?.cancel()
                 entry.generation = UUID()
                 if let runtime = entry.runtime { runtimes.append(runtime) }
@@ -2719,6 +2756,7 @@ final class AgentSessions: @unchecked Sendable {
                 saveChildren(entry)
                 settleSubmission(entry)
             }
+            updateActiveWork()
             return runtimes
         }
         // Each waits for its own provider to exit, so stop them together, with the
@@ -2769,6 +2807,7 @@ final class AgentSessions: @unchecked Sendable {
     }
 
     private func touch(_ entry: Entry) {
+        defer { updateActiveWork() }
         guard !entry.resetting, entries[entry.snapshot.session] === entry else { return }
         notifyActivity(entry.snapshot, entry.directory)
         bound(entry)
@@ -3951,13 +3990,23 @@ extension AgentSessions {
     }
 
     /// Wakes when the earliest scheduled retry of `entry` is due.
+    /// The timer runs on wall-clock time, so a Mac that slept through the reset retries as it
+    /// wakes rather than hours later.
     private func armRetries(_ entry: Entry) {
+        entry.retryTimer?.cancel()
+        entry.retryTimer = nil
         guard let due = entry.snapshot.turns?.compactMap({ $0.rateLimit?.retried == true ? nil : $0.rateLimit?.retryAt }).min() else { return }
         let delay = max(0, due.timeIntervalSince(now()))
-        queue.asyncAfter(deadline: .now() + min(delay, 365 * 86_400)) { [weak self] in
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(wallDeadline: .now() + min(delay, 365 * 86_400) + 0.01)
+        timer.setEventHandler { [weak self, weak entry] in
+            entry?.retryTimer?.cancel()
+            entry?.retryTimer = nil
             guard let self, !self.stopping else { return }
             Task { await self.fireDueRetries() }
         }
+        entry.retryTimer = timer
+        timer.resume()
     }
 
     /// Sends again every prompt whose scheduled retry is due by the injected clock, and
@@ -4033,5 +4082,54 @@ extension AgentSessions {
         case .ended?: "The response ended before this request was answered."
         default: "This request was already answered."
         }
+    }
+}
+
+// MARK: Idle providers and active work
+
+extension AgentSessions {
+    /// Stops an idle provider process after `idleRuntimeTimeout` when its conversation can
+    /// resume in a fresh one with the next message, freeing its memory and files. Call on `queue`.
+    private func scheduleIdleRetire(_ entry: Entry) {
+        cancelIdleRetire(entry)
+        guard idleRuntimeTimeout > 0, !stopping, retirable(entry) else { return }
+        let session = entry.snapshot.session, generation = entry.generation
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + idleRuntimeTimeout)
+        timer.setEventHandler { [weak self, weak entry] in
+            guard let self, let entry else { return }
+            entry.idleRetireTimer?.cancel()
+            entry.idleRetireTimer = nil
+            guard !self.stopping, self.entries[session] === entry, entry.generation == generation, self.retirable(entry) else { return }
+            self.retireRuntime(entry)
+        }
+        entry.idleRetireTimer = timer
+        timer.resume()
+    }
+
+    private func cancelIdleRetire(_ entry: Entry) {
+        entry.idleRetireTimer?.cancel()
+        entry.idleRetireTimer = nil
+    }
+
+    /// Whether `entry`'s provider is idle and its conversation resumes in a fresh process.
+    private func retirable(_ entry: Entry) -> Bool {
+        guard let runtime = entry.runtime, runtime.canResumeSession,
+              entry.snapshot.status == .idle, entry.snapshot.providerSession != nil,
+              !entry.submitting, !entry.steering, entry.deliveryID == nil, entry.interrupting == nil,
+              entry.approving.isEmpty, entry.pendingSubmission == nil,
+              entry.snapshot.subagents?.contains(where: { $0.status == .running }) != true else { return false }
+        return true
+    }
+
+    /// Tells the host when whether any conversation works, or runs agents, changes.
+    private func updateActiveWork() {
+        let active = !stopping && entries.values.contains { entry in
+            entry.snapshot.status == .working || entry.snapshot.subagents?.contains(where: { $0.status == .running }) == true
+        }
+        guard active != hasActiveWork else { return }
+        hasActiveWork = active
+        let changed = activeWorkChanged
+        callbacks.async { changed(active) }
     }
 }

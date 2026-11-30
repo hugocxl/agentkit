@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.12.3 - 2026-11-30
+
+### Changed
+
+- Retries keep wall-clock time across restarts, idle agents stop until needed, and the Mac stays awake while agents work.
+
 ## 1.12.2 - 2026-11-30
 
 ### Changed

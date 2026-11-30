@@ -1,5 +1,6 @@
 import Foundation
 import AgentCore
+import os
 
 /// Host-provided context for a provider process. Conversation and fork identities
 /// are managed by the runtime and cannot be overridden by the host.
@@ -39,6 +40,20 @@ public final class AgentRuntimeService: @unchecked Sendable {
     /// Tests learn here that a shutdown was admitted, before it stops anything.
     var shutdownAdmitted: (@Sendable () -> Void)?
     private let applicationToolsOnly: Bool
+    /// Held while any conversation works, so the Mac doesn't idle-sleep mid-turn.
+    let sleepAssertion = AgentSleepAssertion(reason: "Agents are working")
+    private let keepAwake = OSAllocatedUnfairLock(initialState: true)
+    private let working = OSAllocatedUnfairLock(initialState: false)
+
+    /// Whether the Mac stays awake, though its display may sleep, while any conversation
+    /// works or runs agents. On by default; closing a laptop's lid still sleeps it.
+    public var keepsMacAwakeWhileWorking: Bool {
+        get { keepAwake.withLock { $0 } }
+        set {
+            keepAwake.withLock { $0 = newValue }
+            sleepAssertion.hold(newValue && working.withLock { $0 })
+        }
+    }
 
     /// Configure callbacks before serving requests. They run in order on a queue of their
     /// own, never the conversations', so one may call back into the service, even to shut it
@@ -155,6 +170,10 @@ public final class AgentRuntimeService: @unchecked Sendable {
                                    executable: executables[provider], tools: tools, onEvent: callback)
             })
         sessions.providers = { providerStore.provider($0, kind: $1) }
+        sessions.activeWorkChanged = { [sleepAssertion, keepAwake, working] active in
+            working.withLock { $0 = active }
+            sleepAssertion.hold(active && keepAwake.withLock { $0 })
+        }
         titles.onChange = { [weak sessions] in sessions?.publishActivity() }
         if let toolSignature { sessions.applicationToolSignature = toolSignature }
         sessions.otherProvidersMayRun = { [discoveries] in discoveries.mayRun(in: $0) }
@@ -273,6 +292,7 @@ public final class AgentRuntimeService: @unchecked Sendable {
         let stopped = DispatchGroup()
         DispatchQueue.global(qos: .utility).async(group: stopped) { discoveries.shutdown() }
         sessions.shutdown()
+        sleepAssertion.hold(false)
         stopped.wait()
         observations.finish()
         // A model catalog read after this can't overwrite a newer one the next owner saves.

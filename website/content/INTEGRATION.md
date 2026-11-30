@@ -25,7 +25,7 @@ One Swift package, three library products:
 Add `https://github.com/hugocxl/agentkit.git` in Xcode's package dependencies, or add:
 
 ```swift
-.package(url: "https://github.com/hugocxl/agentkit.git", from: "1.12.2")
+.package(url: "https://github.com/hugocxl/agentkit.git", from: "1.12.3")
 ```
 
 Select the products your target needs:
@@ -235,6 +235,8 @@ Before application termination:
 1. Await `conversation.flushDraft()` for each controller.
 2. Dispose the conversation controllers.
 3. Run `workspace.shutdown()` off the main actor and wait for it to return.
+
+While any conversation works or runs agents, the workspace keeps the Mac from idle-sleeping, though its display may sleep; set `keepsMacAwakeWhileWorking` to false to leave sleep to the system. A provider process idle for 20 minutes stops, and the next message starts it again on the same provider conversation where the provider can resume one. A retry scheduled for a usage limit's reset keeps wall-clock time, so a Mac that slept through the reset sends it as it wakes, and it survives a restart.
 
 Shutdown interrupts running work, saves state, finishes observers, and releases the workspace lock. It is idempotent. A turn it cut short carries on by itself the next time the workspace opens, as one cut short by a crash does, unless the person was stopping it or three such resumes in a row made no progress. The example demonstrates an AppKit termination handler that keeps the main run loop available while the draft is saved. An agent cannot outlive its host process without an application-owned helper or daemon.
 

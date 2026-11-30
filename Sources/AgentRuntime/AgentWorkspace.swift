@@ -69,6 +69,13 @@ public final class AgentWorkspace: @unchecked Sendable {
     /// Configured agent providers and their health checks for this workspace.
     public var providers: AgentProviderStore { runtime.providers }
 
+    /// Whether the Mac stays awake, though its display may sleep, while any conversation
+    /// works or runs agents. On by default.
+    public var keepsMacAwakeWhileWorking: Bool {
+        get { runtime.keepsMacAwakeWhileWorking }
+        set { runtime.keepsMacAwakeWhileWorking = newValue }
+    }
+
     /// Agent settings' access to the providers, with each one's models as this workspace
     /// lists them; pass it to `AgentSettingsWindowController.show(_:)`.
     public var providerManagement: AgentProviderManagement {
