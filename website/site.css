@@ -2,9 +2,5 @@
    the documented spacing tokens are used here: no new colors, fonts, sizes,
    weights, radii, shadows or gradients. */
 
-/* The single filled action keeps section spacing above it. */
-.ds-opening > .ds-button { margin-top: var(--ds-space-7) }
-
-
 /* Docs: long inline identifiers and URLs wrap instead of widening a phone screen. */
 .ds-section :where(p, li) > code { overflow-wrap: anywhere }

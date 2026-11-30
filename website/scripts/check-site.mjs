@@ -71,15 +71,24 @@ for (const name of pages) {
     "Changelog changelog.html",
     "GitHub https://github.com/hugocxl/agentkit",
   ]);
-  assert.ok(doc.querySelector('.ds-masthead > button.ds-theme[data-ds-theme][aria-label] > svg.ds-icon[data-icon="contrast"]'), `${name}: theme button`);
+  // 0.3 nav bar: wordmark, a nav of at most three items each led by an icon, one page link, the theme button.
+  const masthead = doc.querySelector(".ds-masthead");
+  assert.deepEqual([...masthead.children].map((el) => el.tagName + (el.className ? `.${el.className}` : "")), ["A.ds-wordmark", "NAV", "A", "BUTTON.ds-theme"], `${name}: masthead parts`);
+  const navItems = masthead.querySelectorAll(':scope > nav[aria-label="Main"] > a');
+  assert.ok(navItems.length <= 3, `${name}: at most three nav items`);
+  for (const a of navItems) assert.ok(a.firstElementChild?.matches("svg.ds-icon[data-icon]"), `${name}: nav item ${a.textContent.trim()} icon`);
+  assert.deepEqual([...navItems].map((a) => a.firstElementChild.dataset.icon), ["book-open", "calendar"], `${name}: nav icons`);
+  const current = [...masthead.querySelectorAll('[aria-current="page"]')].map((a) => a.getAttribute("href"));
+  assert.deepEqual(current, [...navItems].some((a) => a.getAttribute("href") === name) ? [name] : [], `${name}: current nav item`);
+  assert.ok(masthead.querySelector(':scope > button.ds-theme[data-ds-theme][aria-label] > svg.ds-icon[data-icon="contrast"]'), `${name}: theme button`);
+  // No sound switch: the site does not load system/sounds.js.
+  assert.equal(doc.querySelectorAll(".ds-sound, [data-ds-sound], .ds-subnav").length, 0, `${name}: no sound switch or second bar`);
+  assert.ok(!doc.querySelector('script[src="system/sounds.js"]'), `${name}: sounds.js not loaded`);
   assert.deepEqual(linkList(doc.querySelector(".ds-footer")), [
-    "Tab https://hugocxl.github.io/tab/",
-    "Quickshot https://hugocxl.github.io/quickshot/",
-    "AgentKit https://hugocxl.github.io/agentkit/",
-    "GitHub https://github.com/hugocxl/agentkit",
-    "License https://github.com/hugocxl/agentkit/blob/main/LICENSE",
-    "@hugocxl https://github.com/hugocxl",
+    "GitHub https://github.com/hugocxl",
+    "npm https://www.npmjs.com/~hugocxl",
   ]);
+  assert.equal(doc.querySelector(".ds-footer > ul:first-child").textContent.trim(), "© 2026 Hugo Corta", `${name}: footer credit`);
   assert.ok(doc.querySelectorAll(".ds-accent, .ds-dot").length <= 2, `${name}: accent budget`);
   assert.ok(doc.querySelectorAll(".ds-button").length <= 1, `${name}: one filled button`);
   assert.equal(doc.querySelectorAll("main article.ds-column.ds-opening").length, 1, `${name}: one column`);
@@ -108,7 +117,7 @@ for (const name of pages) {
 
 // Recipe order, read from the article's children.
 const kind = (el) =>
-  el.matches(".ds-statement") ? "statement"
+  el.matches(".ds-hero") ? "hero"
   : el.matches(".ds-title") ? "title"
   : el.matches(".ds-meta") ? "meta"
   : el.matches(".ds-section") ? "section"
@@ -119,12 +128,17 @@ const kind = (el) =>
   : `?${el.tagName}`;
 const sequence = (name) => [...docs.get(name).querySelector("main article").children].map(kind).join(" ");
 
-// home: masthead statement meta? section (figure-wide | figure-grid) section* (button | form)? footer
+// home: masthead hero (figure-wide | figure-grid) (section | figure-wide | figure-grid)* form? footer
 const home = docs.get("index.html");
-assert.match(sequence("index.html"), /^statement( meta)? section (figure-wide|figure-grid)( section)*( button| form)?$/, `home order: ${sequence("index.html")}`);
-assert.equal(home.querySelectorAll(".ds-dot").length, 1);
+assert.match(sequence("index.html"), /^hero (figure-wide|figure-grid)( section| figure-wide| figure-grid)*( form)?$/, `home order: ${sequence("index.html")}`);
+const hero = home.querySelector(".ds-hero");
+assert.deepEqual([...hero.children].map((el) => el.tagName + (el.className ? `.${el.className}` : "")), ["P.ds-eyebrow", "H1", "P", "P.ds-actions"], "hero parts");
+assert.equal(hero.querySelector(".ds-eyebrow").textContent.trim(), "AgentKit", "hero eyebrow");
+assert.ok(hero.querySelector("h1 > .ds-accent:last-child"), "hero accent phrase ends the headline");
+assert.ok(hero.querySelector('.ds-actions > a.ds-more > svg.ds-icon[data-icon="arrow-right"]:last-child'), "hero secondary button");
+assert.match(hero.querySelector(".ds-more").textContent, new RegExp(`Version ${version.replaceAll(".", "\\.")}`));
+assert.equal(home.querySelectorAll(".ds-dot").length, 0);
 assert.equal(home.querySelectorAll(".ds-accent").length, 1);
-assert.match(home.querySelector(".ds-meta").textContent, new RegExp(`Version ${version.replaceAll(".", "\\.")}`));
 const grid = home.querySelector(".ds-grid");
 assert.equal(grid.children.length, Number(grid.dataset.columns), "grid columns");
 assert.equal(home.querySelector(".ds-button").getAttribute("href"), "docs.html");
@@ -160,6 +174,11 @@ for (const a of docsPage.querySelectorAll("a[href]")) {
 const css = readFileSync("site.css", "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
 assert.doesNotMatch(css, /#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(|oklch\(/i, "site.css: literal color");
 assert.doesNotMatch(css, /box-shadow|text-shadow|gradient|font-family|font-weight|border-radius:\s*\d/i, "site.css: off-token style");
+// 0.3 has no monospace face: code is set in the sans.
+assert.doesNotMatch(css, /mono|menlo|courier|--ds-size-mono/i, "site.css: monospace");
+for (const [name, doc] of docs) {
+  for (const el of doc.querySelectorAll("[style]")) assert.doesNotMatch(el.getAttribute("style"), /mono|font-family/i, `${name}: inline font`);
+}
 for (const [, property] of css.matchAll(/var\((--[\w-]+)/g)) assert.match(property, /^--ds-/, `site.css: ${property}`);
 
 console.log(`Site verified: ${pages.length} pages, ${links} local links.`);

@@ -107,13 +107,16 @@ const replaceAsync = async (text, pattern, replace) => {
   const parts = await Promise.all([...text.matchAll(pattern)].map((match) => replace(...match)));
   return text.replace(pattern, () => parts.shift());
 };
-async function render(template, values) {
+// The nav item for the page itself carries aria-current="page".
+const masthead = (page) =>
+  partial("masthead").replace(/(<nav[\s\S]*?<\/nav>)/, (nav) => nav.replace(`href="${page}"`, `href="${page}" aria-current="page"`));
+async function render(page, template, values) {
   let html = template
     .replace(/\{\{head ([^}]*)\}\}/, (_, args) => {
       const attributes = Object.fromEntries([...args.matchAll(/(\w+)="([^"]*)"/g)].map((m) => [m[1], m[2]]));
       return partial("head").replace(/\{\{(\w+)\}\}/g, (__, key) => attributes[key] ?? "");
     })
-    .replace("{{masthead}}", partial("masthead"))
+    .replace("{{masthead}}", masthead(page))
     .replace("{{footer}}", partial("footer"));
   html = await replaceAsync(html, /\{\{icon ([\w-]+)\}\}/g, (_, name) => icon(name));
   html = await replaceAsync(html, /\{\{vector ([\w-]+)\}\}/g, (_, name) => vector(name));
@@ -139,7 +142,7 @@ const values = {
   changelog: changelog.html,
 };
 for (const page of ["index.html", ...Object.values(pages)]) {
-  writeFileSync(`${out}/${page}`, await render(read(page), values));
+  writeFileSync(`${out}/${page}`, await render(page, read(page), values));
 }
 writeFileSync(`${out}/.nojekyll`, "");
 console.log(`Built the AgentKit ${version} site.`);
