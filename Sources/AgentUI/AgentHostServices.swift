@@ -29,6 +29,10 @@ public struct AgentHostServices {
     public var openAgentSettings: ((String?) -> Void)?
     /// Opens the host's agent settings with its Add Provider form.
     public var addAgentProvider: (() -> Void)?
+    /// Shows past conversations in the host's own view instead of AgentKit's picker, as
+    /// `/resume` and `showHistory()` do. Load the history, show its entries, and pass the
+    /// chosen one to the closure, which continues it as AgentKit's picker would.
+    public var presentHistory: ((AgentConversationHistory, @escaping (AgentConversationHistory.Entry) -> Void) -> Void)?
 
     /// Creates host services. Omitted integrations report that the action is unavailable.
     public init(directory: @escaping () -> String? = { nil }, isLocal: @escaping () -> Bool = { false }) {

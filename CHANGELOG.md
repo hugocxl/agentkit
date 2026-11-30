@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.11.0 - 2026-11-30
+
+### Added
+
+- Tab's agent management, with APIs to draw your own settings, history and new conversations.
+
 ## 1.10.1 - 2026-11-27
 
 ### Fixed

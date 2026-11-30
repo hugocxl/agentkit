@@ -35,8 +35,14 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
     private var initialPreferences: AgentComposerPreferences?
     private var savePreferences: ((AgentComposerPreferences?) -> Void)?
     private func persistSelection(access: AgentAccessMode? = nil) {
-        savePreferences?(.init(provider: selection.provider, providerID: selection.providerID, model: selection.model,
-                               effort: reasoningEffort, access: access ?? snapshot?.accessMode))
+        var preferences = composerPreferences
+        if let access { preferences.access = access }
+        savePreferences?(preferences)
+    }
+    /// The provider, model, effort and access the next message uses.
+    var composerPreferences: AgentComposerPreferences {
+        .init(provider: selection.provider, providerID: selection.providerID, model: selection.model,
+              effort: reasoningEffort, access: snapshot?.accessMode)
     }
     var confirmClose: (() async -> Bool)?
     var onNewConversation: (() -> Void)? { didSet { updateForkAvailability() } }
@@ -46,6 +52,9 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
     var importHistory: ((AgentHistoryEntry, SessionId) async throws -> AgentChatSnapshot)?
     /// Kept conversations: archive, reopen and confirmed permanent deletion.
     var library: ((AgentConversationLibraryRequest) async throws -> AgentConversationLibraryReply)?
+    /// Shows past conversations in the host's own history instead of AgentKit's picker;
+    /// the second closure continues the one chosen.
+    var presentHistory: ((AgentConversationHistory, @escaping (AgentConversationHistory.Entry) -> Void) -> Void)?
     /// Asks whether to reopen or delete a kept conversation; nil asks with a sheet.
     var chooseKeptAction: ((AgentSavedConversation) async -> AgentKeptAction?)?
     /// Shows a conversation this pane doesn't hold, beside it.
@@ -128,7 +137,6 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         var providers: [AgentProviderConfig]
         var health: [String: AgentProviderHealth]
         var providersLoaded = false
-        var settingsAvailable = false
     }
     var connectionGeneration: UInt64 = 0
     var needsAuthoritativeSnapshot = false
@@ -1628,22 +1636,32 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         control.performClick(nil)
     }
 
+    /// The past conversations this one can continue, for the history picker or a host's own.
+    func makeHistory() -> AgentConversationHistory {
+        AgentConversationHistory(project: authoritativeProject ?? project, excluding: session,
+                                 providers: { [weak self] in self?.providers ?? [] },
+                                 history: loadHistory, importHistory: importHistory, library: library)
+    }
+
+    /// Lists past conversations in the host's history, given one, else AgentKit's picker.
     func showHistory() {
         guard !disposed, historyTask == nil, loadHistory != nil || library != nil else { return }
-        let loadHistory = loadHistory, library = library, project = authoritativeProject ?? project
+        let history = makeHistory()
         errorMessage = nil
         dismissNotice()
+        if let presentHistory {
+            presentHistory(history) { [weak self] entry in self?.continueConversation(entry) }
+            return
+        }
         historyTask = Task { [weak self] in
             defer {
                 self?.historyTask = nil
                 self?.updateControls()
             }
             do {
-                var kept: [AgentSavedConversation] = []
-                if let library, case .list(let list) = try await library(.list(project: project)) { kept = list }
-                let entries = try await loadHistory?() ?? AgentHistoryReply(entries: [])
+                try await history.load()
                 guard let self, !Task.isCancelled, !self.disposed else { return }
-                self.presentHistory(entries, kept: kept)
+                self.presentHistory(history)
             } catch is CancellationError {
             } catch {
                 guard let self, !Task.isCancelled, !self.disposed else { return }
@@ -1653,34 +1671,28 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         updateControls()
     }
 
-    private func presentHistory(_ reply: AgentHistoryReply, kept: [AgentSavedConversation] = []) {
+    private func presentHistory(_ history: AgentConversationHistory) {
         historyPicker?.close()
         let picker = AgentSearchPicker(title: "Continue conversation", placeholder: "Search titles or providers…", theme: surface.theme)
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .short
-        let keptEntries: [AgentSearchPicker.Entry] = kept.filter { $0.session != session }.map { conversation in
-            let closed = conversation.closedAt.map { " · closed " + formatter.localizedString(for: $0, relativeTo: Date()) } ?? ""
-            let expires = conversation.expiresAt.map { " · deleted " + formatter.localizedString(for: $0, relativeTo: Date()) } ?? ""
-            return .init(id: "kept:" + conversation.session.description, title: conversation.title,
-                         detail: (conversation.origin == .cleared ? "Cleared" : "Archived") + " · " + conversation.provider.name + closed + expires)
-        }
-        picker.update(keptEntries + reply.entries.map { entry in
-            .init(id: entry.id, title: entry.title, detail: historySource(entry) + " · " + formatter.localizedString(for: entry.updatedAt, relativeTo: Date()))
-        }, note: reply.truncated ? "Showing the newest 200 conversations. Older results were omitted by the server."
-            : reply.entries.isEmpty && keptEntries.isEmpty ? "No other saved conversations in this folder."
-            : keptEntries.isEmpty ? "Conversations saved for this folder" : "Archived conversations first, then provider sessions for this folder")
+        picker.update(history.entries.map { .init(id: $0.id, title: $0.title, detail: $0.detail) }, note: history.note ?? "")
         picker.onSelect = { [weak self] id in
-            if id.hasPrefix("kept:"), let conversation = kept.first(where: { "kept:" + $0.session.description == id }) {
-                self?.historyPicker?.close()
-                self?.openKept(conversation)
-                return
-            }
-            guard let entry = reply.entries.first(where: { $0.id == id }) else { return }
-            self?.resumeHistory(entry)
+            guard let entry = history.entries.first(where: { $0.id == id }) else { return }
+            if case .kept = entry.source { self?.historyPicker?.close() }
+            self?.continueConversation(entry)
         }
         picker.onClose = { [weak self] in self?.historyPicker = nil }
         historyPicker = picker
         picker.present(in: surface.window)
+    }
+
+    /// Continues a past conversation as the history picker does: a kept one reopens beside
+    /// this one or is deleted, and a provider's takes this one over when it is unused,
+    /// else opens beside it.
+    func continueConversation(_ entry: AgentConversationHistory.Entry) {
+        switch entry.source {
+        case .kept(let conversation): openKept(conversation)
+        case .provider(let saved): resumeHistory(saved)
+        }
     }
 
     private func resumeHistory(_ entry: AgentHistoryEntry) {
@@ -1973,14 +1985,6 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         } else {
             openAgentSettings?(nil)
         }
-    }
-
-    /// Who saved a past conversation: its provider's name, with the kind's when the name is the account's own.
-    private func historySource(_ entry: AgentHistoryEntry) -> String {
-        guard let config = providers.first(where: { $0.id == entry.providerID }), config.title != entry.provider.name else {
-            return entry.provider.name
-        }
-        return "\(entry.provider.name) · \(config.title)"
     }
 
     var canSend: Bool {
@@ -2417,25 +2421,7 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         guard let item = (sender as? NSMenuItem) ?? surface.model.selectedItem else { return }
         if let value = item.representedObject as? AgentModelSelection {
             selectModel(provider: value.provider, providerID: value.providerKey, model: value.model)
-        } else if item.representedObject as? String == "refresh-models" {
-            modelCatalogLoadedAt = .distantPast
-            menuState = nil
-            refreshModelCatalog(force: true)
-        } else if item.representedObject as? String == "open-agent-settings" {
-            setUpProviders()
-        } else if item.representedObject as? String == "agent-settings" {
-            openAgentSettings?(selection.providerKey)
         }
-    }
-
-    @objc private func setUpSelected(_ sender: NSMenuItem) {
-        guard let provider = sender.representedObject as? String else { return }
-        openAgentSettings?(provider)
-    }
-
-    @objc private func signInSelected(_ sender: NSMenuItem) {
-        guard let command = sender.representedObject as? String else { return }
-        openTerminal?(command)
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -2464,7 +2450,7 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         let state = PickerState(selection: selection, effort: reasoningEffort,
                                 handsOff: switchingHandsOff,
                                 resolvedModel: effectiveModel, providers: menuProviders, health: providerHealth,
-                                providersLoaded: providersLoaded, settingsAvailable: openAgentSettings != nil)
+                                providersLoaded: providersLoaded)
         guard menuState != state else { return }
         menuState = state
         let displayedSelection = AgentModelSelection(provider: selection.provider, providerID: selection.providerID, model: effectiveModel)
@@ -2489,19 +2475,6 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
                 reason.isEnabled = false
                 reason.toolTip = unavailable.detail
                 models.addItem(reason)
-                if let command = unavailable.signInCommand, openTerminal != nil {
-                    let signIn = NSMenuItem(title: "Sign In in a Terminal…", action: #selector(signInSelected(_:)), keyEquivalent: "")
-                    signIn.target = self
-                    signIn.representedObject = command
-                    signIn.toolTip = "Runs \(command)"
-                    models.addItem(signIn)
-                } else if openAgentSettings != nil {
-                    let setUp = NSMenuItem(title: unavailable.setUpTitle, action: #selector(setUpSelected(_:)), keyEquivalent: "")
-                    setUp.target = self
-                    setUp.representedObject = key
-                    setUp.toolTip = "Opens \(config.title) in Agent Settings"
-                    models.addItem(setUp)
-                }
                 models.addItem(.separator())
             }
             menuLogos[menu.items.count] = config
@@ -2536,27 +2509,12 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
                 models.addItem(item)
             }
         }
+        // The menu chooses the model and effort only: providers are set up in agent settings.
         let noProvider = menuProviders.isEmpty && providersLoaded
         if noProvider {
             let empty = NSMenuItem(title: providers.isEmpty ? "No providers added" : "Every provider is off", action: nil, keyEquivalent: "")
             empty.isEnabled = false
             menu.addItem(empty)
-            if openAgentSettings != nil {
-                let title = providers.isEmpty && addAgentProvider != nil ? "Add Provider…" : "Open Agent Settings…"
-                let open = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-                open.representedObject = "open-agent-settings"
-                menu.addItem(open)
-            }
-        }
-        menu.addItem(.separator())
-        let refreshModels = NSMenuItem(title: "Refresh models…", action: nil, keyEquivalent: "")
-        refreshModels.representedObject = "refresh-models"
-        menu.addItem(refreshModels)
-        if openAgentSettings != nil, !noProvider {
-            let settings = NSMenuItem(title: "Agent Settings…", action: nil, keyEquivalent: "")
-            settings.representedObject = "agent-settings"
-            settings.toolTip = "Add providers and accounts, and choose which models the menu offers"
-            menu.addItem(settings)
         }
         surface.model.menu = menu
         surface.model.menuLogos = menuLogos
@@ -2765,6 +2723,7 @@ extension AgentPaneController {
         openTerminal = host.runCommand
         openAgentSettings = host.openAgentSettings
         addAgentProvider = host.addAgentProvider
+        presentHistory = host.presentHistory
         if providerSettingsObserver == nil {
             providerSettingsObserver = NotificationCenter.default.addObserver(
                 forName: .agentProviderSettingsDidChange, object: nil, queue: .main) { [weak self] _ in

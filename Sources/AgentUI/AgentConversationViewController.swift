@@ -120,6 +120,24 @@ public final class AgentConversationViewController: NSViewController {
         open(provider)
         return true
     }
+    /// Lists past conversations to continue: the host's view through
+    /// `AgentHostServices.presentHistory`, else AgentKit's picker. False when the
+    /// connection keeps no history.
+    @discardableResult
+    public func showHistory() -> Bool {
+        guard connection.history != nil || connection.library != nil else { return false }
+        controller.showHistory()
+        return true
+    }
+    /// The past conversations this one can continue, for a view of the host's own.
+    public func makeHistory() -> AgentConversationHistory { controller.makeHistory() }
+    /// Continues a past conversation as AgentKit's history picker does: a provider's takes
+    /// this conversation over while it is unused, else opens through `onShowConversation`;
+    /// an archived one asks whether to reopen or delete it.
+    public func continueConversation(_ entry: AgentConversationHistory.Entry) { controller.continueConversation(entry) }
+    /// The provider, model, effort and access a new conversation started from this one
+    /// begins with, as `restorePreferences` takes them.
+    public var newConversationPreferences: AgentComposerPreferences { controller.composerPreferences }
     public func stopVoice() { controller.didHide() }
     public func canClose() async -> Bool { await controller.willClose() }
     /// Stops the conversation and cancels queued prompts after the host has approved closing it.

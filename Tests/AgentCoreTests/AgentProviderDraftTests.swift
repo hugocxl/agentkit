@@ -117,11 +117,43 @@ final class AgentProviderDraftTests: XCTestCase {
         let behind = AgentProviderHealth(provider: "claude", installed: true, version: "2.1.1", auth: .signedIn, checkedAt: Date(),
                                          versionAdvisory: .init(status: .behindLatest, latestVersion: "2.1.9", canUpdate: true))
         XCTAssertEqual(AgentProviderSummary.badge(claude, health: behind, run: nil), "Update")
-        XCTAssertEqual(AgentProviderSummary.status(claude, health: behind), "2.1.1 · Signed in · 2.1.9 available")
+        XCTAssertEqual(AgentProviderSummary.listTitle(claude, health: behind), "Claude Code 2.1.1")
+        XCTAssertEqual(AgentProviderSummary.status(claude, health: behind), "Signed in · 2.1.9 available")
+        XCTAssertEqual(AgentProviderSummary.detail(claude, health: behind), "Version 2.1.1 · Signed in")
         var off = claude
         off.enabled = false
-        XCTAssertEqual(AgentProviderSummary.badge(off, health: behind, run: nil), "Off")
+        XCTAssertNil(AgentProviderSummary.badge(off, health: behind, run: nil), "the status line says it is off")
+        XCTAssertEqual(AgentProviderSummary.status(off, health: behind), "Off")
+        XCTAssertEqual(AgentProviderSummary.listTitle(off, health: behind), "Claude Code")
         XCTAssertEqual(AgentProviderSummary.modelDetail(.init(id: "opus[1m]", title: "Opus", reasoningEfforts: [], resolvedModel: "claude-opus-5-5")),
                        "claude-opus-5-5 · 1M context")
+    }
+
+    func testTheAddProviderFormDescribesEachKindAndSuggestsTheCLIItFound() {
+        let settings = AgentProviderSettings(providers: [.builtIn(.claude), AgentProviderConfig(id: "claude-work", kind: .claude, name: "Work")])
+        let signedIn = AgentProviderHealth(provider: "claude", installed: true, version: "2.1.325", auth: .signedIn,
+                                           email: "me@example.com", checkedAt: Date())
+        XCTAssertEqual(AgentProviderSummary.kind(.claude, settings: settings, found: signedIn, detected: true, checking: false),
+                       "2 added · 2.1.325 · me@example.com")
+        XCTAssertEqual(AgentProviderSummary.kind(.grok, settings: settings, found: nil, detected: false, checking: true), "Checking…")
+        XCTAssertEqual(AgentProviderSummary.kind(.acp, settings: settings, found: nil, detected: false, checking: false),
+                       "Any Agent Client Protocol agent")
+
+        var draft = AgentProviderDraft(kind: .codex, settings: AgentProviderSettings())
+        draft.suggest(executable: "/Users/me/.nvm/versions/node/v22/bin/codex")
+        XCTAssertEqual(draft.executable, "codex", "a path pinned to one Node version keeps only the name")
+        draft.suggest(executable: "/opt/homebrew/bin/codex")
+        XCTAssertEqual(draft.executable, "/opt/homebrew/bin/codex", "a newer find replaces a suggestion")
+        draft.executable = "/custom/codex"
+        draft.suggest(executable: "/usr/local/bin/codex")
+        XCTAssertEqual(draft.executable, "/custom/codex", "a typed executable stays")
+
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let claude = folder.appendingPathComponent("claude")
+        FileManager.default.createFile(atPath: claude.path, contents: Data(), attributes: [.posixPermissions: 0o755])
+        let found = AgentProviderDraft.detectInstallations(kinds: [.claude, .codex], environment: ["PATH": folder.path, "HOME": folder.path])
+        XCTAssertEqual(found[.claude], claude.path, "a CLI on PATH is found before the usual install folders")
     }
 }

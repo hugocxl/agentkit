@@ -18,13 +18,18 @@ public struct AgentProviderManagement: Sendable {
     /// Every model a saved provider reports, hidden ones included, in the menu's order;
     /// `true` asks the CLI again instead of using what it last said.
     public var models: (@Sendable (AgentProviderConfig, Bool) async throws -> [AgentModelDescriptor])?
+    /// The computer the backend runs its providers on, as settings word it, such as
+    /// "Studio"; nil for this one. Only this computer's folders are searched for CLIs.
+    public var computer: String?
 
     public init(state: @escaping @Sendable () async throws -> AgentProvidersState,
                 check: @escaping @Sendable () async throws -> AgentProvidersState,
                 write: @escaping @Sendable (AgentProviderSettings) async throws -> AgentProvidersState,
                 maintain: @escaping @Sendable (String, AgentProviderMaintenance.Action) async throws -> AgentProvidersState,
                 probe: (@Sendable (AgentProviderConfig) async -> AgentProviderHealth?)? = nil,
-                models: (@Sendable (AgentProviderConfig, Bool) async throws -> [AgentModelDescriptor])? = nil) {
+                models: (@Sendable (AgentProviderConfig, Bool) async throws -> [AgentModelDescriptor])? = nil,
+                computer: String? = nil) {
+        self.computer = computer
         self.state = state
         self.check = check
         self.write = write
@@ -103,6 +108,8 @@ public struct AgentProviderDraft: Equatable, Sendable {
     public var idEdited = false
     public var accentColor: String?
     public var executable = ""
+    /// The executable filled in from the CLI that was found; a newer find replaces it until it is edited.
+    public var suggestedExecutable: String?
     public var home = ""
     public var shadowHome = ""
     public var arguments = ""
@@ -155,6 +162,45 @@ public struct AgentProviderDraft: Equatable, Sendable {
         let from = oldSuffix.isEmpty ? "2" : oldSuffix, to = newSuffix.isEmpty ? "2" : newSuffix
         if shadowHome.hasSuffix("/\(from)") { shadowHome = String(shadowHome.dropLast(from.count)) + to }
         if home.hasSuffix("-\(from)") { home = String(home.dropLast(from.count)) + to }
+    }
+
+    /// Fills in the executable found at `path`, unless one was typed.
+    public mutating func suggest(executable path: String?) {
+        let typed = executable.trimmingCharacters(in: .whitespaces)
+        guard typed.isEmpty || typed == suggestedExecutable else { return }
+        let value = path.map(Self.suggestion) ?? ""
+        executable = value
+        suggestedExecutable = value.isEmpty ? nil : value
+    }
+
+    /// A found CLI's path, or only its name when the path names one installed version,
+    /// such as a Node version's under nvm, which an upgrade would leave behind.
+    public static func suggestion(_ path: String) -> String {
+        let pinned = ["/.nvm/", "/.fnm/", "/.volta/tools/", "/.asdf/installs/", "/mise/installs/", "/Cellar/", "/versions/"]
+        return pinned.contains(where: path.contains) ? (path as NSString).lastPathComponent : path
+    }
+
+    /// Looks for each kind's default CLI on `PATH` and in the usual macOS install folders.
+    public static func detectInstallations(kinds: [AgentChatProvider],
+                                           environment: [String: String] = ProcessInfo.processInfo.environment) -> [AgentChatProvider: String] {
+        let home = environment["HOME"] ?? NSHomeDirectory()
+        let extra = ["/opt/homebrew/bin", "/usr/local/bin", "\(home)/.local/bin", "\(home)/.npm-global/bin",
+                     "\(home)/.bun/bin", "\(home)/.volta/bin", "\(home)/.cargo/bin"]
+        var seen = Set<String>()
+        let directories = ((environment["PATH"] ?? "").split(separator: ":").map(String.init) + extra)
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        var found: [AgentChatProvider: String] = [:]
+        for kind in kinds {
+            guard let executable = kind.spec.executable, !executable.isEmpty else { continue }
+            for directory in directories {
+                let candidate = (directory as NSString).appendingPathComponent(executable)
+                if FileManager.default.isExecutableFile(atPath: candidate) {
+                    found[kind] = candidate
+                    break
+                }
+            }
+        }
+        return found
     }
 
     /// The providers of the same kind already added.
@@ -256,7 +302,7 @@ public struct AgentProviderDraft: Equatable, Sendable {
 public enum AgentProviderSummary {
     /// A word beside a provider in the list when it needs attention.
     public static func badge(_ provider: AgentProviderConfig, health: AgentProviderHealth?, run: AgentProviderMaintenance?) -> String? {
-        guard provider.enabled else { return "Off" }
+        guard provider.enabled else { return nil }
         if run?.isRunning == true { return run?.action == .install ? "Installing" : "Updating" }
         guard let health else { return nil }
         if !health.installed { return "Not installed" }
@@ -264,6 +310,58 @@ public enum AgentProviderSummary {
         if health.auth == .signedOut { return "Signed out" }
         if health.versionAdvisory?.status == .behindLatest { return "Update" }
         return nil
+    }
+
+    /// A provider's name in the list, with its version once checked.
+    public static func listTitle(_ provider: AgentProviderConfig, health: AgentProviderHealth?) -> String {
+        guard let version = health?.version, provider.enabled else { return provider.title }
+        return "\(provider.title) \(version)"
+    }
+
+    /// The line under a provider's name on its page.
+    public static func detail(_ provider: AgentProviderConfig, health: AgentProviderHealth?) -> String {
+        guard provider.enabled else { return "Off. Conversations don't offer it, and its conversations can't start." }
+        guard let health else { return "Not checked yet" }
+        guard health.installed else { return "Not found" }
+        var parts = health.version.map { ["Version \($0)"] } ?? []
+        switch health.auth {
+        case .signedIn: parts.append(health.email.map { "Signed in as \($0)" } ?? "Signed in")
+        case .signedOut: parts.append("Not signed in")
+        case .unknown: break
+        }
+        if let account = health.account { parts.append(account) }
+        return parts.joined(separator: " · ")
+    }
+
+    /// When the providers were last checked, such as "Checked 5 minutes ago".
+    public static func lastChecked(_ state: AgentProvidersState?, now: Date = Date()) -> String {
+        guard let latest = state?.health.map(\.checkedAt).max() else { return "Not checked yet" }
+        if now.timeIntervalSince(latest) < 60 { return "Checked just now" }
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .full
+        return "Checked \(formatter.localizedString(for: latest, relativeTo: now))"
+    }
+
+    /// The line under a kind of agent in the Add Provider form: whether it is added
+    /// already, and what was found of its CLI. `found` is the backend's check of the kind
+    /// as it runs with nothing set; `detected` whether its CLI was found on this computer.
+    public static func kind(_ kind: AgentChatProvider, settings: AgentProviderSettings, found: AgentProviderHealth?,
+                            detected: Bool, checking: Bool) -> String {
+        if kind == .acp { return "Any Agent Client Protocol agent" }
+        var parts: [String] = []
+        let added = settings.providers.filter { $0.kind == kind }.count
+        if added > 0 { parts.append(added == 1 ? "Added" : "\(added) added") }
+        if let found {
+            guard found.installed else { return (parts + ["Not installed"]).joined(separator: " · ") }
+            parts.append(found.version ?? "Installed")
+            if found.auth == .signedIn, let who = found.email ?? found.account { parts.append(who) }
+            if found.auth == .signedOut { parts.append("Signed out") }
+        } else if detected {
+            parts.append("Installed")
+        } else {
+            parts.append(checking ? "Checking…" : "Not found")
+        }
+        return parts.joined(separator: " · ")
     }
 
     /// One line under a provider in the list.
@@ -279,7 +377,6 @@ public enum AgentProviderSummary {
         case .signedOut: parts = ["Not signed in"]
         case .unknown: parts = ["Installed"]
         }
-        if let version = health.version { parts.insert(version, at: 0) }
         if let advisory = health.versionAdvisory {
             if advisory.status == .behindLatest, let latest = advisory.latestVersion { parts.append("\(latest) available") }
             if advisory.status == .unsupported, let minimum = advisory.minimumVersion { parts.append("needs \(minimum)") }

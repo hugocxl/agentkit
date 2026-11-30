@@ -25,7 +25,7 @@ One Swift package, three library products:
 Add `https://github.com/hugocxl/agentkit.git` in Xcode's package dependencies, or add:
 
 ```swift
-.package(url: "https://github.com/hugocxl/agentkit.git", from: "1.10.1")
+.package(url: "https://github.com/hugocxl/agentkit.git", from: "1.11.0")
 ```
 
 Select the products your target needs:
@@ -149,20 +149,52 @@ Each `AgentChatProvider` kind describes its CLI through `spec`: executable, wire
 let connection = workspace.connect(provider: .claude, providerID: "claude-work", session: savedSessionID)
 ```
 
-The model menu lists enabled providers with their logos and explains why one can't run. When the host supplies `AgentHostServices.openAgentSettings`, a new conversation with no provider added offers to add one, and the menu links each problem to its provider's settings; without it, a backend with no providers keeps offering the built-in kinds. Post `Notification.Name.agentProviderSettingsDidChange` after changing providers elsewhere so open conversations reload their menus. Choosing another provider for a conversation that has begun hands it over: after the person confirms, the next message sends the new provider the conversation so far, because one provider can't resume another's. `workspace.usageLimits()` reads Claude and Codex plan limits; a custom transport offers both through `AgentConnection.providers` and `usageLimits`.
+The model menu chooses the model and its reasoning effort, nothing else: each enabled provider's logo with its models in a submenu, then an Effort submenu. A provider that can't run says why on its row; it is fixed in agent settings, not from the menu. Models reload when the menu opens after a minute, and whenever `Notification.Name.agentProviderSettingsDidChange` is posted: AgentKit's settings post it after a change or a model refresh, and a host posts it after changing providers elsewhere. When the host supplies `AgentHostServices.openAgentSettings`, a new conversation with no provider added offers to add one in place of its composer; without it, a backend with no providers keeps offering the built-in kinds. Choosing another provider for a conversation that has begun hands it over: after the person confirms, the next message sends the new provider the conversation so far, because one provider can't resume another's. `workspace.usageLimits()` reads Claude and Codex plan limits; a custom transport offers both through `AgentConnection.providers` and `usageLimits`.
 
 ## Agent settings
 
-`AgentSettingsWindowController` is a native window for everything about providers: the list with each one's status, adding another through a form that checks the CLI and sign-in as it is filled in and keeps a second account in a folder of its own, and each provider's page with install and update, sign-in, executable, folders, launch arguments, variables, Claude's auto-compact size and its models, which can be favorited, reordered, hidden or added by ID.
+Agent settings come in two layers, so an app can use AgentKit's or draw its own:
 
-A conversation whose connection has `providerManagement` opens it from its model menu, and from the empty conversation when no provider is added; `AgentWorkspace` supplies one. Open it yourself, for example from a toolbar button or a Settings menu item:
+- `AgentProvidersModel` is the settings without views: an `ObservableObject` over an `AgentProviderManagement` with the providers, their checks, installs and models, and every change settings make — `add`, `update`, `remove`, `install`, `updateCLI`, `signIn`, `setArguments`, `setVariable`, `loadModels`, `setFavorite`, `setShown`, `move`, `addCustomModel` and more. Changes show at once and save in order; a failed one puts the reason in `errors[field]`. `presentAddProvider(on:)` shows AgentKit's Add Provider form for any view.
+- `AgentSettingsView` (SwiftUI) and `AgentSettingsWindowController` draw it as AgentKit's settings: the providers with each one's status, a page per provider with its version and install or update, sign-in, name, accent color, executable, folders, launch arguments, Claude's auto-compact size, variables and models, which can be favorited, reordered, hidden, refreshed or added by ID, and the Add Provider form in three steps — the kind of agent, its label, ID and accent color, then how it runs and signs in — which checks the CLI and sign-in as it is filled in and keeps a second account in a folder of its own.
 
 ```swift
+AgentSettingsWindowController.show(workspace.providerManagement)    // AgentKit's window
 conversation.showAgentSettings()                                    // the conversation's backend
-AgentSettingsWindowController.show(workspace.providerManagement)    // a workspace directly
+
+let providers = AgentProvidersModel(workspace.providerManagement)   // your own views
+providers.startMonitoring()
+providers.update("claude-work", .name) { $0.name = "Work" }
 ```
 
-Pass one `AgentProviderStore` as `providers` to every `AgentWorkspace` so the person adds providers once for the app rather than once per workspace. A host with its own settings sets `AgentHostServices.openAgentSettings` and `addAgentProvider` instead, and a remote backend supplies its own `AgentProviderManagement`. Sign-in runs through `AgentHostServices.runCommand`, or in Terminal without it.
+A conversation whose connection has `providerManagement` opens AgentKit's window when no provider is added; `AgentWorkspace` supplies one. Pass one `AgentProviderStore` as `providers` to every `AgentWorkspace` so the person adds providers once for the app rather than once per workspace. A host with its own settings sets `AgentHostServices.openAgentSettings` and `addAgentProvider` instead, and a remote backend supplies its own `AgentProviderManagement`, naming its `computer`. Sign-in runs through `AgentHostServices.runCommand`, or in Terminal without it.
+
+## Conversation history
+
+`AgentConversationHistory` lists the conversations a new one can continue: those kept in the library, archived or cleared, then those a provider's CLI saved for the folder. `load()` reads them, `search(_:)` filters, `continue(_:in:)` reopens or imports one, and `delete(_:)` removes a kept one for good.
+
+`conversation.showHistory()`, like `/resume`, shows AgentKit's history picker. To draw your own, set `AgentHostServices.presentHistory`; it receives the history and a closure that continues the chosen entry as the picker would — taking over an unused conversation, else opening beside it through `onShowConversation`. `conversation.makeHistory()` gives the history for a view outside any conversation's flow.
+
+```swift
+host.presentHistory = { history, choose in
+    Task { try await history.load(); myHistoryView.show(history.entries, onPick: choose) }
+}
+```
+
+## New conversations
+
+An empty conversation is AgentKit's new-conversation screen: the composer with the model menu, starting with the provider, model and effort it is given. `conversation.newConversationPreferences` holds those of an open one, so `/new` and a New Conversation command can start the next one the same way:
+
+```swift
+conversation.onNewConversation = { [weak conversation] in
+    let start = conversation?.newConversationPreferences
+    let next = AgentConversationViewController(connection: workspace.connect(provider: start?.provider ?? .claude, providerID: start?.providerID))
+    if let start { next.restorePreferences(defaults: nil, draft: start) { _ in } }
+    // show `next` in a window, tab or pane of your own
+}
+```
+
+`AgentNewConversation` chooses outside a conversation, such as in a toolbar: it reads the enabled providers and their models from an `AgentProviderManagement` or a connection, keeps the chosen `preferences`, and `makeMenu()` builds the same model and effort menu for a button of your own.
 
 ## Themes
 

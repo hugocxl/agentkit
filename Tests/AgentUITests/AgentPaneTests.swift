@@ -681,24 +681,40 @@ final class AgentPaneTests: XCTestCase {
         XCTAssertEqual(effort?.rawValue, "next-generation")
     }
 
-    func testRefreshModelsRequestsFreshProviderDataAndUpdatesMenu() async throws {
+    func testTheModelMenuOffersOnlyModelsAndEffortAndReloadsWhenProvidersChange() async throws {
         let backend = Backend()
         let pane = backend.controller()
         defer { pane.dispose() }
         var refreshes: [Bool] = []
+        var release = "existing"
         pane.loadModelCatalog = { provider, force in
             guard provider == .codex else { return [] }
             refreshes.append(force)
-            return [.init(id: force ? "new-release" : "existing", title: force ? "New release" : "Existing",
-                          reasoningEfforts: [.high])]
+            return [.init(id: release, title: release.capitalized, reasoningEfforts: [.high])]
         }
+        let codex = AgentProviderConfig.builtIn(.codex)
+        pane.loadProviders = {
+            AgentProvidersState(settings: AgentProviderSettings(providers: [.builtIn(.claude), codex]), health: [
+                AgentProviderHealth(provider: "codex", installed: true, version: "0.171.0", auth: .signedOut, checkedAt: Date(),
+                                    signInCommand: "codex login"),
+            ])
+        }
+        pane.openAgentSettings = { _ in }
+        pane.addAgentProvider = {}
+        pane.openTerminal = { _ in }
         pane.refresh()
         try await wait { pane.snapshot != nil && modelItems(pane).map(\.title).contains("Existing") }
-        pane.surface.model.selectItem(withTitle: "Refresh models…")
-        _ = (pane.surface.model.target as? NSObject)?.perform(try XCTUnwrap(pane.surface.model.action), with: pane.surface.model)
-        try await wait { modelItems(pane).map(\.title).contains("New release") }
-        XCTAssertEqual(refreshes, [false, true])
-        XCTAssertFalse(modelItems(pane).map(\.title).contains("Existing"))
+        let titles = pane.surface.model.itemArray.map(\.title) + modelItems(pane).map(\.title)
+        for setting in ["Refresh models…", "Agent Settings…", "Open Agent Settings…", "Add Provider…", "Sign In in a Terminal…", "Open in Settings…"] {
+            XCTAssertFalse(titles.contains(setting), "the model menu offers no \(setting)")
+        }
+        XCTAssertEqual(pane.surface.model.itemArray.filter { !$0.isSeparatorItem }.map(\.title), ["Claude Code", "Codex"])
+        XCTAssertTrue(modelItems(pane).map(\.title).contains("Not signed in"), "an unavailable provider still says why")
+
+        release = "new-release"
+        pane.providerSettingsChanged()
+        try await wait { modelItems(pane).map(\.title).contains("New-Release") }
+        XCTAssertFalse(refreshes.contains(true), "the menu never forces the CLI; agent settings refresh models")
         XCTAssertFalse(backend.requests.contains { if case .send = $0 { return true }; return false })
     }
 
@@ -723,29 +739,6 @@ final class AgentPaneTests: XCTestCase {
         XCTAssertEqual(refreshes, [false, true])
         XCTAssertTrue(modelItems(pane).map(\.title).contains("Sonnet 5.5"))
         XCTAssertFalse(modelItems(pane).map(\.title).contains("Opus"))
-    }
-
-    func testForcedModelRefreshCancelsInFlightRefresh() async throws {
-        let backend = Backend()
-        let pane = backend.controller()
-        defer { pane.dispose() }
-        var codexStarted = false
-        pane.loadProviderModelCatalog = { provider, force in
-            if provider.kind == .codex && !force {
-                codexStarted = true
-                try await Task.sleep(for: .seconds(10))
-                return .init(models: [], source: "live")
-            }
-            guard provider.kind == .claude else { return .init(models: [], source: "live") }
-            return .init(models: [.init(id: force ? "fresh" : "stale", title: force ? "Fresh" : "Stale",
-                                        reasoningEfforts: [.high])], source: "live")
-        }
-        pane.refresh()
-        try await wait { pane.snapshot != nil && codexStarted && modelItems(pane).map(\.title).contains("Stale") }
-        pane.surface.model.selectItem(withTitle: "Refresh models…")
-        _ = (pane.surface.model.target as? NSObject)?.perform(try XCTUnwrap(pane.surface.model.action), with: pane.surface.model)
-        try await wait { modelItems(pane).map(\.title).contains("Fresh") }
-        XCTAssertFalse(modelItems(pane).map(\.title).contains("Stale"))
     }
 
     func testANewConversationWithoutProvidersOffersToAddOneWhenTheHostCan() async throws {

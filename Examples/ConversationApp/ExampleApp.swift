@@ -7,7 +7,10 @@ import AgentUI
 final class ExampleApp: NSObject, NSApplicationDelegate {
     private var window: NSWindow?
     private var conversation: AgentConversationViewController?
+    /// Conversations opened beside the first one, from New Conversation, /new or history.
+    private var others: [AgentConversationViewController] = []
     private var workspace: AgentWorkspace?
+    private var theme = AgentTheme()
     private var terminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -55,9 +58,8 @@ final class ExampleApp: NSObject, NSApplicationDelegate {
                                              request: { try await demo.handle($0) }, observe: { demo.observations.stream(session: demo.session) })
                 connection.capabilities = []
             }
-            let theme = AgentTheme()
             theme.followSystem()
-            let controller = AgentConversationViewController(connection: connection, theme: theme)
+            let controller = makeConversation(connection)
             conversation = controller
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 760),
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
@@ -75,6 +77,15 @@ final class ExampleApp: NSObject, NSApplicationDelegate {
                 appMenu.submenu?.addItem(.separator())
             }
             appMenu.submenu?.addItem(withTitle: "Quit AgentKit Example", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+            if workspace != nil {
+                let file = NSMenuItem(); menu.addItem(file); file.submenu = NSMenu(title: "File")
+                for (title, action, key) in [("New Conversation", #selector(newConversation), "n"),
+                                             ("Continue Conversation…", #selector(showHistory), "o")] {
+                    let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+                    item.target = self
+                    file.submenu?.addItem(item)
+                }
+            }
             let edit = NSMenuItem(); menu.addItem(edit); edit.submenu = NSMenu(title: "Edit")
             for (name, action, key) in [("Copy", "copy:", "c"), ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a")] {
                 edit.submenu?.addItem(withTitle: name, action: Selector(action), keyEquivalent: key)
@@ -87,6 +98,55 @@ final class ExampleApp: NSObject, NSApplicationDelegate {
             let alert = NSAlert(error: error); alert.runModal(); NSApplication.shared.terminate(nil)
         }
     }
+    /// A conversation with the app's theme, which opens new and continued ones in windows of their own.
+    private func makeConversation(_ connection: AgentConnection) -> AgentConversationViewController {
+        let controller = AgentConversationViewController(connection: connection, theme: theme)
+        controller.onNewConversation = { [weak self, weak controller] in
+            self?.openConversation(preferences: controller?.newConversationPreferences)
+        }
+        controller.onShowConversation = { [weak self] snapshot in
+            guard let workspace = self?.workspace else { return }
+            self?.present(workspace.connect(provider: snapshot.provider, providerID: snapshot.providerID, session: snapshot.session), preferences: nil)
+        }
+        return controller
+    }
+
+    /// The frontmost conversation, which menu commands act on.
+    private var activeConversation: AgentConversationViewController? {
+        ([conversation].compactMap { $0 } + others).first { $0.view.window?.isKeyWindow == true } ?? conversation
+    }
+
+    /// A new conversation in a window of its own, starting with the provider, model and
+    /// effort of the frontmost one, as the empty conversation shows them.
+    @objc private func newConversation() {
+        openConversation(preferences: activeConversation?.newConversationPreferences)
+    }
+
+    private func openConversation(preferences: AgentComposerPreferences?) {
+        guard let workspace else { return }
+        let start = preferences ?? AgentComposerPreferences(provider: .claude, model: nil, effort: nil, access: nil)
+        present(workspace.connect(provider: start.provider, providerID: start.providerID), preferences: preferences)
+    }
+
+    private func present(_ connection: AgentConnection, preferences: AgentComposerPreferences?) {
+        let controller = makeConversation(connection)
+        if let preferences { controller.restorePreferences(defaults: nil, draft: preferences) { _ in } }
+        others.append(controller)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 760),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        window.title = "AgentKit — \(connection.provider.name)"
+        window.contentViewController = controller
+        window.isReleasedWhenClosed = false
+        window.cascadeTopLeft(from: self.window?.frame.origin ?? .zero)
+        window.makeKeyAndOrderFront(nil)
+        controller.refresh(); controller.focusComposer()
+    }
+
+    /// Past conversations of the folder, in AgentKit's history picker.
+    @objc private func showHistory() {
+        activeConversation?.showHistory()
+    }
+
     /// Providers, accounts and models, in AgentKit's agent settings window.
     @objc private func showSettings() {
         guard let workspace else { return }
@@ -97,9 +157,12 @@ final class ExampleApp: NSObject, NSApplicationDelegate {
         if terminating { return .terminateNow }
         terminating = true
         Task { [self] in
-            do { try await conversation?.flushDraft() }
-            catch { terminating = false; NSAlert(error: error).runModal(); return }
+            do {
+                try await conversation?.flushDraft()
+                for other in others { try await other.flushDraft() }
+            } catch { terminating = false; NSAlert(error: error).runModal(); return }
             conversation?.dispose()
+            others.forEach { $0.dispose() }
             let workspace = workspace
             await Task.detached { workspace?.shutdown() }.value
             sender.terminate(nil)
