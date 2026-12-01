@@ -165,7 +165,8 @@ public final class AgentRuntimeService: @unchecked Sendable {
         sessions = try AgentSessions(root: storageDirectory, projectDirectory: { try projectDirectory($0).path },
             retention: retention, now: now, checkpoints: checkpoints, factory: { provider, directory, resume, callback -> any AgentSessionRuntime in
                 provider.spec.wire == .acp
-                    ? AcpAgentRuntime(provider: provider, directory: directory, resumeSession: resume, onEvent: callback)
+                    ? AcpAgentRuntime(provider: provider, directory: directory, resumeSession: resume,
+                                      executable: executables[provider], tools: tools, onEvent: callback)
                     : AgentRuntime(provider: provider, directory: directory, resumeSession: resume,
                                    executable: executables[provider], tools: tools, onEvent: callback)
             })

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.12.4 - 2026-12-01
+
+### Fixed
+
+- Antigravity and ACP agents now receive and invoke host application tools with permissions, timeouts and images.
+
 ## 1.12.3 - 2026-11-30
 
 ### Changed

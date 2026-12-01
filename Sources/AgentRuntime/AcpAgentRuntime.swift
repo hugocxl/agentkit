@@ -125,6 +125,12 @@ struct AcpSessionOptions: Equatable {
 internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
     private let queue = DispatchQueue(label: "agentkit.acp-runtime")
     private let provider: AgentChatProvider
+    private let suppliedExecutable: URL?
+    private let applicationTools: AgentToolConfiguration?
+    private let applicationToolNames: Set<String>
+    private var applicationOnly: Bool { applicationTools?.applicationOnly == true }
+    private var applicationServer: AcpApplicationMCPServer?
+    private var applicationRunner: AcpApplicationToolRunner?
     private let directory: String
     private var resumeSession: String?
     private let onEvent: @Sendable (AgentRuntimeEvent) -> Void
@@ -181,7 +187,11 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
     private var planMode = false
     private var accessMode: AgentAccessMode = .standard
     private var noticedModel = false
-    private lazy var updates = AcpSessionUpdates(onEvent: onEvent)
+    private lazy var updates: AcpSessionUpdates = {
+        let updates = AcpSessionUpdates(onEvent: onEvent)
+        updates.applicationToolNames = applicationToolNames
+        return updates
+    }()
 
     private struct Permission {
         var wireID: Any
@@ -204,8 +214,12 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
     private var name: String { (launch.provider ?? .builtIn(provider)).title }
 
     init(provider: AgentChatProvider, directory: String, resumeSession: String?,
+         executable: URL? = nil, tools: AgentToolConfiguration? = nil,
          onEvent: @escaping @Sendable (AgentRuntimeEvent) -> Void) {
         self.provider = provider
+        self.suppliedExecutable = executable
+        self.applicationTools = tools
+        self.applicationToolNames = Set(tools?.definitions.map(\.name) ?? [])
         self.directory = directory
         self.resumeSession = resumeSession
         self.onEvent = onEvent
@@ -215,8 +229,12 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
 
     /// Test seam: a local fake agent, never a real provider or account.
     init(provider: AgentChatProvider, directory: String, resumeSession: String?, launch: AgentProcess.Launch,
-         requestTimeout: TimeInterval = 30, onEvent: @escaping @Sendable (AgentRuntimeEvent) -> Void) {
+         requestTimeout: TimeInterval = 30, tools: AgentToolConfiguration? = nil,
+         onEvent: @escaping @Sendable (AgentRuntimeEvent) -> Void) {
         self.provider = provider
+        self.suppliedExecutable = nil
+        self.applicationTools = tools
+        self.applicationToolNames = Set(tools?.definitions.map(\.name) ?? [])
         self.directory = directory
         self.resumeSession = resumeSession
         self.onEvent = onEvent
@@ -394,6 +412,7 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
         promptSettled = false
         holdGeneration += 1
         interruptRequested = false
+        applicationRunner?.cancelAll()
         cancelPermissions(reason: "The response ended")
         onEvent(.status(.idle))
     }
@@ -430,6 +449,7 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
         try await perform {
             guard self.busy, let sessionID = self.sessionID else { return }
             self.interruptRequested = true
+            self.applicationRunner?.cancelAll()
             // The protocol answers pending permission requests with `cancelled` on cancel.
             self.cancelPermissions(reason: "The response was stopped")
             try self.notify("session/cancel", params: ["sessionId": sessionID])
@@ -497,7 +517,7 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
         if let scratch { environment["TMPDIR"] = scratch.path }
         let arguments = AgentProviderLaunch.sessionArguments(config)
         let launch = try launchOverride ?? AgentProcess.Launch(
-            executable: AgentProviderLaunch.executable(config, environment: environment),
+            executable: suppliedExecutable ?? AgentProviderLaunch.executable(config, environment: environment),
             arguments: arguments, environment: environment)
         let generation = processGeneration
         let scratch = scratch
@@ -521,7 +541,13 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
     private func openSession(authenticated: Bool, completion: @escaping (Result<Void, Error>) -> Void) {
         let capabilities = initialized?["agentCapabilities"] as? [String: Any] ?? [:]
         let sessionCapabilities = capabilities["sessionCapabilities"] as? [String: Any] ?? [:]
-        var params: [String: Any] = ["cwd": directory, "mcpServers": [Any]()]
+        let mcpServers: [Any]
+        do {
+            mcpServers = try prepareApplicationMCPServers(capabilities: capabilities)
+        } catch {
+            return completion(.failure(error))
+        }
+        var params: [String: Any] = ["cwd": directory, "mcpServers": mcpServers]
         let method: String
         // Antigravity resumes without replaying.
         let prefersResume = provider == .antigravity && sessionCapabilities["resume"] != nil
@@ -573,6 +599,44 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
                 }
             }
         } catch { completion(.failure(error)) }
+    }
+
+    /// Starts (or reuses) the local MCP bridge server when host application tools are configured.
+    private func prepareApplicationMCPServers(capabilities: [String: Any]) throws -> [Any] {
+        guard let applicationTools else { return [] }
+        if let existing = applicationServer {
+            return [existing.mcpServerConfiguration]
+        }
+        let mcpCapabilities = capabilities["mcpCapabilities"] as? [String: Any] ?? [:]
+        let transport: AcpApplicationMCPServer.Transport = (provider == .antigravity || mcpCapabilities["http"] as? Bool == true)
+            ? .http : .stdio
+        let runner = AcpApplicationToolRunner(
+            queue: queue,
+            tools: applicationTools,
+            processToken: String(processGeneration.uuidString.prefix(8).lowercased()),
+            onEvent: onEvent,
+            isActive: { [weak self] in
+                guard let self else { return false }
+                return !self.closed && !self.failed && self.busy && !self.interruptRequested
+            },
+            currentTurnID: { [weak self] in self?.updates.turnID ?? "acp-turn-0" },
+            onToolActivity: { [weak self] in
+                guard let self else { return }
+                self.updates.breakOpenChunks()
+                if self.promptSettled { self.touchHold() }
+            })
+        let server = try AcpApplicationMCPServer(transport: transport) { [weak self] data, reply in
+            self?.queue.async { [weak self] in
+                guard let self, let runner = self.applicationRunner, !self.closed, !self.failed else {
+                    reply(nil)
+                    return
+                }
+                runner.receive(data: data, reply: reply)
+            }
+        }
+        applicationRunner = runner
+        applicationServer = server
+        return [server.mcpServerConfiguration]
     }
 
     /// Whether the agent takes host instructions as an addition to its system prompt, as
@@ -636,7 +700,9 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
             }
         }
         let mode: String?
-        if planMode {
+        if applicationOnly {
+            mode = initialMode
+        } else if planMode {
             guard let plan = options.planMode else {
                 return completion(.failure(AgentRuntimeError("\(name) has no plan mode. Turn Plan off to send.")))
             }
@@ -738,6 +804,24 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
     private func presentPermission(wireID: Any, params: [String: Any]) throws {
         let key = "acp-permission:" + agentRuntimeID(wireID)
         let tool = params["toolCall"] as? [String: Any] ?? [:]
+        if applicationTools != nil {
+            let options = params["options"] as? [[String: Any]] ?? []
+            if AcpApplicationToolNaming.match(tool: tool, registeredNames: applicationToolNames) != nil {
+                if let allowID = options.first(where: { $0["kind"] as? String == "allow_once" })?["optionId"] as? String
+                    ?? options.first(where: { $0["kind"] as? String == "allow_always" })?["optionId"] as? String {
+                    try write(["jsonrpc": "2.0", "id": wireID, "result": ["outcome": ["outcome": "selected", "optionId": allowID]]])
+                    return
+                }
+            } else if applicationOnly {
+                if let rejectID = options.first(where: { $0["kind"] as? String == "reject_once" })?["optionId"] as? String
+                    ?? options.first(where: { $0["kind"] as? String == "reject_always" })?["optionId"] as? String {
+                    try write(["jsonrpc": "2.0", "id": wireID, "result": ["outcome": ["outcome": "selected", "optionId": rejectID]]])
+                } else {
+                    try write(["jsonrpc": "2.0", "id": wireID, "result": ["outcome": ["outcome": "cancelled"]]])
+                }
+                return
+            }
+        }
         let title = (tool["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Tool approval"
         let toolKind = tool["kind"] as? String
         var requested: [String] = ["Tool: " + title]
@@ -1072,6 +1156,10 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
     private func close() {
         guard !closed else { return }
         closed = true
+        applicationRunner?.cancelAll(stop: true)
+        applicationRunner = nil
+        applicationServer?.stop()
+        applicationServer = nil
         cancelPermissions(reason: "The agent stopped")
         process?.stop()
         resolvePending(AgentRuntimeError("Agent stopped."))
@@ -1080,6 +1168,10 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
 
     private func fail(_ message: String) {
         guard !failed, !closed else { return }
+        applicationRunner?.cancelAll(stop: true)
+        applicationRunner = nil
+        applicationServer?.stop()
+        applicationServer = nil
         cancelPermissions(reason: "The agent stopped")
         failed = true
         busy = false
@@ -1090,6 +1182,7 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
     }
 
     deinit {
+        applicationServer?.stop()
         process?.stop()
         AgentProviderLaunch.removeScratch(scratch, after: 5)
     }

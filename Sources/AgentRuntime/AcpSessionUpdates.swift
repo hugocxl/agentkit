@@ -21,11 +21,21 @@ internal final class AcpSessionUpdates {
     private var turnNumber = 0
     /// The model the agent says it runs, from its options.
     var currentModel: String?
+    /// Registered host application tool names whose provider-side MCP tool updates are
+    /// superseded by AgentKit's authoritative application tool items.
+    var applicationToolNames: Set<String> = []
+    private var ignoredToolCalls: Set<String> = []
 
     init(onEvent: @escaping @Sendable (AgentRuntimeEvent) -> Void) { self.onEvent = onEvent }
 
     /// Whether a tool that outlives its prompt still runs, so the turn stays open after it.
     var holdsTurn: Bool { !outliving.isEmpty }
+
+    /// Separates surrounding assistant text or thought chunks around an application tool call.
+    func breakOpenChunks() {
+        openMessage = nil
+        openThought = nil
+    }
 
     func beginTurn() {
         turnNumber += 1
@@ -152,6 +162,14 @@ internal final class AcpSessionUpdates {
 
     private func toolCall(_ update: [String: Any]) {
         guard let callID = update["toolCallId"] as? String, !callID.isEmpty else { return }
+        if !applicationToolNames.isEmpty {
+            if ignoredToolCalls.contains(callID) { return }
+            if AcpApplicationToolNaming.match(tool: update, registeredNames: applicationToolNames) != nil {
+                if ignoredToolCalls.count > 512 { ignoredToolCalls.removeAll() }
+                ignoredToolCalls.insert(callID)
+                return
+            }
+        }
         let id = "acp-tool:" + callID
         let previous = items[id] ?? carried[id]
         let kind = (update["kind"] as? String) ?? previous?.tool?.name.flatMap { Self.kinds[$0] }

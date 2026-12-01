@@ -1,14 +1,15 @@
 import AgentCore
 import Foundation
 
-/// Registers the host application's operations once for both Claude and Codex.
+/// Registers the host application's operations once for Claude, Codex, and ACP providers (including Antigravity).
 /// Handlers run asynchronously and must honor cancellation before committing an edit.
 /// Mutations execute in order; explicitly independent reads may bypass them.
 /// Duplicate call IDs reuse their result within a provider process.
 public struct AgentToolConfiguration: Sendable {
     public enum Access: Sendable {
         /// Application edits go through registered handlers. Claude's built-in tools
-        /// are disabled; Codex runs read-only, with shell execution disabled and no approvals.
+        /// are disabled; Codex runs read-only, with shell execution disabled and no approvals;
+        /// ACP providers auto-approve registered application tools and decline built-in tool approvals.
         /// This does not sandbox the host's own tool handlers.
         case applicationOnly
         /// Also allow the provider's normal tools, subject to conversation access settings.
