@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.12.5 - 2026-12-01
+
+### Changed
+
+- A sent prompt stays near the top while its answer grows, and Scroll to End no longer flashes on open.
+
 ## 1.12.4 - 2026-12-01
 
 ### Fixed

@@ -101,13 +101,18 @@ final class AgentTranscriptDocument: ThemedView {
     private let earlierPrefetch: CGFloat = 2
 
     /// Space under the last row for the composer and panels that float over the transcript.
-    var bottomInset: CGFloat {
-        get { geometry.trailingInset }
-        set {
-            guard geometry.trailingInset != newValue else { return }
-            geometry.trailingInset = newValue
-            updateFrame()
-        }
+    var bottomInset: CGFloat = 0 { didSet { applyTrailingInset() } }
+    /// Blank room past the content, so a just-sent prompt can sit at the top of the view
+    /// while its answer is still shorter than the view; the answer grows into it.
+    var endSpace: CGFloat = 0 { didSet { applyTrailingInset() } }
+    /// How far the content reaches, without the end space.
+    var contentHeight: CGFloat { geometry.height - endSpace }
+
+    private func applyTrailingInset() {
+        let inset = bottomInset + endSpace
+        guard geometry.trailingInset != inset else { return }
+        geometry.trailingInset = inset
+        updateFrame()
     }
     private(set) var viewportWidth: CGFloat = 0
     private(set) var viewportOrigin: CGFloat = 0

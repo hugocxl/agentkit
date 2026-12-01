@@ -152,6 +152,57 @@ final class AgentComposerSurfaceTests: XCTestCase {
         XCTAssertTrue(surface.isAtBottom)
     }
 
+    func testSentPromptHoldsNearTopWhileItsAnswerGrowsThenScrollingLetsGo() throws {
+        let surface = surface()
+        let history = (0..<20).map { AgentChatItem(id: "old-\($0)", kind: .assistant, text: "Earlier answer \($0).\n\nWith a paragraph.") }
+        var snapshot = AgentChatSnapshot(session: SessionId(), project: ProjectId(), provider: .claude, items: history)
+        surface.render(snapshot)
+        surface.layoutSubtreeIfNeeded()
+        XCTAssertTrue(surface.isAtBottom)
+
+        snapshot.status = .working
+        snapshot.items.append(AgentChatItem(id: "prompt", kind: .user, text: "A new question"))
+        surface.render(snapshot)
+        surface.layoutSubtreeIfNeeded()
+        XCTAssertEqual(surface.anchoredPromptID, "prompt")
+        let promptFrame = try XCTUnwrap(surface.transcript.frameForEntry("prompt"))
+        let clip = surface.transcriptScroll.contentView
+        XCTAssertEqual(clip.bounds.minY, promptFrame.minY - AgentPaneView.promptAnchorInset, accuracy: 1,
+                       "The prompt sits near the top of the view, not at its bottom edge")
+        XCTAssertGreaterThan(surface.transcript.endSpace, 0, "Room below a short answer lets the prompt rise")
+        XCTAssertTrue(surface.isAtBottom, "Blank room under a short answer isn't content to scroll to")
+
+        snapshot.items.append(AgentChatItem(id: "answer", kind: .assistant, text: "Begins", isComplete: false))
+        surface.render(snapshot)
+        XCTAssertEqual(clip.bounds.minY, promptFrame.minY - AgentPaneView.promptAnchorInset, accuracy: 1)
+        snapshot.items[snapshot.items.count - 1].text += String(repeating: "\n\nA long streamed paragraph.", count: 80)
+        surface.render(snapshot)
+        surface.layoutSubtreeIfNeeded()
+        XCTAssertEqual(clip.bounds.minY, promptFrame.minY - AgentPaneView.promptAnchorInset, accuracy: 1,
+                       "A long answer reads from its start; the view doesn't chase the newest line")
+        XCTAssertEqual(surface.transcript.endSpace, 0, "The answer filled the room below the prompt")
+        XCTAssertFalse(surface.isAtBottom)
+
+        clip.scroll(to: NSPoint(x: 0, y: clip.bounds.minY + 40))
+        surface.transcriptScroll.reflectScrolledClipView(clip)
+        XCTAssertNil(surface.anchoredPromptID, "Scrolling lets go of the prompt")
+        let reading = clip.bounds.minY
+        snapshot.items[snapshot.items.count - 1].text += "\n\nMore."
+        surface.render(snapshot)
+        XCTAssertEqual(clip.bounds.minY, reading, accuracy: 1)
+    }
+
+    func testHistoryLoadDoesNotAnchorItsLastPrompt() {
+        let surface = surface()
+        var snapshot = AgentChatSnapshot(session: SessionId(), project: ProjectId(), provider: .claude, items: [])
+        surface.render(snapshot)
+        snapshot.items = (0..<12).map { AgentChatItem(id: "item-\($0)", kind: $0.isMultiple(of: 2) ? .user : .assistant, text: "Item \($0)") }
+        surface.render(snapshot)
+        surface.layoutSubtreeIfNeeded()
+        XCTAssertNil(surface.anchoredPromptID)
+        XCTAssertTrue(surface.isAtBottom)
+    }
+
     func testComposerGrowsToCapAndKeepsDraftWhenNarrowed() {
         let surface = surface()
         XCTAssertEqual(surface.composerScroll.frame.height, 44, accuracy: 1)

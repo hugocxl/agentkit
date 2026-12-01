@@ -111,7 +111,20 @@ final class AgentPaneView: ThemedView {
     private var renderedTurns: [AgentChatTurn] = []
     private var renderedOmitted = 0
     private var lastViewportWidth: CGFloat = 0
+    /// The view follows one of three ways: the live end (`followingEnd`), a prompt just sent
+    /// held near the top while its answer grows below it (`anchoredPromptID`), or wherever
+    /// the reader scrolled.
     private var followingEnd = true
+    /// The user message of the turn just sent, held `promptAnchorInset` below the top of the
+    /// view until the reader scrolls, so an answer reads from its start, not its newest line.
+    private(set) var anchoredPromptID: String?
+    /// The document height the end space pads to, so the answer grows into the blank room
+    /// below the anchored prompt instead of moving it; nil once the content reaches it.
+    private var paddedHeight: CGFloat?
+    static let promptAnchorInset: CGFloat = 24
+    /// When a conversation was first shown, so the end button doesn't flash while it settles.
+    private var sessionShownAt = Date.distantPast
+    private var pendingEndButton: DispatchWorkItem?
     private var scrollMutationDepth = 0
     private var boundsObserver: NSObjectProtocol?
     private let endButton = AgentEndButton()
@@ -422,7 +435,10 @@ final class AgentPaneView: ThemedView {
         transcript.bottomInset = empty ? 0 : max(0, transcriptHeight - top + 12)
         transcript.reflow(viewportWidth: transcriptScroll.contentSize.width)
         if followingEnd || lastViewportWidth == 0 { scrollToEnd() }
-        else { restoreScrollAnchor(anchor) }
+        else if !holdAnchoredPrompt() {
+            consumeEndSpace()
+            restoreScrollAnchor(anchor)
+        }
         // The find bar overlays the transcript's top edge, so opening it never moves the text.
         findBar?.frame = NSRect(x: 0, y: 0, width: bounds.width, height: AgentConversationFindBar.height)
         endButton.frame = NSRect(x: floor((bounds.width - 126) / 2), y: max(0, top - 40), width: 126, height: 28)
@@ -724,7 +740,16 @@ final class AgentPaneView: ThemedView {
     /// that changed no item reports, so the transcript skips comparing them, and
     /// `unchangedLead` says how many leading items are, so it compares only the rest.
     func render(_ snapshot: AgentChatSnapshot, itemsUnchanged: Bool = false, unchangedLead: Int = 0) {
-        if self.snapshot?.session != snapshot.session { navigationPromptID = nil }
+        let sameSession = self.snapshot?.session == snapshot.session
+        if !sameSession {
+            navigationPromptID = nil
+            if self.snapshot != nil { sessionShownAt = Date() }
+            releasePromptAnchor()
+        } else if followingEnd, !itemsUnchanged, let prompt = newlySentPrompt(in: snapshot.items) {
+            // A turn sent while the live end was followed reads from its prompt down.
+            anchoredPromptID = prompt
+            followingEnd = false
+        }
         self.snapshot = snapshot
         taskProgress.update(snapshot)
         let progressHidden = taskProgressLine.isHidden
@@ -756,6 +781,47 @@ final class AgentPaneView: ThemedView {
         }
         if findModel != nil { findTranscriptDidChange() }
         refreshComposer()
+    }
+
+    /// The user message a render adds at the end, as when a prompt is sent; nil for a
+    /// history load, which brings many items at once, or earlier items loaded above.
+    private func newlySentPrompt(in items: [AgentChatItem]) -> String? {
+        let added = items.count - renderedItems.count
+        guard (1...3).contains(added), let prompt = items.suffix(added).last(where: { $0.kind == .user }),
+              !renderedItems.contains(where: { $0.id == prompt.id }) else { return nil }
+        return prompt.id
+    }
+
+    /// Lets go of a held prompt and the room below it.
+    private func releasePromptAnchor() {
+        anchoredPromptID = nil
+        paddedHeight = nil
+        transcript.endSpace = 0
+    }
+
+    /// Holds the anchored prompt `promptAnchorInset` below the top of the view, with enough
+    /// room below the content to do so. False when there is no prompt to hold.
+    private func holdAnchoredPrompt() -> Bool {
+        guard let id = anchoredPromptID, let entry = transcript.entryID(showing: id),
+              let frame = transcript.frameForEntry(entry) else {
+            anchoredPromptID = nil
+            return false
+        }
+        let top = max(0, frame.minY - Self.promptAnchorInset)
+        let padded = top + transcriptScroll.contentSize.height
+        let space = max(0, padded - transcript.contentHeight)
+        paddedHeight = space > 0 ? padded : nil
+        transcript.endSpace = space
+        settleViewport(at: top)
+        return true
+    }
+
+    /// Shrinks the room below the content as the answer grows into it, once nothing is held.
+    private func consumeEndSpace() {
+        guard let paddedHeight else { return }
+        let space = max(0, paddedHeight - transcript.contentHeight)
+        transcript.endSpace = space
+        if space == 0 { self.paddedHeight = nil }
     }
 
     /// Shows a failed conversation action in the composer's error label.
@@ -851,6 +917,7 @@ final class AgentPaneView: ThemedView {
     /// Scrolls the transcript to a row anchor, as deliberate navigation away from the end.
     func scroll(to anchor: AgentTranscriptAnchor) {
         followingEnd = false
+        anchoredPromptID = nil
         scrollMutationDepth += 1
         defer { scrollMutationDepth -= 1 }
         transcript.reflow(viewportWidth: transcriptScroll.contentSize.width)
@@ -865,27 +932,51 @@ final class AgentPaneView: ThemedView {
         super.keyDown(with: event)
     }
 
+    /// Whether the view shows the end of the content; the blank room below a held prompt
+    /// isn't content, so a short answer under it reads as the end.
     var isAtBottom: Bool {
-        return transcript.bounds.height - transcriptScroll.contentView.bounds.maxY <= 36
+        let contentEnd = transcript.bounds.height - transcript.endSpace
+        return contentEnd - transcriptScroll.contentView.bounds.maxY <= 36
     }
 
     func scrollToEnd() {
         followingEnd = true
+        releasePromptAnchor()
         scrollMutationDepth += 1
         defer { scrollMutationDepth -= 1 }
         settleViewport(at: max(0, transcript.bounds.height - transcriptScroll.contentSize.height))
         updateEndButton()
     }
 
+    /// Hides at once; shows at once too, except just after a conversation opened, when
+    /// the view may pass through positions off the end while it settles.
     private func updateEndButton() {
-        endButton.isHidden = followingEnd || isAtBottom || transcript.bounds.height <= transcriptScroll.contentSize.height
+        let hidden = followingEnd || isAtBottom || transcript.bounds.height <= transcriptScroll.contentSize.height
+        pendingEndButton?.cancel()
+        pendingEndButton = nil
+        let settling = Date().timeIntervalSince(sessionShownAt) < Self.endButtonSettle
+        guard !hidden, endButton.isHidden, settling else {
+            endButton.isHidden = hidden
+            return
+        }
+        let reveal = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingEndButton = nil
+            self.updateEndButton()
+        }
+        pendingEndButton = reveal
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.endButtonSettle, execute: reveal)
     }
+    private static let endButtonSettle: TimeInterval = 0.3
 
     private func didScroll() {
         if scrollMutationDepth == 0 { navigationPromptID = nil }
         hideSelectionToolbar()
         guard scrollMutationDepth == 0, !transcript.isUpdatingViewport else { return }
-        followingEnd = isAtBottom
+        // Scrolling lets go of a held prompt; the room below it stays until the answer fills
+        // it, so letting go never moves the text under the pointer.
+        anchoredPromptID = nil
+        followingEnd = isAtBottom && paddedHeight == nil
         scrollMutationDepth += 1
         defer { scrollMutationDepth -= 1 }
         settleViewport(at: transcriptScroll.contentView.bounds.minY)
@@ -916,7 +1007,10 @@ final class AgentPaneView: ThemedView {
         defer { scrollMutationDepth -= 1 }
         changes()
         if followingEnd { scrollToEnd() }
-        else { restoreScrollAnchor(anchor) }
+        else if !holdAnchoredPrompt() {
+            consumeEndSpace()
+            restoreScrollAnchor(anchor)
+        }
         updateEndButton()
     }
 
