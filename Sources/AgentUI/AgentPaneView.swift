@@ -348,8 +348,12 @@ final class AgentPaneView: ThemedView {
         let empty = isEmptyConversation
         let showNoProviders = empty && providerGap != nil
         let cardY = empty ? floor((bounds.height - cardHeight) / 2) + 40 : bounds.height - 12 - cardHeight
+        let restingChanged = laidOutEmpty.map { $0 != empty } ?? false
+        laidOutEmpty = empty
+        let previousCard = composerCard.frame
         composerCard.isHidden = showNoProviders
         composerCard.frame = NSRect(x: left, y: max(0, cardY), width: width, height: cardHeight)
+        if restingChanged { animateRestingChange(toEmpty: empty, from: previousCard) }
         attachmentStrip.frame = NSRect(x: editorX, y: 8, width: editorWidth, height: attachmentHeight)
         attachmentStrip.isHidden = attachmentHeight == 0
         composerScroll.frame = NSRect(x: editorX, y: editorTop, width: editorWidth, height: editorHeight)
@@ -451,6 +455,27 @@ final class AgentPaneView: ThemedView {
         super.layout()
     }
 
+    /// Whether the last layout drew the empty conversation, to tell when the composer moves
+    /// between its centered place under the greeting and its resting place at the bottom.
+    private var laidOutEmpty: Bool?
+
+    /// The composer glides between the greeting and the bottom edge as the first prompt is
+    /// sent, and the greeting fades, rather than both jumping. Only a change the person
+    /// caused moves: opening or switching conversations lands in place.
+    private func animateRestingChange(toEmpty: Bool, from previous: NSRect) {
+        let style = theme.interface.animationStyle
+        guard window != nil, previous.width > 0, !isSettlingSession else { return }
+        InterfaceMotion.animate(composerCard, from: previous, style: style)
+        for label in [emptyTitle, emptyDetail] {
+            if toEmpty { InterfaceMotion.animate(label, from: nil, style: style) }
+            else {
+                // The labels hide in this layout; a snapshot of them fades in their place.
+                label.isHidden = false
+                InterfaceMotion.dismiss(label, style: style)
+            }
+        }
+    }
+
     /// Lays the pane out again after the questions changed height. With a duration, only
     /// the floating cards move from their old frames to their new ones, so the transcript
     /// never animates.
@@ -460,7 +485,8 @@ final class AgentPaneView: ThemedView {
         needsLayout = true
         layoutSubtreeIfNeeded()
         let after = cards.map(\.frame)
-        guard duration > 0, window != nil, before != after else { return }
+        // Panels of a conversation that just opened land in place; only changes in it move.
+        guard duration > 0, window != nil, before != after, !isSettlingSession else { return }
         for (card, frame) in zip(cards, before) { card.frame = frame }
         questions.needsLayout = true
         questions.layoutSubtreeIfNeeded()
@@ -743,6 +769,7 @@ final class AgentPaneView: ThemedView {
         let sameSession = self.snapshot?.session == snapshot.session
         if !sameSession {
             navigationPromptID = nil
+            // Switching conversations in place settles before anything animates.
             if self.snapshot != nil { sessionShownAt = Date() }
             releasePromptAnchor()
         } else if followingEnd, !itemsUnchanged, let prompt = newlySentPrompt(in: snapshot.items) {
@@ -954,8 +981,7 @@ final class AgentPaneView: ThemedView {
         let hidden = followingEnd || isAtBottom || transcript.bounds.height <= transcriptScroll.contentSize.height
         pendingEndButton?.cancel()
         pendingEndButton = nil
-        let settling = Date().timeIntervalSince(sessionShownAt) < Self.endButtonSettle
-        guard !hidden, endButton.isHidden, settling else {
+        guard !hidden, endButton.isHidden, isSettlingSession else {
             endButton.isHidden = hidden
             return
         }
@@ -968,6 +994,9 @@ final class AgentPaneView: ThemedView {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.endButtonSettle, execute: reveal)
     }
     private static let endButtonSettle: TimeInterval = 0.3
+    /// A conversation opened moments ago: it may still pass through intermediate layouts,
+    /// which shouldn't animate or flash controls.
+    private var isSettlingSession: Bool { Date().timeIntervalSince(sessionShownAt) < Self.endButtonSettle }
 
     private func didScroll() {
         if scrollMutationDepth == 0 { navigationPromptID = nil }

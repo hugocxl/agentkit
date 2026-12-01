@@ -192,6 +192,29 @@ final class AgentComposerSurfaceTests: XCTestCase {
         XCTAssertEqual(clip.bounds.minY, reading, accuracy: 1)
     }
 
+    func testComposerGlidesToRestWhenTheFirstPromptIsSentButNotWhenSwitchingConversations() throws {
+        try XCTSkipIf(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, "Reduce Motion lands every change in place")
+        let surface = surface()
+        let window = NSWindow(contentRect: surface.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = surface
+        var snapshot = AgentChatSnapshot(session: SessionId(), project: ProjectId(), provider: .claude, items: [])
+        surface.render(snapshot)
+        surface.layoutSubtreeIfNeeded()
+        let card = try XCTUnwrap(surface.composerScroll.superview)
+        let centered = card.frame
+        snapshot.items = [AgentChatItem(id: "prompt", kind: .user, text: "Hello")]
+        surface.render(snapshot)
+        surface.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(card.frame.minY, centered.minY, "The composer rests at the bottom edge")
+        XCTAssertNotNil(card.layer?.animation(forKey: "interface"), "It glides there rather than jumping")
+
+        card.layer?.removeAllAnimations()
+        surface.render(AgentChatSnapshot(session: SessionId(), project: snapshot.project, provider: .claude, items: []))
+        surface.layoutSubtreeIfNeeded()
+        XCTAssertEqual(card.frame.midY, centered.midY, accuracy: 1)
+        XCTAssertNil(card.layer?.animation(forKey: "interface"), "Opening another conversation lands in place")
+    }
+
     func testHistoryLoadDoesNotAnchorItsLastPrompt() {
         let surface = surface()
         var snapshot = AgentChatSnapshot(session: SessionId(), project: ProjectId(), provider: .claude, items: [])

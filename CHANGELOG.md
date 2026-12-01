@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.12.6 - 2026-12-01
+
+### Changed
+
+- The composer glides from the greeting to its resting place, and a switched conversation lands still.
+
 ## 1.12.5 - 2026-12-01
 
 ### Changed
