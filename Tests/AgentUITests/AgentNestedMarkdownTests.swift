@@ -20,7 +20,15 @@ final class AgentNestedMarkdownTests: XCTestCase {
 
         > A quoted explanation.
 
-        More context below the fold.
+        More context below the fold, with enough of it that opening the message
+        at least doubles what the fold showed.
+
+        - A first point to weigh.
+        - A second point to weigh.
+        - A third point to weigh.
+        - A fourth point to weigh.
+
+        Closing notes on the review.
         """
         let row = AgentMessageRow(frame: .zero)
         row.update([AgentChatItem(id: "user", kind: .user, text: source)])

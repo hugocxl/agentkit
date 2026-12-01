@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.12.7 - 2026-12-01
+
+### Changed
+
+- Folded work says what it did with line counts, and long messages fold only when opening doubles them.
+
 ## 1.12.6 - 2026-12-01
 
 ### Changed

@@ -142,7 +142,7 @@ final class AgentTimelineTests: XCTestCase {
         document.reflow(viewportWidth: 700)
         let group = try XCTUnwrap(document.subviews.first { $0 is AgentCompletedWorkRow })
         let disclosure = try XCTUnwrap(group.subviews.compactMap { $0 as? PillButton }.first)
-        XCTAssertTrue(disclosure.title.contains("1 tool call, 1 message"))
+        XCTAssertTrue(disclosure.title.contains("Used 1 tool, 1 message"))
         XCTAssertEqual(group.frame.height, 30)
         let answer = try XCTUnwrap(document.subviews.compactMap { $0 as? AgentMessageRow }.first { $0.assistantItem?.id == "answer" })
         XCTAssertTrue(answer.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue.hasPrefix("1m, 5s · ") },
@@ -414,13 +414,13 @@ final class AgentTimelineTests: XCTestCase {
 
     func testCollapsedUserMessageRetainsFullMarkdownAndCopySource() throws {
         let row = AgentMessageRow(frame: .zero)
-        let text = String(repeating: "A paragraph with **emphasis**. ", count: 40)
+        let text = String(repeating: "A paragraph with **emphasis**. ", count: 80)
         row.update([AgentChatItem(id: "user", kind: .user, text: text)])
         row.frame = NSRect(x: 0, y: 0, width: 700, height: row.preferredHeight(for: 700))
         row.layoutRow(width: 700)
         let response = try XCTUnwrap(row.subviews.compactMap { $0 as? AgentResponseView }.first)
         let body = try XCTUnwrap(response.subviews.flatMap(\.subviews).compactMap { $0 as? AgentRichTextView }.first)
-        XCTAssertEqual(body.string.components(separatedBy: "emphasis").count - 1, 40)
+        XCTAssertEqual(body.string.components(separatedBy: "emphasis").count - 1, 80)
         XCTAssertLessThanOrEqual(response.frame.height, 176)
         XCTAssertNotNil(response.layer?.mask, "Collapsed text fades without truncating Markdown")
         let expand = try XCTUnwrap(row.subviews.compactMap { $0 as? PillButton }.first { $0.title == "Show full message" })

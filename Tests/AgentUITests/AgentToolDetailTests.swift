@@ -171,7 +171,27 @@ final class AgentToolDetailTests: XCTestCase {
             .init(id: "stopped", kind: .tool, text: "Bash", tool: .init(category: .command, status: .interrupted)),
             .init(id: "note", kind: .assistant, text: "Looking"),
         ])
-        XCTAssertEqual(row.summary, "3 tool calls, 1 message · 1 failed")
+        XCTAssertEqual(row.summary, "Read 1 file, ran 2 commands, 1 message · 1 failed", "Actions read in the order the work first did each")
+    }
+
+    func testFoldSummarySaysWhatTheWorkDidAndCountsChangedLines() throws {
+        let row = AgentCompletedWorkRow(frame: .zero)
+        row.update([
+            .init(id: "r1", kind: .tool, text: "Read", tool: .init(category: .read, status: .completed, filePaths: ["a.swift"])),
+            .init(id: "r2", kind: .tool, text: "Read", tool: .init(category: .read, status: .completed, filePaths: ["b.swift"])),
+            .init(id: "e1", kind: .tool, text: "Edit", tool: .init(category: .edit, status: .completed,
+                fileChanges: [.init(path: "a.swift", diff: "--- a\n+++ b\n+one\n+two\n-old")])),
+            .init(id: "e2", kind: .tool, text: "Edit", tool: .init(category: .edit, status: .completed,
+                fileChanges: [.init(path: "a.swift", diff: "+three")])),
+            .init(id: "s", kind: .tool, text: "Grep", tool: .init(category: .search, status: .completed)),
+        ])
+        XCTAssertEqual(row.summary, "Read 2 files, edited 1 file, searched once", "Edits of one file count it once")
+        XCTAssertEqual(row.lines?.added, 3)
+        XCTAssertEqual(row.lines?.removed, 1)
+        XCTAssertEqual(AgentCompletedWorkRow.compactCount(999), "999")
+        XCTAssertEqual(AgentCompletedWorkRow.compactCount(1_234), "1.2k")
+        XCTAssertEqual(AgentCompletedWorkRow.compactCount(12_000), "12k")
+        XCTAssertEqual(AgentCompletedWorkRow.compactCount(2_000_000), "2m")
     }
 
     func testEditsAreTitledByWhatTheyDidAndCountTheirLines() throws {

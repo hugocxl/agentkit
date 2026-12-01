@@ -450,7 +450,7 @@ final class AgentConversationFindTests: XCTestCase {
     }
 
     func testAMatchBelowTheFoldOfALongUserMessageExpandsIt() throws {
-        let long = (1...14).map { "Line \($0) of a long prompt" }.joined(separator: "\n") + "\nThe needle is at the end"
+        let long = (1...30).map { "Line \($0) of a long prompt" }.joined(separator: "\n") + "\nThe needle is at the end"
         let pane = makePane([.init(id: "u", kind: .user, text: long), .init(id: "a", kind: .assistant, text: "Answer")])
         let row = try XCTUnwrap(pane.transcript.messageRow(for: "u"))
         XCTAssertFalse(row.captureState().expanded)

@@ -708,9 +708,10 @@ final class AgentResponseCode: AgentResponseSection {
     let run = PillButton("", style: .plain)
     /// Shows a long block whole, or folds it back to its first lines.
     let more = PillButton("", style: .plain)
-    /// A finished block longer than this folds to `foldedLines` until opened.
-    static let foldThreshold = 40
+    /// A finished block longer than this folds to `foldedLines` until opened: opening a
+    /// fold always at least doubles what was on screen.
     static let foldedLines = 24
+    static let foldThreshold = foldedLines * 2
     private(set) var showsAll = false
     private(set) var lineCount = 0
     /// True when the block is long enough to fold and has finished streaming.

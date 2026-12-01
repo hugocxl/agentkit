@@ -342,8 +342,8 @@ final class AgentMessageRow: AgentTimelineRow, NSTextViewDelegate {
         let text = item.text
         response.isStreaming = !item.isComplete
         runCommandHandlerDidChange()
-        let collapsible = item.kind == .user && (text.count > 600 || text.components(separatedBy: "\n").count > 8)
-        expandMessage.isHidden = !collapsible
+        // Whether it folds depends on its laid-out height; see `preferredHeight(for:)`.
+        if item.kind != .user { expandMessage.isHidden = true }
         expandMessage.title = messageExpanded ? "Show less" : "Show full message"
         expandMessage.setTitleColor(theme.fgDim)
         body.isHidden = item.kind == .assistant || item.kind == .user
@@ -423,6 +423,9 @@ final class AgentMessageRow: AgentTimelineRow, NSTextViewDelegate {
             let hasRichBlocks = AgentResponsePart.partition(AgentResponseParser.parse(item.text, parseRawHTML: false)).contains { $0.kind != 0 }
             if hasRichBlocks { bubbleWidth = width * Self.widthFraction }
             bodyHeight = item.text.isEmpty ? 0 : response.height(for: max(1, bubbleWidth - 28))
+            // A message folds only when opening it at least doubles what shows: a fold that
+            // hides a line or two costs a click for nothing.
+            expandMessage.isHidden = bodyHeight < Self.collapsedMessageHeight * 2
             if !expandMessage.isHidden && !messageExpanded { bodyHeight = min(Self.collapsedMessageHeight, bodyHeight) }
             cardWidth = min(width * Self.widthFraction, AgentFileAttachmentCard.size.width)
             let cards = CGFloat(attachmentCards.count)
