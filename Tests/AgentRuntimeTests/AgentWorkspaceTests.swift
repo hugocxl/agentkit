@@ -30,6 +30,39 @@ final class AgentWorkspaceTests: XCTestCase {
         XCTAssertEqual(restored.project, project)
     }
 
+    func testRememberedConversationResumesOnItsProviderUntilANewOneStarts() throws {
+        let (work, storage) = try folders()
+        let project = ProjectId(stableFor: work)
+        XCTAssertEqual(project, ProjectId(stableFor: URL(fileURLWithPath: work.path + "/./")), "One folder, one ID")
+        XCTAssertNotEqual(project, ProjectId(stableFor: storage))
+        var workspace = try AgentWorkspace(workingDirectory: work, storageDirectory: storage, project: project)
+        let first = workspace.resume(fallback: .codex)
+        XCTAssertEqual(first.provider, .codex, "A first conversation starts on the fallback")
+        XCTAssertEqual(workspace.remembered.session, first.session)
+        workspace.remember(AgentComposerPreferences(provider: .claude, providerID: "work", model: "opus", effort: nil, access: nil))
+        workspace.shutdown()
+
+        workspace = try AgentWorkspace(workingDirectory: work, storageDirectory: storage, project: project)
+        defer { workspace.shutdown() }
+        let resumed = workspace.resume(fallback: .codex)
+        XCTAssertEqual(resumed.session, first.session, "Reopening the host resumes the same conversation")
+        XCTAssertEqual(resumed.provider, .claude)
+        XCTAssertEqual(resumed.providerID, "work")
+        let fresh = workspace.startNew()
+        XCTAssertNotEqual(fresh.session, first.session)
+        XCTAssertEqual(fresh.provider, .claude, "A new conversation starts with the last choices")
+        XCTAssertEqual(workspace.resume().session, fresh.session)
+    }
+
+    func testUnreadableRememberedRecordStartsFresh() throws {
+        let (work, storage) = try folders()
+        let workspace = try AgentWorkspace(workingDirectory: work, storageDirectory: storage, project: ProjectId())
+        defer { workspace.shutdown() }
+        try Data("{not json".utf8).write(to: storage.appendingPathComponent("remembered.json"))
+        XCTAssertNil(workspace.remembered.session)
+        XCTAssertNotNil(workspace.resume().session)
+    }
+
     func testWorkspacesSharingAProviderStoreSeeEachOthersProviders() async throws {
         let (work, storage) = try folders(), (otherWork, otherStorage) = try folders()
         let store = AgentProviderStore(url: storage.deletingLastPathComponent().appendingPathComponent("agent-providers.json"))

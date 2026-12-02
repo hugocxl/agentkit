@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public protocol UUIDIdentifier: Hashable, Comparable, Codable, Sendable, CustomStringConvertible {
@@ -39,6 +40,16 @@ extension UUIDIdentifier {
 public struct ProjectId: UUIDIdentifier {
     public let uuid: UUID
     public init(uuid: UUID) { self.uuid = uuid }
+
+    /// The same ID every time for one folder, however its path is spelled: a host that keeps
+    /// one workspace per document or folder needs no record of which ID it gave it.
+    public init(stableFor directory: URL) {
+        let path = directory.resolvingSymlinksInPath().standardizedFileURL.path
+        let bytes = Array(SHA256.hash(data: Data(path.utf8)).prefix(16))
+        var uuid: uuid_t = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        withUnsafeMutableBytes(of: &uuid) { $0.copyBytes(from: bytes) }
+        self.uuid = UUID(uuid: uuid)
+    }
 }
 
 public struct SessionId: UUIDIdentifier {

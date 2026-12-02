@@ -131,6 +131,54 @@ public final class AgentWorkspace: @unchecked Sendable {
         return connection
     }
 
+    /// The conversation a host shows by default and the composer choices a new one starts
+    /// with, kept in `storageDirectory` so the host needs no settings of its own.
+    public struct Remembered: Codable, Equatable, Sendable {
+        public var session: SessionId?
+        public var preferences: AgentComposerPreferences?
+        public init(session: SessionId? = nil, preferences: AgentComposerPreferences? = nil) {
+            self.session = session; self.preferences = preferences
+        }
+    }
+
+    private var rememberedURL: URL { storageDirectory.appendingPathComponent("remembered.json") }
+
+    /// What was last remembered; empty when nothing was, or the record can't be read.
+    public var remembered: Remembered {
+        guard let data = try? Data(contentsOf: rememberedURL) else { return Remembered() }
+        return (try? JSONDecoder().decode(Remembered.self, from: data)) ?? Remembered()
+    }
+
+    /// Records the composer's provider, model and effort for the next conversation.
+    public func remember(_ preferences: AgentComposerPreferences) {
+        var record = remembered
+        guard record.preferences != preferences else { return }
+        record.preferences = preferences
+        writeRemembered(record)
+    }
+
+    /// Opens the remembered conversation on its remembered provider, or starts one when
+    /// there is none. `fallback` is the provider a first conversation starts with.
+    public func resume(fallback: AgentChatProvider = .claude) -> AgentConnection {
+        let record = remembered
+        guard let session = record.session else { return startNew(fallback: fallback) }
+        return connect(provider: record.preferences?.provider ?? fallback, providerID: record.preferences?.providerID, session: session)
+    }
+
+    /// Starts a new conversation with the remembered choices and remembers it as the one to resume.
+    public func startNew(fallback: AgentChatProvider = .claude) -> AgentConnection {
+        var record = remembered
+        let session = SessionId()
+        record.session = session
+        writeRemembered(record)
+        return connect(provider: record.preferences?.provider ?? fallback, providerID: record.preferences?.providerID, session: session)
+    }
+
+    private func writeRemembered(_ record: Remembered) {
+        do { try AtomicFile.write(JSONEncoder().encode(record), to: rememberedURL) }
+        catch { AgentLog.error("Remembering the conversation failed: \(error.localizedDescription)") }
+    }
+
     /// Interrupts running work, durably saves conversations, and finishes observers.
     /// Run off the main thread: process shutdown and the persistence flush can block.
     public func shutdown() {

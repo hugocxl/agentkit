@@ -102,8 +102,58 @@ public final class AgentTheme: ObservableObject {
         }
     }
 
+    /// Whether the theme draws with the system's colors rather than a theme's; see `useSystemAppearance(glass:)`.
+    public private(set) var usesSystemAppearance = false
+
+    /// Draws the conversation as the native Mac app around it does: the system's text,
+    /// background, separator and accent colors, its red, green and yellow for diffs and
+    /// terminal output, and its light or dark appearance, all followed as the person
+    /// changes them. With `glass`, the host's own background shows through the panes.
+    /// Keeps the style's typography, spacing and radii.
+    public func useSystemAppearance(glass: Bool = true) {
+        usesSystemAppearance = true
+        var style = self.style
+        style.colors = .system
+        var appearance = Appearance()
+        appearance.colorScheme = .auto
+        appearance.interfaceStyle = glass ? .glass : interface.interfaceStyle
+        appearance.glassPanes = glass
+        appearance.animationStyle = interface.animationStyle
+        interface = appearance
+        followSystem()
+        setStyle(style)
+        apply()
+    }
+
+    /// The terminal and diff colors of the system's `dark` or light appearance, over
+    /// `base`'s 256-color palette.
+    public static func systemScheme(dark: Bool, over base: ColorScheme) -> ColorScheme {
+        var scheme = base
+        guard let appearance = NSAppearance(named: dark ? .darkAqua : .aqua) else { return scheme }
+        appearance.performAsCurrentDrawingAppearance {
+            func rgb(_ color: NSColor) -> AgentCore.RGBColor {
+                let color = color.usingColorSpace(.sRGB) ?? .gray
+                func channel(_ value: CGFloat) -> UInt32 { UInt32((min(max(value, 0), 1) * 255).rounded()) }
+                return AgentCore.RGBColor(channel(color.redComponent) << 16 | channel(color.greenComponent) << 8 | channel(color.blueComponent))
+            }
+            scheme.background = rgb(.windowBackgroundColor)
+            scheme.foreground = rgb(.labelColor)
+            scheme.selectionBackground = .rgb(rgb(.selectedTextBackgroundColor))
+            scheme.palette[1] = rgb(.systemRed)
+            scheme.palette[2] = rgb(.systemGreen)
+            scheme.palette[3] = rgb(.systemYellow)
+            scheme.palette[4] = rgb(.controlAccentColor)
+        }
+        return scheme
+    }
+
     /// Recolors the scheme in use, which a host may have resolved itself.
     private func recolor() {
+        if usesSystemAppearance {
+            let base = Self.resolve(catalog: catalog, darkTheme: darkTheme, lightTheme: lightTheme, dark: interfaceIsDark).0
+            let scheme = Self.systemScheme(dark: interfaceIsDark, over: base)
+            if self.scheme != scheme { self.scheme = scheme }
+        }
         let palette = style.colors.apply(to: ChromePalette(scheme: scheme), dark: interfaceIsDark)
         if self.palette != palette { self.palette = palette }
     }
@@ -219,6 +269,7 @@ public final class AgentTheme: ObservableObject {
     }
 
     private func apply() {
+        if usesSystemAppearance { recolor(); return }
         let (scheme, resolved) = Self.resolve(catalog: catalog, darkTheme: darkTheme, lightTheme: lightTheme, dark: interfaceIsDark)
         let palette = style.colors.apply(to: resolved, dark: interfaceIsDark)
         if scheme != self.scheme { self.scheme = scheme }

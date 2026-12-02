@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.13.0 - 2026-12-02
+
+### Added
+
+- Hosts embed a conversation per folder with system colors, remembered choices and a reflowing SwiftUI view.
+
 ## 1.12.7 - 2026-12-01
 
 ### Changed

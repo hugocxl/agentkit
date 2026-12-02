@@ -25,7 +25,7 @@ One Swift package, three library products:
 Add `https://github.com/hugocxl/agentkit.git` in Xcode's package dependencies, or add:
 
 ```swift
-.package(url: "https://github.com/hugocxl/agentkit.git", from: "1.12.7")
+.package(url: "https://github.com/hugocxl/agentkit.git", from: "1.13.0")
 ```
 
 Select the products your target needs:
@@ -89,6 +89,25 @@ Embed the controller directly in AppKit or retain it in your SwiftUI model and u
 
 ```swift
 AgentConversationView(controller: conversation)
+```
+
+`AgentConversationView` takes the room its container proposes, so it reflows to an inspector or split-view column. Give it `.id(...)` per conversation so a new conversation replaces the view.
+
+## Embed in a document or folder app
+
+A host with one agent per document needs no records of its own: `ProjectId(stableFor:)` gives a folder the same ID on every launch, `resume(fallback:)` reopens the conversation shown last (or starts one), `startNew()` starts the next one with the last composer choices, and `remember(_:)` records those choices.
+
+```swift
+let workspace = try AgentWorkspace(workingDirectory: documentFolder,
+                                   storageDirectory: support.appendingPathComponent("Agents/\(ProjectId(stableFor: documentFolder))"),
+                                   project: ProjectId(stableFor: documentFolder), tools: tools)
+let theme = AgentTheme()
+theme.useSystemAppearance()       // system colors, accent, light or dark, glass over your background
+let conversation = AgentConversationViewController(connection: workspace.resume(), theme: theme, host: host)
+conversation.onChange = { [weak conversation] in
+    if let conversation { workspace.remember(conversation.newConversationPreferences) }
+}
+// New Conversation: build the next controller from `workspace.startNew()`.
 ```
 
 `executables`, `environment`, and `instructions` customize provider launches. Use a dedicated storage directory for each workspace; an ownership record and exclusive lock prevent accidental reuse or simultaneous writers. The working directory and storage directory are independent.
@@ -220,7 +239,7 @@ style.colors = .init(
 theme.setStyle(style)
 ```
 
-To match a native Mac app, set `style.colors = .system`: the conversation draws with the system's semantic colors (window background, label colors, separators, red, orange and green) and the user's accent color, resolved for the theme's light or dark appearance, and recolors when the user changes the accent. Light and dark overrides still apply on top, such as `colors.dark.accent`.
+To draw exactly as a native Mac app does, call `theme.useSystemAppearance()`: it sets `.system` colors, draws diffs and terminal output with the system's red, green and yellow, follows the light or dark appearance and lets your background show through glass panes, keeping your style's typography and spacing. For the chrome colors alone, set `style.colors = .system`: the conversation draws with the system's semantic colors (window background, label colors, separators, red, orange and green) and the user's accent color, resolved for the theme's light or dark appearance, and recolors when the user changes the accent. Light and dark overrides still apply on top, such as `colors.dark.accent`.
 
 Overriding a base color (`background`, `foreground` or `accent`) derives its tints again (muted text, borders, hover, the accent's soft fill and the text drawn on it) unless you override those too. Light overrides apply while the theme in use is light, and dark ones while it is dark.
 

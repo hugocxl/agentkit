@@ -10,6 +10,25 @@ final class AgentStyleTests: XCTestCase {
         super.tearDown()
     }
 
+    func testSystemAppearanceDrawsWithSystemColorsAndKeepsTheStyle() throws {
+        let theme = AgentTheme(systemIsDark: true)
+        var style = AgentStyle()
+        style.spacing.gutter = 12
+        theme.setStyle(style)
+        theme.useSystemAppearance()
+        XCTAssertTrue(theme.usesSystemAppearance)
+        XCTAssertEqual(theme.style.spacing.gutter, 12, "Typography and spacing stay the host's")
+        XCTAssertTrue(theme.style.colors.followsSystem)
+        XCTAssertTrue(theme.interface.glassPanes)
+        let appearance = try XCTUnwrap(NSAppearance(named: theme.interfaceIsDark ? .darkAqua : .aqua))
+        var green = NSColor.clear
+        appearance.performAsCurrentDrawingAppearance { green = NSColor.systemGreen.usingColorSpace(.sRGB) ?? .clear }
+        let shown = try XCTUnwrap(theme.scheme.palette[2])
+        XCTAssertEqual(CGFloat((shown.value >> 8) & 0xff) / 255, green.greenComponent, accuracy: 0.01,
+                       "Diffs and terminal output use the system's green")
+        XCTAssertNotNil(theme.scheme.selectionBackground)
+    }
+
     func testDefaultStyleKeepsTheDesktopGeometryAndFonts() {
         AgentTheme(systemIsDark: true).setStyle(AgentStyle())
         XCTAssertEqual(Metrics.gutter, 8)
