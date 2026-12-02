@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.14.2 - 2026-12-02
+
+### Fixed
+
+- Skill discovery tests no longer read the Claude config folder of the session that runs them.
+
 ## 1.14.1 - 2026-12-02
 
 ### Changed
