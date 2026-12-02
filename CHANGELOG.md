@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.15.2 - 2026-12-02
+
+### Fixed
+
+- The example app keeps its permissions even when another app is being built at the same time.
+
 ## 1.15.1 - 2026-12-02
 
 ### Fixed

@@ -20,16 +20,21 @@ if [ -z "${CI:-}" ] && [ "${DEV_SIGN_ADHOC:-0}" != 1 ]; then
         for _dev_sha in $(security find-identity -v -p codesigning 2>/dev/null \
             | awk -v kind="\"$_dev_kind:" 'index($0, kind) { print $2 }'); do
             # Proves the key is usable from this session and belongs to the team.
-            cp /usr/bin/true "$_dev_probe"
-            if codesign --force --sign "$_dev_sha" "$_dev_probe" 2>/dev/null \
-                && codesign -dv "$_dev_probe" 2>&1 | grep -qx "TeamIdentifier=$DEV_TEAM_ID"; then
-                DEV_SIGN_IDENTITY="$_dev_sha"
-                break 2
-            fi
+            # Retries: a concurrent codesign can briefly lock the keychain, and
+            # falling back to another identity would reset the grants anyway.
+            for _dev_try in 1 2 3; do
+                cp /usr/bin/true "$_dev_probe"
+                if codesign --force --sign "$_dev_sha" "$_dev_probe" 2>/dev/null \
+                    && codesign -dv "$_dev_probe" 2>&1 | grep -qx "TeamIdentifier=$DEV_TEAM_ID"; then
+                    DEV_SIGN_IDENTITY="$_dev_sha"
+                    break 3
+                fi
+                sleep 1
+            done
         done
     done
     rm -f "$_dev_probe"
-    unset _dev_probe _dev_kind _dev_sha
+    unset _dev_probe _dev_kind _dev_sha _dev_try
     if [ -n "$DEV_SIGN_IDENTITY" ]; then
         DEV_SIGN_SETTINGS=(CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="$DEV_SIGN_IDENTITY" DEVELOPMENT_TEAM="$DEV_TEAM_ID")
     else
