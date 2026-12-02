@@ -1034,6 +1034,7 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
     }
 
     func dispose() {
+        surface.rememberPosition()
         if let providerSettingsObserver { NotificationCenter.default.removeObserver(providerSettingsObserver) }
         providerSettingsObserver = nil
         voice.stop()

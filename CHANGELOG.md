@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.14.1 - 2026-12-02
+
+### Changed
+
+- A conversation reopens where it was left, with its disclosures, unless it was left at its end.
+
 ## 1.14.0 - 2026-12-02
 
 ### Added

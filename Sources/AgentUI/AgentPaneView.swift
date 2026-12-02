@@ -464,6 +464,7 @@ final class AgentPaneView: ThemedView {
         suggestions.frame = NSRect(x: left + floor((width - suggestionWidth) / 2), y: suggestionTop,
                                    width: suggestionWidth, height: composerCard.frame.minY + AgentComposerSuggestionsView.tuck - suggestionTop)
         lastViewportWidth = bounds.width
+        restorePendingPosition()
         super.layout()
     }
 
@@ -783,6 +784,10 @@ final class AgentPaneView: ThemedView {
         let visibility = findModel == nil ? toolCallVisibility : .all
         let shown = visibility.filter(snapshot.items, turns: snapshot.turns ?? [])
         if !sameSession {
+            rememberPosition()
+            pendingPosition = Self.positions.read(snapshot.session)
+            // Another conversation opens at its end unless it was left elsewhere.
+            followingEnd = true
             navigationPromptID = nil
             // Switching conversations in place settles before anything animates.
             if self.snapshot != nil { sessionShownAt = Date() }
@@ -799,6 +804,8 @@ final class AgentPaneView: ThemedView {
                               icon: .progress(taskProgress.fraction), tone: taskProgress.paused ? .muted : .accent)
         if progressHidden != taskProgressLine.isHidden { needsLayout = true }
         updateOutline()
+        rendering = true
+        defer { rendering = false }
         preserveScroll {
             // Keep every retained entry as lightweight data. Native row views are
             // limited by the viewport, not by dropping older conversation items.
@@ -823,8 +830,58 @@ final class AgentPaneView: ThemedView {
             self.layoutSubtreeIfNeeded()
             self.transcript.reflow(viewportWidth: self.transcriptScroll.contentSize.width)
         }
+        rendering = false
+        restorePendingPosition()
         if findModel != nil { findTranscriptDidChange() }
         refreshComposer()
+    }
+
+    /// Where a conversation was left: the row at the top of the view and the disclosures open
+    /// in it, or its end. Coming back, even in another pane or after closing it, lands there.
+    struct RememberedPosition {
+        var anchor: AgentTranscriptAnchor
+        var atEnd: Bool
+        var rowStates: [String: AgentTimelineRowState]
+    }
+
+    /// The last hundred conversations' positions, for this run of the app.
+    struct RememberedPositions {
+        private var positions: [SessionId: RememberedPosition] = [:]
+        private var order: [SessionId] = []
+        static let limit = 100
+        func read(_ session: SessionId) -> RememberedPosition? { positions[session] }
+        mutating func write(_ position: RememberedPosition, for session: SessionId) {
+            order.removeAll { $0 == session }
+            order.append(session)
+            positions[session] = position
+            while order.count > Self.limit { positions.removeValue(forKey: order.removeFirst()) }
+        }
+    }
+    static var positions = RememberedPositions()
+    private var pendingPosition: RememberedPosition?
+    private var rendering = false
+
+    /// Records where the conversation shown now was left; call before it goes away.
+    func rememberPosition() {
+        guard let session = snapshot?.session, !renderedItems.isEmpty else { return }
+        Self.positions.write(RememberedPosition(anchor: captureScrollAnchor(), atEnd: followingEnd || isAtBottom,
+                                                rowStates: transcript.rowStates), for: session)
+    }
+
+    /// Returns to a remembered position once the conversation's rows are there; one left at
+    /// its end follows the end as any opened conversation does.
+    private func restorePendingPosition() {
+        // The first layout lands on the end; the position waits for it. A render restores it
+        // once its rows are in, after keeping its own scroll position.
+        guard let position = pendingPosition, !renderedItems.isEmpty, lastViewportWidth > 0, !rendering else { return }
+        pendingPosition = nil
+        guard !position.atEnd else { return }
+        transcript.rowStates = position.rowStates
+        guard position.anchor.rowID.map({ transcript.frameForEntry($0) != nil }) ?? false else {
+            scrollToEnd()
+            return
+        }
+        scroll(to: position.anchor)
     }
 
     /// The user message a render adds at the end, as when a prompt is sent; nil for a

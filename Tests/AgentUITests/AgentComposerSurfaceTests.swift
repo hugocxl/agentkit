@@ -215,6 +215,46 @@ final class AgentComposerSurfaceTests: XCTestCase {
         XCTAssertNil(card.layer?.animation(forKey: "interface"), "Opening another conversation lands in place")
     }
 
+    func testConversationReopensWhereItWasLeftAndOneLeftAtItsEndFollowsIt() throws {
+        let surface = surface()
+        let history = (0..<40).map { AgentChatItem(id: "item-\($0)", kind: .assistant, text: "Answer \($0).\n\nA second paragraph.") }
+        let first = AgentChatSnapshot(session: SessionId(), project: ProjectId(), provider: .claude, items: history)
+        let second = AgentChatSnapshot(session: SessionId(), project: first.project, provider: .claude, items: history)
+        surface.render(first)
+        surface.layoutSubtreeIfNeeded()
+        let clip = surface.transcriptScroll.contentView
+        clip.scroll(to: NSPoint(x: 0, y: 400))
+        surface.transcriptScroll.reflectScrolledClipView(clip)
+        let left = surface.transcript.captureAnchor(at: clip.bounds.minY)
+
+        surface.render(second)
+        surface.layoutSubtreeIfNeeded()
+        XCTAssertTrue(surface.isAtBottom, "A conversation never seen opens at its end")
+        surface.render(first)
+        surface.layoutSubtreeIfNeeded()
+        XCTAssertEqual(clip.bounds.minY, surface.transcript.offset(for: left), accuracy: 1, "Coming back lands where it was left")
+        XCTAssertFalse(surface.isAtBottom)
+        surface.render(second)
+        surface.layoutSubtreeIfNeeded()
+        XCTAssertTrue(surface.isAtBottom, "One left at its end still follows its end")
+
+        // Another pane showing the first conversation, as after closing and reopening it.
+        let reopened = self.surface()
+        reopened.render(first)
+        reopened.layoutSubtreeIfNeeded()
+        XCTAssertEqual(reopened.transcriptScroll.contentView.bounds.minY, reopened.transcript.offset(for: left), accuracy: 1)
+    }
+
+    func testRememberedPositionsKeepTheLatestHundred() {
+        var positions = AgentPaneView.RememberedPositions()
+        let sessions = (0..<101).map { _ in SessionId() }
+        for session in sessions {
+            positions.write(.init(anchor: .init(rowID: nil, localOffset: 0, fallback: 0), atEnd: true, rowStates: [:]), for: session)
+        }
+        XCTAssertNil(positions.read(sessions[0]))
+        XCTAssertNotNil(positions.read(sessions[100]))
+    }
+
     func testHistoryLoadDoesNotAnchorItsLastPrompt() {
         let surface = surface()
         var snapshot = AgentChatSnapshot(session: SessionId(), project: ProjectId(), provider: .claude, items: [])
