@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.15.1 - 2026-12-02
+
+### Fixed
+
+- The example app keeps its microphone and speech permissions after a rebuild.
+
 ## 1.15.0 - 2026-12-02
 
 ### Added

@@ -29,5 +29,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>NSSpeechRecognitionUsageDescription</key><string>Turn your dictation into an editable message.</string>
 </dict></plist>
 PLIST
-codesign --force --deep --sign - "$APP"
+# A stable team identity keeps the microphone and speech permissions across rebuilds.
+source "$ROOT/scripts/dev-signing.sh"
+codesign --force --deep --sign "${DEV_SIGN_IDENTITY:--}" "$APP"
 echo "$APP"
