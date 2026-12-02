@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.14.0 - 2026-12-02
+
+### Added
+
+- Tool Calls in the conversation menu shows all work, hides successful calls, hides all or keeps only replies.
+
 ## 1.13.0 - 2026-12-02
 
 ### Added

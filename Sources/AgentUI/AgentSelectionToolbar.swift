@@ -72,8 +72,20 @@ final class AgentSelectionToolbar: ThemedView {
 
 extension AgentPaneView: AgentTextSelectionHost {
     func conversationMenuItems() -> [NSMenuItem] {
-        guard let onCopyConversation, snapshot?.items.isEmpty == false else { return [] }
-        return [ClosureMenuItem("Copy Conversation as Markdown") { onCopyConversation() }]
+        guard snapshot?.items.isEmpty == false else { return [] }
+        var items: [NSMenuItem] = []
+        if let onCopyConversation { items.append(ClosureMenuItem("Copy Conversation as Markdown") { onCopyConversation() }) }
+        let tools = NSMenuItem(title: "Tool Calls", action: nil, keyEquivalent: "")
+        let submenu = NSMenu(title: "Tool Calls")
+        for choice in AgentToolCallVisibility.allCases {
+            submenu.addItem(ClosureMenuItem(choice.title, checked: choice == toolCallVisibility) {
+                AgentToolCallVisibility.current = choice
+            })
+        }
+        tools.submenu = submenu
+        if !items.isEmpty { items.append(.separator()) }
+        items.append(tools)
+        return items
     }
 
     /// How long a followed citation stays highlighted before it fades.

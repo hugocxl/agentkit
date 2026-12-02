@@ -79,6 +79,8 @@ extension AgentPaneView {
             var model = AgentConversationFindModel { [weak self] item in self?.renderedFindText(item) }
             model.search(bar.query, in: snapshot?.items ?? [])
             findModel = model
+            // Hidden work shows while Find is open, so every match has a row.
+            if toolCallVisibility != .all { showItemsAgain() }
             findHighlighter.setTheme(theme)
             transcript.onViewportSettled = { [weak self] in self?.paintFindMatches() }
             bar.frame = NSRect(x: 0, y: 0, width: bounds.width, height: AgentConversationFindBar.height)
@@ -108,6 +110,7 @@ extension AgentPaneView {
         findModel = nil
         transcript.onViewportSettled = nil
         findHighlighter.clear()
+        if toolCallVisibility != .all { showItemsAgain() }
         findBar?.isHidden = true
         onFindQuery?("")
         archiveFind = .idle

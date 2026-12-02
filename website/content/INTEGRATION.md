@@ -25,7 +25,7 @@ One Swift package, three library products:
 Add `https://github.com/hugocxl/agentkit.git` in Xcode's package dependencies, or add:
 
 ```swift
-.package(url: "https://github.com/hugocxl/agentkit.git", from: "1.13.0")
+.package(url: "https://github.com/hugocxl/agentkit.git", from: "1.14.0")
 ```
 
 Select the products your target needs:
@@ -93,6 +93,8 @@ AgentConversationView(controller: conversation)
 
 `AgentConversationView` takes the room its container proposes, so it reflows to an inspector or split-view column. Give it `.id(...)` per conversation so a new conversation replaces the view.
 
+`executables`, `environment`, and `instructions` customize provider launches. Use a dedicated storage directory for each workspace; an ownership record and exclusive lock prevent accidental reuse or simultaneous writers. The working directory and storage directory are independent.
+
 ## Embed in a document or folder app
 
 A host with one agent per document needs no records of its own: `ProjectId(stableFor:)` gives a folder the same ID on every launch, `resume(fallback:)` reopens the conversation shown last (or starts one), `startNew()` starts the next one with the last composer choices, and `remember(_:)` records those choices.
@@ -109,8 +111,6 @@ conversation.onChange = { [weak conversation] in
 }
 // New Conversation: build the next controller from `workspace.startNew()`.
 ```
-
-`executables`, `environment`, and `instructions` customize provider launches. Use a dedicated storage directory for each workspace; an ownership record and exclusive lock prevent accidental reuse or simultaneous writers. The working directory and storage directory are independent.
 
 ## Application tools
 
@@ -133,6 +133,8 @@ Filmatte, a native macOS video editor, is the first local consumer: its tool cat
 - Local file and media previews, including revision-checked ranged reads.
 
 Provider features vary. The adapters retain each provider's behavior rather than simulating unsupported operations. `AgentConnection.capabilities` controls optional UI features; `.steering` offers Send Now, which hands a queued prompt or a draft, through the `sendAgentPromptNow` shortcut, to the running turn instead of queueing it. The composer shows one action at a time: Send while there is a draft, Stop while the agent works, else Dictate. Host-specific actions such as opening another conversation, launching a terminal, or previewing a pull request require host services.
+
+How much of the agent's work shows is the person's choice, from the conversation's context menu under **Tool Calls**: Show All, Hide Successful (a call shows while it runs and stays only if it fails), Hide All, or Zen (each prompt, then the turn's final reply). Approvals, questions, failures, plans and task lists always show, and Find shows everything while it is open. The choice is remembered for the app; set `AgentToolCallVisibility.current` to choose it for the person.
 
 ## Connect your app
 

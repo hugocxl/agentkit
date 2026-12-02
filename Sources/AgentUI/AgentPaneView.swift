@@ -110,6 +110,16 @@ final class AgentPaneView: ThemedView {
     private var renderedItems: [AgentChatItem] = []
     private var renderedTurns: [AgentChatTurn] = []
     private var renderedOmitted = 0
+    private var renderedVisibility = AgentToolCallVisibility.all
+    /// How much of the agent's work shows; follows `AgentToolCallVisibility.current` unless a host sets it.
+    var toolCallVisibility = AgentToolCallVisibility.current {
+        didSet { if toolCallVisibility != oldValue { showItemsAgain() } }
+    }
+
+    /// Renders the last conversation again after what it shows changed, such as Find opening.
+    func showItemsAgain() {
+        if let snapshot { render(snapshot) }
+    }
     private var lastViewportWidth: CGFloat = 0
     /// The view follows one of three ways: the live end (`followingEnd`), a prompt just sent
     /// held near the top while its answer grows below it (`anchoredPromptID`), or wherever
@@ -167,7 +177,7 @@ final class AgentPaneView: ThemedView {
     var onRetryCheckpoint: ((String) -> Void)? { didSet { transcript.onRetryCheckpoint = onRetryCheckpoint } }
     var onShowFullOutput: ((String) -> Void)? { didSet { transcript.onShowFullOutput = onShowFullOutput } }
     /// Copies the whole conversation as Markdown.
-    var onCopyConversation: (() -> Void)? { didSet { transcript.conversationMenu = { [weak self] in self?.conversationMenuItems() ?? [] } } }
+    var onCopyConversation: (() -> Void)?
     /// Opens a new conversation in place of one that ended.
     let newConversation = PillButton("New Conversation", style: .plain)
     /// Submits the failed or stopped turn's prompt again as a new prompt.
@@ -180,6 +190,7 @@ final class AgentPaneView: ThemedView {
         super.init(frame: frameRect)
         actions.surface = self
         transcript.onReplyResponse = { [weak self] item in _ = self?.replyToResponse(item) }
+        transcript.conversationMenu = { [weak self] in self?.conversationMenuItems() ?? [] }
         configureLinkServices()
         transcriptScroll.drawsBackground = false
         transcriptScroll.hasVerticalScroller = true
@@ -260,6 +271,7 @@ final class AgentPaneView: ThemedView {
         effort.toolTip = "Choose the reasoning effort for the next message"
         activity.onPress = { [weak self] in self?.revealPendingRequest() }
         NotificationCenter.default.addObserver(self, selector: #selector(textScaleDidChange), name: .agentTextScaleDidChange, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(toolCallVisibilityDidChange), name: .agentToolCallVisibilityDidChange, object: nil)
         feedback.font = AppFont.body
         feedback.isSelectable = true
         // Wraps, then truncates its last line; the tooltip keeps the whole message.
@@ -767,12 +779,15 @@ final class AgentPaneView: ThemedView {
     /// `unchangedLead` says how many leading items are, so it compares only the rest.
     func render(_ snapshot: AgentChatSnapshot, itemsUnchanged: Bool = false, unchangedLead: Int = 0) {
         let sameSession = self.snapshot?.session == snapshot.session
+        // Find searches everything, so hidden work shows while it is open.
+        let visibility = findModel == nil ? toolCallVisibility : .all
+        let shown = visibility.filter(snapshot.items, turns: snapshot.turns ?? [])
         if !sameSession {
             navigationPromptID = nil
             // Switching conversations in place settles before anything animates.
             if self.snapshot != nil { sessionShownAt = Date() }
             releasePromptAnchor()
-        } else if followingEnd, !itemsUnchanged, let prompt = newlySentPrompt(in: snapshot.items) {
+        } else if followingEnd, !itemsUnchanged || visibility != renderedVisibility, let prompt = newlySentPrompt(in: shown) {
             // A turn sent while the live end was followed reads from its prompt down.
             anchoredPromptID = prompt
             followingEnd = false
@@ -787,15 +802,17 @@ final class AgentPaneView: ThemedView {
         preserveScroll {
             // Keep every retained entry as lightweight data. Native row views are
             // limited by the viewport, not by dropping older conversation items.
-            let visible = snapshot.items
+            let visible = shown
             let turns = snapshot.turns ?? []
             self.transcript.provider = snapshot.provider
             let omitted = snapshot.omittedItems ?? 0
             let activityChanged = self.transcript.providerActivity != snapshot.activity
             self.transcript.providerActivity = snapshot.activity
-            let lead = min(unchangedLead, visible.count, self.renderedItems.count)
-            let itemsChanged = !itemsUnchanged && (visible.count != self.renderedItems.count
+            // Filtering moves items, so the caller's count of unchanged ones holds only unfiltered.
+            let lead = visibility == .all ? min(unchangedLead, visible.count, self.renderedItems.count) : 0
+            let itemsChanged = visibility != self.renderedVisibility || !itemsUnchanged && (visible.count != self.renderedItems.count
                 || visible[lead...] != self.renderedItems[lead...])
+            self.renderedVisibility = visibility
             if itemsChanged || turns != self.renderedTurns || omitted != self.renderedOmitted || activityChanged {
                 self.transcript.update(visible, omittedCount: omitted, turns: turns, unchangedLead: lead)
                 self.renderedItems = visible
@@ -920,6 +937,8 @@ final class AgentPaneView: ThemedView {
         clip.scroll(to: NSPoint(x: clip.bounds.minX, y: y))
         transcriptScroll.reflectScrolledClipView(clip)
     }
+
+    @objc private func toolCallVisibilityDidChange() { toolCallVisibility = AgentToolCallVisibility.current }
 
     @objc private func textScaleDidChange() {
         transcript.themeDidChange()
