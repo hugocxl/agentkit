@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.15.0 - 2026-12-02
+
+### Added
+
+- Hosts hand a conversation they saved themselves to the workspace, so moving to resume keeps it.
+
 ## 1.14.2 - 2026-12-02
 
 ### Fixed

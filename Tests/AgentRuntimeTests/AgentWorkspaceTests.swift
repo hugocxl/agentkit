@@ -54,6 +54,18 @@ final class AgentWorkspaceTests: XCTestCase {
         XCTAssertEqual(workspace.resume().session, fresh.session)
     }
 
+    func testHostHandsOverAConversationItSavedItself() throws {
+        let (work, storage) = try folders()
+        let workspace = try AgentWorkspace(workingDirectory: work, storageDirectory: storage, project: ProjectId(stableFor: work))
+        defer { workspace.shutdown() }
+        let saved = SessionId()
+        workspace.remember(AgentComposerPreferences(provider: .codex, model: nil, effort: nil, access: nil))
+        workspace.remember(session: saved)
+        let resumed = workspace.resume()
+        XCTAssertEqual(resumed.session, saved)
+        XCTAssertEqual(resumed.provider, .codex, "Handing over a conversation keeps the remembered choices")
+    }
+
     func testUnreadableRememberedRecordStartsFresh() throws {
         let (work, storage) = try folders()
         let workspace = try AgentWorkspace(workingDirectory: work, storageDirectory: storage, project: ProjectId())

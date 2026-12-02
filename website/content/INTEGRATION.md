@@ -25,7 +25,7 @@ One Swift package, three library products:
 Add `https://github.com/hugocxl/agentkit.git` in Xcode's package dependencies, or add:
 
 ```swift
-.package(url: "https://github.com/hugocxl/agentkit.git", from: "1.14.2")
+.package(url: "https://github.com/hugocxl/agentkit.git", from: "1.15.0")
 ```
 
 Select the products your target needs:
@@ -97,7 +97,7 @@ AgentConversationView(controller: conversation)
 
 ## Embed in a document or folder app
 
-A host with one agent per document needs no records of its own: `ProjectId(stableFor:)` gives a folder the same ID on every launch, `resume(fallback:)` reopens the conversation shown last (or starts one), `startNew()` starts the next one with the last composer choices, and `remember(_:)` records those choices.
+A host with one agent per document needs no records of its own: `ProjectId(stableFor:)` gives a folder the same ID on every launch, `resume(fallback:)` reopens the conversation shown last (or starts one), `startNew()` starts the next one with the last composer choices, and `remember(_:)` records those choices. A host that saved its own conversation ID before can hand it over once with `remember(session:)`, so moving to `resume` keeps the person's conversation.
 
 ```swift
 let workspace = try AgentWorkspace(workingDirectory: documentFolder,

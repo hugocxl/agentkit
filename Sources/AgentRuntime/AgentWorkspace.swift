@@ -143,10 +143,19 @@ public final class AgentWorkspace: @unchecked Sendable {
 
     private var rememberedURL: URL { storageDirectory.appendingPathComponent("remembered.json") }
 
+    /// Read once, then kept in memory, so a host may call `remember` as often as its
+    /// conversation changes without touching the disk unless the choices did.
+    private let rememberedLock = NSLock()
+    private var rememberedCache: Remembered?
+
     /// What was last remembered; empty when nothing was, or the record can't be read.
     public var remembered: Remembered {
-        guard let data = try? Data(contentsOf: rememberedURL) else { return Remembered() }
-        return (try? JSONDecoder().decode(Remembered.self, from: data)) ?? Remembered()
+        rememberedLock.lock()
+        defer { rememberedLock.unlock() }
+        if let rememberedCache { return rememberedCache }
+        let record = (try? Data(contentsOf: rememberedURL)).flatMap { try? JSONDecoder().decode(Remembered.self, from: $0) } ?? Remembered()
+        rememberedCache = record
+        return record
     }
 
     /// Records the composer's provider, model and effort for the next conversation.
@@ -154,6 +163,15 @@ public final class AgentWorkspace: @unchecked Sendable {
         var record = remembered
         guard record.preferences != preferences else { return }
         record.preferences = preferences
+        writeRemembered(record)
+    }
+
+    /// Makes `session` the conversation `resume` opens, such as one the host saved itself
+    /// before it let the workspace remember: moving to `resume` keeps the person's conversation.
+    public func remember(session: SessionId) {
+        var record = remembered
+        guard record.session != session else { return }
+        record.session = session
         writeRemembered(record)
     }
 
@@ -175,6 +193,9 @@ public final class AgentWorkspace: @unchecked Sendable {
     }
 
     private func writeRemembered(_ record: Remembered) {
+        rememberedLock.lock()
+        rememberedCache = record
+        rememberedLock.unlock()
         do { try AtomicFile.write(JSONEncoder().encode(record), to: rememberedURL) }
         catch { AgentLog.error("Remembering the conversation failed: \(error.localizedDescription)") }
     }
