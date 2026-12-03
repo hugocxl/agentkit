@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.16.2 - 2026-12-03
+
+### Fixed
+
+- AgentKitVersion and the install snippet name version 1.16.1, matching the changelog.
+
 ## 1.16.1 - 2026-12-03
 
 ### Changed
