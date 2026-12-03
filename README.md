@@ -2,7 +2,7 @@
 
 ### A native AI conversation, inside your Mac app.
 
-**A Swift package that puts a full AI conversation inside your macOS app**, powered by the Claude Code, Codex, or Agent Client Protocol CLI already installed on the Mac. Extracted from [Tab](https://hugocxl.github.io/tab/) and used by Tab and Filmatte.
+**A Swift package that puts a full AI conversation inside your macOS app**, powered by the Claude Code, Codex, or Agent Client Protocol CLI already installed on the Mac. Extracted from [Tab](https://github.com/hugocxl/tab) and used by Tab and Filmatte.
 
 [Read the docs](https://hugocxl.github.io/agentkit/docs.html) · [Changelog](CHANGELOG.md) · [Visit the website](https://hugocxl.github.io/agentkit/)
 

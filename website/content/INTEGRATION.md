@@ -1,6 +1,6 @@
 # Integrate AgentKit
 
-AgentKit embeds a native AI conversation in a macOS app, backed by a locally installed Claude Code or Codex CLI, or by Antigravity, Gemini CLI, OpenCode, Grok, Kiro or another Agent Client Protocol agent. It includes the conversation UI, provider runtime, application tool calls and persistent session management extracted from [Tab](https://hugocxl.github.io/tab/). This guide is also published at [hugocxl.github.io/agentkit/docs.html](https://hugocxl.github.io/agentkit/docs.html).
+AgentKit embeds a native AI conversation in a macOS app, backed by a locally installed Claude Code or Codex CLI, or by Antigravity, Gemini CLI, OpenCode, Grok, Kiro or another Agent Client Protocol agent. It includes the conversation UI, provider runtime, application tool calls and persistent session management extracted from [Tab](https://github.com/hugocxl/tab). This guide is also published at [hugocxl.github.io/agentkit/docs.html](https://hugocxl.github.io/agentkit/docs.html).
 
 ## Requirements
 

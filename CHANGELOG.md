@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.17.2 - 2026-12-03
+
+### Fixed
+
+- The docs link to the Tab repository on GitHub.
+
 ## 1.17.1 - 2026-12-03
 
 ### Fixed
