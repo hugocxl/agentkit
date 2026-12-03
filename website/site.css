@@ -4,3 +4,6 @@
 
 /* Docs: long inline identifiers and URLs wrap instead of widening a phone screen. */
 .ds-section :where(p, li) > code { overflow-wrap: anywhere }
+
+/* Long lines start clear of the copy button. */
+.ds-code pre { padding-right: var(--ds-space-9) }

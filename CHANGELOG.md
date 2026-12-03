@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.16.0 - 2026-12-03
+
+### Changed
+
+- The website now uses the new @hugocxl/design system, with the changelog as a dated list of releases.
+
 ## 1.15.2 - 2026-12-02
 
 ### Fixed

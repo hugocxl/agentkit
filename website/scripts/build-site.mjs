@@ -1,6 +1,6 @@
 // Build the GitHub Pages site from website/ into _site/.
-// Pages follow @hugocxl/design-system, with icons from @hugocxl/icons and figures from @hugocxl/vectors (npm dev dependencies).
-// The docs, commands, validation and changelog pages are their Markdown files rendered into design-system sections.
+// Pages follow @hugocxl/design, with icons from @hugocxl/icons and figures from @hugocxl/vectors (npm dev dependencies).
+// The docs, commands and validation pages are their Markdown files rendered into sections; the changelog is an index.
 import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
@@ -24,7 +24,9 @@ const facts = {
 };
 
 // ─── Artwork: Stroke icons from @hugocxl/icons, figures from @hugocxl/vectors ─
-const designSystem = dirname(createRequire(import.meta.url).resolve("@hugocxl/design-system/package.json"));
+// The stylesheet and scripts the site serves from @hugocxl/design, copied into _site/design/.
+const design = join(dirname(createRequire(import.meta.url).resolve("@hugocxl/design/package.json")), "dist");
+const designFiles = ["design.css", "theme.js", "design.js"];
 const svg = async (specifier) => String(Object.values(await import(specifier))[0]);
 const icon = async (name) =>
   (await svg(`@hugocxl/icons/js/stroke/${name}`))
@@ -97,8 +99,29 @@ function renderMarkdown(path, { subheadings = false, id = slug } = {}) {
 const integration = renderMarkdown("content/INTEGRATION.md");
 const commands = renderMarkdown("content/commands.md");
 const validation = renderMarkdown("content/VALIDATION.md");
-// Each release is a section named for its version, such as #v1-5-0.
-const changelog = renderMarkdown("../CHANGELOG.md", { subheadings: true, id: (text) => `v${text.split(" ")[0].replaceAll(".", "-")}` });
+// Each release is a row of the index named for its version, such as #v1-5-0, with one
+// paragraph per group: <strong>Added.</strong> and its entries.
+const releases = [];
+for (const line of read("../CHANGELOG.md").split("\n")) {
+  const heading = line.match(/^## (\S+) - (\d{4}-\d{2}-\d{2})$/);
+  const group = line.match(/^### (\w+)$/);
+  if (heading) releases.push({ version: heading[1], date: heading[2], groups: [] });
+  else if (group) releases.at(-1).groups.push({ name: group[1], entries: [] });
+  else if (line.startsWith("- ")) releases.at(-1).groups.at(-1).entries.push(line.slice(2));
+  else if (line.trim() && !line.startsWith("# ")) throw new Error(`CHANGELOG.md: unexpected line ${line}`);
+}
+const day = (iso) =>
+  new Date(`${iso}T00:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+const changelog = [
+  '      <ol class="ds-index">',
+  ...releases.map(
+    ({ version, date, groups }) =>
+      `        <li id="v${version.replaceAll(".", "-")}"><span class="ds-label"><time datetime="${date}">${day(date)}</time></span><div><h3>${escape(version)}</h3>${groups
+        .map((group) => `<p><strong>${escape(group.name)}.</strong> ${group.entries.map((entry) => marked.parseInline(entry)).join(" ")}</p>`)
+        .join("")}</div></li>`,
+  ),
+  "      </ol>",
+].join("\n");
 
 // ─── Templates ──────────────────────────────────────────────────────────
 const partial = (name) => read(`partials/${name}.html`).replace(/\n$/, "");
@@ -128,7 +151,8 @@ async function render(page, template, values) {
 
 rmSync(out, { recursive: true, force: true });
 mkdirSync(out, { recursive: true });
-cpSync(join(designSystem, "system"), `${out}/system`, { recursive: true, filter: (path) => !path.endsWith(".DS_Store") });
+mkdirSync(`${out}/design`);
+for (const file of designFiles) cpSync(join(design, file), `${out}/design/${file}`);
 cpSync("site.css", `${out}/site.css`);
 
 const values = {
@@ -139,7 +163,7 @@ const values = {
   "commands-title": escape(commands.title),
   validation: validation.html,
   "validation-title": escape(validation.title),
-  changelog: changelog.html,
+  changelog,
 };
 for (const page of ["index.html", ...Object.values(pages)]) {
   writeFileSync(`${out}/${page}`, await render(page, read(page), values));
