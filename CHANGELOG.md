@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.17.1 - 2026-12-03
+
+### Fixed
+
+- Copy buttons on the website sit above code blocks instead of covering them.
+
 ## 1.17.0 - 2026-12-03
 
 ### Changed
