@@ -18,7 +18,7 @@ One Swift package, three library products:
 | `AgentRuntime` | Running local CLI providers and persisting conversations. No AppKit dependency. |
 | `AgentUI` | The native AppKit transcript and composer, with an optional SwiftUI wrapper. No runtime dependency. |
 
-[@hugocxl/icons](https://github.com/hugocxl/stack/tree/main/icons) is the package's only external Swift dependency. Rendering uses AppKit rather than a web transcript.
+[@hugocxl/icons](https://github.com/hugocxl/icons) is the package's only external Swift dependency. Rendering uses AppKit rather than a web transcript.
 
 ## Install
 

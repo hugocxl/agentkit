@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.16.1 - 2026-12-03
+
+### Changed
+
+- AgentKit gets its icons from the new hugocxl/icons package and its build pipeline from hugocxl/workflows.
+
 ## 1.16.0 - 2026-12-03
 
 ### Changed

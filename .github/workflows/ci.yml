@@ -13,4 +13,4 @@ concurrency:
 
 jobs:
   validate:
-    uses: hugocxl/stack/.github/workflows/reusable-ci.yml@main
+    uses: hugocxl/workflows/.github/workflows/reusable-ci.yml@main
