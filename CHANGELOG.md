@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.20.1 - 2026-12-04
+
+### Fixed
+
+- The package and its install snippet report the current AgentKit version again.
+
 ## 1.20.0 - 2026-12-04
 
 ### Changed
