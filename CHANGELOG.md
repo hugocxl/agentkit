@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.22.0 - 2026-12-04
+
+### Added
+
+- AgentChatView puts a working agent for a folder in your app in one line of SwiftUI.
+
 ## 1.21.1 - 2026-12-04
 
 ### Changed
