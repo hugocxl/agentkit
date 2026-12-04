@@ -5,6 +5,7 @@ public struct RGBColor: Hashable, Codable, Sendable, CustomStringConvertible {
     /// `0xRRGGBB`.
     public let value: UInt32
 
+    /// A color from `0xRRGGBB`; bits above 24 are dropped.
     public init(_ value: UInt32) {
         self.value = value & 0xFF_FFFF
     }
@@ -31,14 +32,19 @@ public struct RGBColor: Hashable, Codable, Sendable, CustomStringConvertible {
         self.init(named)
     }
 
+    /// Red from 0 to 1.
     public var red: Double { Double((value >> 16) & 0xFF) / 255 }
+    /// Green from 0 to 1.
     public var green: Double { Double((value >> 8) & 0xFF) / 255 }
+    /// Blue from 0 to 1.
     public var blue: Double { Double(value & 0xFF) / 255 }
 
     /// `#rrggbb`.
     public var hex: String { "#" + String(format: "%06x", value) }
+    /// The color as `#rrggbb`.
     public var description: String { hex }
 
+    /// Reads the `#rrggbb` string form; throws on anything else.
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
         let text = try container.decode(String.self)
@@ -51,6 +57,7 @@ public struct RGBColor: Hashable, Codable, Sendable, CustomStringConvertible {
         self = color
     }
 
+    /// Writes the `#rrggbb` string form.
     public func encode(to encoder: Encoder) throws {
         var container = encoder.singleValueContainer()
         try container.encode(hex)
@@ -64,6 +71,7 @@ public enum CellColor: Hashable, Codable, Sendable, CustomStringConvertible {
     case cellForeground
     case cellBackground
 
+    /// Parses `#rrggbb`, `cell-foreground` or `cell-background`; nil for anything else.
     public init?(_ value: String) {
         switch value {
         case "cell-foreground": self = .cellForeground
@@ -83,6 +91,7 @@ public enum CellColor: Hashable, Codable, Sendable, CustomStringConvertible {
         }
     }
 
+    /// The string form theme files and JSON use.
     public var description: String {
         switch self {
         case .rgb(let color): return color.hex
@@ -91,6 +100,7 @@ public enum CellColor: Hashable, Codable, Sendable, CustomStringConvertible {
         }
     }
 
+    /// Reads the string form; throws when it is neither a hex color nor a cell keyword.
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
         let text = try container.decode(String.self)
@@ -103,23 +113,35 @@ public enum CellColor: Hashable, Codable, Sendable, CustomStringConvertible {
         self = color
     }
 
+    /// Writes the string form.
     public func encode(to encoder: Encoder) throws {
         var container = encoder.singleValueContainer()
         try container.encode(description)
     }
 }
 
+/// The old name, which made SwiftUI's `ColorScheme` ambiguous beside `import AgentKit`.
+@available(*, deprecated, renamed: "AgentColorScheme")
+public typealias ColorScheme = AgentColorScheme
+
 /// The colors of a Ghostty theme file (`key = value` lines).
-public struct ColorScheme: Equatable, Sendable {
+public struct AgentColorScheme: Equatable, Sendable {
+    /// The canvas color.
     public var background: RGBColor?
+    /// The text color.
     public var foreground: RGBColor?
+    /// The cursor's color.
     public var cursorColor: CellColor?
+    /// The color of text under the cursor.
     public var cursorText: CellColor?
+    /// The color of selected text.
     public var selectionForeground: CellColor?
+    /// The color behind selected text.
     public var selectionBackground: CellColor?
     /// ANSI and 256-color palette entries by index.
     public var palette: [Int: RGBColor]
 
+    /// A scheme; every color is optional so a theme file may set only some.
     public init(
         background: RGBColor? = nil,
         foreground: RGBColor? = nil,
@@ -139,8 +161,8 @@ public struct ColorScheme: Equatable, Sendable {
     }
 
     /// Reads a theme, skipping lines and values it does not understand.
-    public static func parse(_ source: String) -> ColorScheme {
-        var scheme = ColorScheme()
+    public static func parse(_ source: String) -> AgentColorScheme {
+        var scheme = AgentColorScheme()
         for line in source.split(whereSeparator: \.isNewline) {
             guard let equals = line.firstIndex(of: "=") else { continue }
             let key = line[..<equals].trimmingCharacters(in: .whitespaces)
@@ -166,6 +188,7 @@ public struct ColorScheme: Equatable, Sendable {
         return scheme
     }
 
+    /// The palette color at `index`, nil when the theme sets none.
     public func paletteColor(_ index: Int) -> RGBColor? { palette[index] }
 
     /// The 16 ANSI colors a theme picker shows, as far as the theme sets them.
@@ -187,11 +210,16 @@ private extension CellColor {
 
 /// A color with transparency for the app's chrome, components from 0 to 1.
 public struct ChromeColor: Equatable, Sendable {
+    /// Red from 0 to 1, in sRGB.
     public var red: Double
+    /// Green from 0 to 1, in sRGB.
     public var green: Double
+    /// Blue from 0 to 1, in sRGB.
     public var blue: Double
+    /// Opacity from 0 to 1.
     public var alpha: Double
 
+    /// A color from components in 0 to 1.
     public init(red: Double, green: Double, blue: Double, alpha: Double = 1) {
         self.red = red
         self.green = green
@@ -199,6 +227,7 @@ public struct ChromeColor: Equatable, Sendable {
         self.alpha = alpha
     }
 
+    /// `color` at `alpha`.
     public init(_ color: RGBColor, alpha: Double = 1) {
         self.init(red: color.red, green: color.green, blue: color.blue, alpha: alpha)
     }
@@ -208,6 +237,7 @@ public struct ChromeColor: Equatable, Sendable {
         self.init(RGBColor(hex & 0xFF_FF_FF), alpha: alpha)
     }
 
+    /// The same color at `alpha`.
     public func withAlpha(_ alpha: Double) -> ChromeColor {
         ChromeColor(red: red, green: green, blue: blue, alpha: alpha)
     }
@@ -232,27 +262,43 @@ public struct ChromeColor: Equatable, Sendable {
 /// The app chrome's colors, derived from a terminal theme: background, text,
 /// borders, surfaces and accents all follow the chosen theme.
 public struct ChromePalette: Equatable, Sendable {
+    /// The canvas behind the conversation.
     public var bg: ChromeColor
+    /// Body text.
     public var fg: ChromeColor
+    /// Secondary text.
     public var fgMuted: ChromeColor
+    /// Tertiary text, for the least important detail.
     public var fgDim: ChromeColor
+    /// Pills, chips and raised fills.
     public var surface: ChromeColor
+    /// Borders and separators.
     public var border: ChromeColor
+    /// The fill under the pointer.
     public var hover: ChromeColor
+    /// Links, selection and primary buttons.
     public var accent: ChromeColor
+    /// The accent as a soft tint.
     public var accentSoft: ChromeColor
+    /// Text and glyphs drawn on the accent.
     public var accentForeground: ChromeColor
+    /// Caution.
     public var warning: ChromeColor
+    /// Errors and destructive actions.
     public var danger: ChromeColor
+    /// Added lines in diffs.
     public var diffAdd: ChromeColor
+    /// Removed lines in diffs.
     public var diffRemove: ChromeColor
+    /// Hunk headers in diffs.
     public var diffHunk: ChromeColor
 
     private static let fallbackBackground = RGBColor(0x23_27_21)
     private static let fallbackForeground = RGBColor(0xCE_D0_C6)
     private static let fallbackAccent = RGBColor(0xCD_A7_6B)
 
-    public init(scheme: ColorScheme) {
+    /// A palette from a terminal color scheme: its background, foreground and ANSI palette entries become the accent, danger, warning, success and hunk colors, with fallbacks for what the scheme does not set.
+    public init(scheme: AgentColorScheme) {
         self.init(
             background: ChromeColor(scheme.background ?? Self.fallbackBackground),
             foreground: ChromeColor(scheme.foreground ?? Self.fallbackForeground),
@@ -348,22 +394,32 @@ public struct ChromePaletteOverrides: Equatable, Sendable {
     public var foreground: ChromeColor?
     /// Links, selection and primary buttons; its soft tint and the text drawn on it derive from it.
     public var accent: ChromeColor?
+    /// Errors and destructive actions.
     public var danger: ChromeColor?
+    /// Caution.
     public var warning: ChromeColor?
     /// Completed work and added lines.
     public var success: ChromeColor?
+    /// Secondary text, in place of the one derived from `foreground`.
     public var foregroundMuted: ChromeColor?
+    /// Tertiary text, in place of the one derived from `foreground`.
     public var foregroundDim: ChromeColor?
     /// Pills, chips and raised fills.
     public var surface: ChromeColor?
+    /// Borders and separators.
     public var border: ChromeColor?
+    /// The fill under the pointer.
     public var hover: ChromeColor?
+    /// The accent's soft tint, in place of the one derived from `accent`.
     public var accentSoft: ChromeColor?
     /// Text and glyphs drawn on the accent.
     public var accentForeground: ChromeColor?
+    /// Added lines in diffs.
     public var diffAdd: ChromeColor?
+    /// Removed lines in diffs.
     public var diffRemove: ChromeColor?
 
+    /// Overrides; every color left nil keeps the theme's own.
     public init(
         background: ChromeColor? = nil, foreground: ChromeColor? = nil, accent: ChromeColor? = nil,
         danger: ChromeColor? = nil, warning: ChromeColor? = nil, success: ChromeColor? = nil,
@@ -391,22 +447,41 @@ public struct ChromePaletteOverrides: Equatable, Sendable {
 
 /// A theme by name with its colors.
 public struct ThemeEntry: Equatable, Sendable {
+    /// The theme's identifier: its file name without extension. Hosts save it to remember
+    /// the person's choice, so it never changes; show `displayName` instead.
     public let name: String
-    public let scheme: ColorScheme
-    public init(name: String, scheme: ColorScheme) { self.name = name; self.scheme = scheme }
+    /// The name a picker shows. AgentKit's own themes keep the identifiers of the app they
+    /// were first drawn for, which settings already saved, and show as AgentKit's here.
+    public var displayName: String {
+        switch name {
+        case ThemeCatalog.defaultDark: "AgentKit"
+        case ThemeCatalog.defaultLight: "AgentKit Light"
+        default: name
+        }
+    }
+    /// Its colors.
+    public let scheme: AgentColorScheme
+    /// A named theme.
+    public init(name: String, scheme: AgentColorScheme) { self.name = name; self.scheme = scheme }
 }
 
 /// The bundled Ghostty themes plus the custom ones in the profile's
 /// `themes/` folder, which replace bundled themes of the same name.
 public struct ThemeCatalog: Sendable {
+    /// The identifier of the bundled theme meant for dark appearance, shown as "AgentKit".
+    /// Kept as first shipped because host settings store it; see `ThemeEntry.displayName`.
     public static let defaultDark = "Tab"
+    /// The identifier of the theme meant for light appearance, shown as "AgentKit Light".
+    /// None is bundled under it, so a host's own file of that name supplies one; without
+    /// it the light appearance falls back to the default colors.
     public static let defaultLight = "Tab Light"
 
-    /// Sorted with Tab's own themes first, then by name.
+    /// Sorted with the built-in themes first, then by name.
     public let entries: [ThemeEntry]
     /// Problems with custom themes, to show in Settings.
     public let errors: [String]
 
+    /// A catalog of `entries`; `errors` lists custom themes that couldn't be read.
     public init(entries: [ThemeEntry], errors: [String] = []) {
         self.entries = entries
         self.errors = errors
@@ -415,17 +490,17 @@ public struct ThemeCatalog: Sendable {
     /// Reads the bundled themes and those in `customDirectory`. Reads every
     /// file, so call it off the main thread.
     public static func load(customDirectory: URL?, includeBundled: Bool = true) -> ThemeCatalog {
-        var schemes: [String: ColorScheme] = [:]
+        var schemes: [String: AgentColorScheme] = [:]
         var errors: [String] = []
         if includeBundled, let bundled = bundledDirectory {
             for (name, source) in readFiles(in: bundled, errors: &errors) {
-                schemes[name] = ColorScheme.parse(source)
+                schemes[name] = AgentColorScheme.parse(source)
             }
         }
         if let customDirectory {
             try? FileManager.default.createDirectory(at: customDirectory, withIntermediateDirectories: true)
             for (file, source) in readFiles(in: customDirectory, errors: &errors) {
-                let scheme = ColorScheme.parse(source)
+                let scheme = AgentColorScheme.parse(source)
                 guard scheme.background != nil, scheme.foreground != nil else {
                     errors.append("Theme \(file) needs valid background and foreground colors")
                     continue
@@ -482,14 +557,14 @@ public struct ThemeCatalog: Sendable {
         return nil
     }
 
-    /// The theme for the light or dark appearance, falling back to Tab's own.
+    /// The theme for the light or dark appearance, falling back to the built-in one.
     public func selected(darkTheme: String, lightTheme: String, dark: Bool) -> ThemeEntry? {
         find(dark ? darkTheme : lightTheme) ?? find(dark ? Self.defaultDark : Self.defaultLight)
     }
 
     /// The colors and chrome palette for the appearance.
-    public func resolve(darkTheme: String, lightTheme: String, dark: Bool) -> (ColorScheme, ChromePalette) {
-        let scheme = selected(darkTheme: darkTheme, lightTheme: lightTheme, dark: dark)?.scheme ?? ColorScheme()
+    public func resolve(darkTheme: String, lightTheme: String, dark: Bool) -> (AgentColorScheme, ChromePalette) {
+        let scheme = selected(darkTheme: darkTheme, lightTheme: lightTheme, dark: dark)?.scheme ?? AgentColorScheme()
         return (scheme, ChromePalette(scheme: scheme))
     }
 

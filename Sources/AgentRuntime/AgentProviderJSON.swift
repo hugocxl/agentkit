@@ -204,3 +204,48 @@ struct AgentProviderJSON {
         }
     }
 }
+
+extension AgentProviderJSON {
+    /// A provider line that isn't valid JSON only because of its text, made valid: bytes that
+    /// aren't UTF-8 become U+FFFD, and so does a `\u` escape of half a surrogate pair, which
+    /// a Node CLI writes when it cuts a string in the middle of an emoji. Nil when there was
+    /// nothing to repair. Everything else in the line is kept byte for byte.
+    static func repaired(_ data: Data) -> Data? {
+        let bytes = [UInt8](String(decoding: data, as: UTF8.self).utf8)
+        var changed = bytes.count != data.count || !bytes.elementsEqual(data)
+        var output: [UInt8] = []
+        output.reserveCapacity(bytes.count)
+        func unit(at index: Int) -> UInt16? {
+            guard index + 5 < bytes.count, bytes[index] == 92, bytes[index + 1] == 117 else { return nil }
+            return UInt16(String(decoding: bytes[(index + 2)...(index + 5)], as: UTF8.self), radix: 16)
+        }
+        var index = 0
+        var lastWasHigh = false
+        while index < bytes.count {
+            guard bytes[index] == 92, index + 1 < bytes.count else {
+                output.append(bytes[index]); index += 1; lastWasHigh = false; continue
+            }
+            guard let code = unit(at: index) else {
+                // Any other escape, `\\` included, is copied whole.
+                output.append(contentsOf: bytes[index...(index + 1)]); index += 2; lastWasHigh = false; continue
+            }
+            let high = (0xD800...0xDBFF).contains(code), low = (0xDC00...0xDFFF).contains(code)
+            let pairs = high && unit(at: index + 6).map { (0xDC00...0xDFFF).contains($0) } == true
+            if (high && !pairs) || (low && !lastWasHigh) {
+                output.append(contentsOf: Array(#"�"#.utf8))
+                changed = true
+            } else {
+                output.append(contentsOf: bytes[index...(index + 5)])
+            }
+            lastWasHigh = pairs
+            index += 6
+        }
+        return changed ? Data(output) : nil
+    }
+
+    /// Whether a line that isn't JSON looks like stray output, such as a debugger's or a
+    /// runtime's notice, rather than a damaged protocol message: it doesn't open an object.
+    static func isStray(_ data: Data) -> Bool {
+        data.first { ![9, 10, 13, 32].contains($0) } != UInt8(ascii: "{")
+    }
+}

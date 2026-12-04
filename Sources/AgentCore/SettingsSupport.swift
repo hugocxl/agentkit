@@ -4,14 +4,18 @@ import Foundation
 public struct SettingsError: Error, Equatable, CustomStringConvertible, LocalizedError {
     /// The setting, such as `keymap.split_right` or a file path.
     public let key: String
+    /// What is wrong with it.
     public let message: String
 
+    /// A problem with the setting `key`, explained by `message`.
     public init(_ key: String, _ message: String) {
         self.key = key
         self.message = message
     }
 
+    /// The setting and the problem, as `key: message`.
     public var description: String { "\(key): \(message)" }
+    /// The setting and the problem, for the person.
     public var errorDescription: String? { description }
 }
 

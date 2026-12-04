@@ -1,0 +1,22 @@
+{"agentkitRecording":1,"provider":"claude"}
+// The host sets its permission policy after Claude started (review 3 M1): the process that
+// launched without one asks it from the very next request, and its deny holds.
+{"host":"send","text":"Look around"}
+{"d":"launch"}
+{"d":"out","json":{"type":"control_request","request_id":"1","request":{"subtype":"initialize"}}}
+{"d":"in","json":{"type":"control_response","response":{"subtype":"success","request_id":"1","response":{}}}}
+{"d":"out","json":{"type":"user"}}
+{"d":"in","json":{"type":"system","subtype":"init","session_id":"s-late"}}
+{"d":"in","json":{"type":"control_request","request_id":"perm-1","request":{"subtype":"can_use_tool","tool_name":"WebFetch","input":{"url":"https://example.com/","prompt":"read"},"tool_use_id":"toolu_1"}}}
+{"await":{"approvalPending":true}}
+{"host":"approve","allow":true}
+{"d":"out","json":{"type":"control_response","response":{"subtype":"success","request_id":"perm-1","response":{"behavior":"allow"}}}}
+{"d":"in","json":{"type":"result","subtype":"success","is_error":false,"result":"Read it."}}
+{"await":{"status":"idle"}}
+{"host":"policy","name":"offline"}
+{"host":"send","text":"Read it again"}
+{"d":"out","json":{"type":"user"}}
+{"d":"in","json":{"type":"control_request","request_id":"perm-2","request":{"subtype":"can_use_tool","tool_name":"WebFetch","input":{"url":"https://example.com/","prompt":"read"},"tool_use_id":"toolu_2"}}}
+{"d":"out","match":{"type":"control_response","response":{"request_id":"perm-2","response":{"behavior":"deny","message":"The app's permission policy denied this: This app keeps agents offline (example.com)."}}}}
+{"d":"in","json":{"type":"result","subtype":"success","is_error":false,"result":"Blocked."}}
+{"expect":{"status":"idle","approvals":["Approved","The app's permission policy denied this: This app keeps agents offline (example.com)."]}}

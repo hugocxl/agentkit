@@ -10,7 +10,7 @@ final class AgentCommandDiscovery: @unchecked Sendable {
         var truncated = false
         var available = false
     }
-    private let queue = DispatchQueue(label: "tab.agent-command-discovery")
+    private let queue = DispatchQueue(label: "agentkit.agent-command-discovery")
     private var process: AgentProcess?
     private var continuation: CheckedContinuation<Result, Never>?
     private var provider: AgentChatProvider = .claude
@@ -38,9 +38,7 @@ final class AgentCommandDiscovery: @unchecked Sendable {
                 discovery.continuation = continuation
                 discovery.queue.asyncAfter(deadline: .now() + 8) { discovery.finish(Result()) }
                 do {
-                    var environment = environment
-                    environment.removeValue(forKey: "CLAUDECODE")
-                    environment.removeValue(forKey: "TAB_SESSION_ID")
+                    let environment = AgentLaunchEnvironment.withoutSessionMarkers(environment)
                     let executable = try executable ?? AgentProcess.resolve(provider == .claude ? "claude" : "codex", environment: environment)
                     let arguments = provider == .codex ? ["app-server"] : ["--print", "--verbose", "--input-format", "stream-json",
                         "--output-format", "stream-json", "--no-session-persistence", "--tools", ""]

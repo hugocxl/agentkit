@@ -150,9 +150,38 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
         didSet {
             let capabilities = initialized?["agentCapabilities"] as? [String: Any] ?? [:]
             let sessions = capabilities["sessionCapabilities"] as? [String: Any] ?? [:]
-            let resumes = capabilities["loadSession"] as? Bool == true || sessions["resume"] != nil
+            let resumes = capabilities["loadSession"] as? Bool == true || Self.advertises(sessions["resume"])
             resumable.withLock { $0 = resumes }
         }
+    }
+
+    /// The protocol version AgentKit speaks.
+    static let protocolVersion = 1
+
+    /// What AgentKit tells an agent it handles in `initialize`: form elicitations, live
+    /// notices, compaction entities and identified plans. It reads and writes no files and
+    /// runs no terminals for the agent, which works in its own folder.
+    static func clientCapabilities() -> [String: Any] {
+        [
+            "fs": ["readTextFile": false, "writeTextFile": false],
+            "terminal": false,
+            "elicitation": ["form": [String: Any]()],
+            "session": ["notices": [String: Any](), "compaction": [String: Any]()],
+            "plan": [String: Any](),
+        ]
+    }
+
+    /// What every AgentKit `initialize` sends an agent, a conversation's and a model
+    /// discovery's alike: the protocol version, the client capabilities and who it is.
+    static func initializeParams() -> [String: Any] {
+        ["protocolVersion": protocolVersion, "clientCapabilities": clientCapabilities(),
+         "clientInfo": ["name": "agentkit", "title": "AgentKit", "version": AgentKitVersion.current]]
+    }
+
+    /// Whether an agent advertises a capability: an object, as the protocol sends, or `true`.
+    /// Omitted and `null` both mean it doesn't.
+    static func advertises(_ value: Any?) -> Bool {
+        value is [String: Any] || (value as? Bool) == true
     }
     /// Whether the initialized agent loads or resumes sessions, read without its queue.
     private let resumable = OSAllocatedUnfairLock(initialState: false)
@@ -167,6 +196,9 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
     private var starting: [(Result<Void, Error>) -> Void]?
 
     private var busy = false
+    /// Whether the prompt under way runs in the agent's own unprompted mode, which a policy
+    /// set during it can't reach until the next prompt.
+    private var promptAsksNothing = false
     /// Counts every `session/prompt`, so a prompt a steer superseded doesn't end the turn.
     private var promptGeneration = 0
     /// Antigravity's highest logged step before the current prompt, to find an error it ended the turn on silently.
@@ -184,6 +216,24 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
     var quietAfterWork: TimeInterval = 10
     var quietWhileWorking: TimeInterval = 30 * 60
     private var interruptRequested = false
+    /// When the user last stopped a turn. Updates that trail a stopped prompt's answer are
+    /// what it left behind, not new work, for `cancelGrace`.
+    private var cancelledAt: Date?
+    var cancelGrace: TimeInterval = 3
+    /// Counts sends, so a send the user stopped while the session opened doesn't prompt once it opens.
+    private var sendAttempt = 0
+    /// The send waiting for its session to open and its prompt to go out.
+    private var opening: CheckedContinuation<Void, Error>?
+    /// When the agent last said anything: a response, a request or an update.
+    private var lastHeard = Date()
+    private var watchGeneration = 0
+    /// How long a prompt may go without a word from the agent before the conversation says
+    /// so, and before AgentKit takes it for stuck and stops it: while nothing runs, and while
+    /// a tool the agent reported runs. A question waiting on the user pauses the count, and
+    /// any word from the agent restarts it, so a long turn that keeps working is never cut short.
+    var stallLimits = AgentStallLimits()
+    /// The silence the stall notice was last shown for, by when it began, so it shows once per silence.
+    private var noticedSilence: Date?
     private var planMode = false
     private var accessMode: AgentAccessMode = .standard
     private var noticedModel = false
@@ -198,6 +248,13 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
         var toolKind: String?
         var row: AgentChatItem
         var request: AgentApprovalRequest
+        /// Whether it edits a protected path, which only the person may allow.
+        var protectedEdit = false
+        /// The shell command it runs, for a command, which AgentKit's own grants may cover.
+        var command: String?
+        /// What its “always allow”, offered while the host has a policy, has AgentKit keep in
+        /// place of the agent; see `heldGrant(for:options:policy:)`.
+        var heldGrant: AgentApprovalGrant?
     }
     /// An MCP-style prompt for input, such as Antigravity's questions: a form, or an empty
     /// one that only asks to go ahead.
@@ -208,6 +265,8 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
         var fields: [String: [String: Any]]
     }
     private var permissions: [String: Permission] = [:]
+    /// Command grants AgentKit keeps in place of the agent's “always allow”.
+    private var approvalGrants: [AgentApprovalGrant] = []
     private var elicitations: [String: Elicitation] = [:]
     private var settledRequests: Set<String> = []
 
@@ -243,7 +302,10 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
     }
 
     func prepare(_ launch: AgentLaunch) {
-        queue.sync { self.launch = launch }
+        queue.sync {
+            self.launch = launch
+            if let limits = launch.stallLimits { self.stallLimits = limits }
+        }
     }
 
     // MARK: Sending
@@ -266,11 +328,24 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
                 }
                 self.busy = true
                 self.interruptRequested = false
+                self.cancelledAt = nil
+                self.sendAttempt += 1
+                let attempt = self.sendAttempt
+                self.opening = continuation
                 self.onEvent(.status(.working))
+                // Each step goes on only while this send still owns the turn: a stop while
+                // the session opens ends the turn at once, and the session opens unprompted.
+                let take = { () -> CheckedContinuation<Void, Error>? in
+                    guard attempt == self.sendAttempt, let continuation = self.opening else { return nil }
+                    self.opening = nil
+                    return continuation
+                }
                 self.ensureSession { result in
+                    guard attempt == self.sendAttempt, self.opening != nil else { return }
                     do {
                         try result.get()
                         self.select(model: model, effort: reasoningEffort) { result in
+                            guard let continuation = take() else { return }
                             do {
                                 try result.get()
                                 try self.prompt(text: text, attachments: attachments)
@@ -281,7 +356,8 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
                             }
                         }
                     } catch {
-                        self.fail(error.localizedDescription)
+                        guard let continuation = take() else { return }
+                        self.fail(error)
                         continuation.resume(throwing: error)
                     }
                 }
@@ -290,7 +366,7 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
     }
 
     private func prompt(text: String, attachments: [StagedAgentAttachment], beginTurn: Bool = true) throws {
-        guard let sessionID else { throw AgentRuntimeError("\(name) has no session.") }
+        guard sessionID != nil else { throw AgentRuntimeError("\(name) has no session.") }
         let capabilities = (initialized?["agentCapabilities"] as? [String: Any])?["promptCapabilities"] as? [String: Any]
         let images = capabilities?["image"] as? Bool == true
         let audio = capabilities?["audio"] as? Bool == true
@@ -312,22 +388,102 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
             }
         }
         var blocks: [[String: Any]] = []
-        // ACP has no system prompt, so a new session's first prompt carries host instructions.
+        // An agent without a system prompt for the host takes its instructions in a new
+        // session's first prompt.
         if !sentInstructions, resumeSession == nil, let instructions = launch.instructions {
             blocks.append(["type": "text", "text": "<system-reminder>\n\(instructions)\n</system-reminder>"])
         }
         sentInstructions = true
         blocks.append(["type": "text", "text": AgentAttachments.prompt(text: text, attachments: paths)])
         blocks += content
+        if beginTurn { promptRetries = 0 }
+        lastPrompt = blocks
+        try send(prompt: blocks, beginTurn: beginTurn)
+    }
+
+    /// Sends `blocks` as the session's next prompt, which ends the turn when it answers.
+    private func send(prompt blocks: [[String: Any]], beginTurn: Bool) throws {
+        guard let sessionID else { throw AgentRuntimeError("\(name) has no session.") }
+        promptProgressed = false
         if beginTurn { updates.beginTurn() }
         if provider == .antigravity {
             antigravityStepBeforePrompt = AntigravityTurnOutcome.lastStepIndex(sessionID: sessionID, in: antigravityConversationsDirectory)
         }
         promptGeneration += 1
         let generation = promptGeneration
-        try request("session/prompt", params: ["sessionId": sessionID, "prompt": blocks], timeout: nil) { [weak self] result in
+        let requestID = try request("session/prompt", params: ["sessionId": sessionID, "prompt": blocks], timeout: nil) { [weak self] result in
             self?.finishTurn(result, generation: generation)
         }
+        lastHeard = Date()
+        watch(prompt: requestID, generation: generation)
+    }
+
+    // MARK: Stalls
+
+    /// Checks, once the agent could have gone quiet too long, that the prompt still hears from
+    /// it: past the notice limit the conversation says so, once per silence, and past the stop
+    /// limit, when there is one, the agent is stopped.
+    private func watch(prompt requestID: String, generation: Int) {
+        watchGeneration += 1
+        let watch = watchGeneration
+        let wait = max(0.01, nextStallCheck(silent: Date().timeIntervalSince(lastHeard)))
+        queue.asyncAfter(deadline: .now() + wait) { [weak self] in
+            guard let self, self.watchGeneration == watch, generation == self.promptGeneration,
+                  self.busy, !self.promptSettled, !self.closed, !self.failed,
+                  self.pending[requestID] != nil else { return }
+            // A question for the user waits on the user, not the agent.
+            if !self.permissions.isEmpty || !self.elicitations.isEmpty { self.lastHeard = Date() }
+            let silent = Date().timeIntervalSince(self.lastHeard)
+            let (notice, stop) = self.stallLimit
+            if let stop, silent >= stop { return self.stalled(prompt: requestID, after: stop) }
+            if silent >= notice, self.noticedSilence != self.lastHeard {
+                self.noticedSilence = self.lastHeard
+                self.onEvent(.item(AgentChatItem(kind: .notice, text: Self.silenceNotice(name: self.name, after: notice))))
+            }
+            self.watch(prompt: requestID, generation: generation)
+        }
+    }
+
+    /// How long the agent may be quiet now before the notice, and before it is stopped:
+    /// longer while a tool it reported, or a host tool, runs.
+    private var stallLimit: (notice: TimeInterval, stop: TimeInterval?) {
+        updates.runsTools || applicationRunner?.runsCalls == true
+            ? (stallLimits.noticeAfterWhileToolsRun, stallLimits.stopAfterWhileToolsRun)
+            : (stallLimits.noticeAfter, stallLimits.stopAfter)
+    }
+
+    /// How long after `silent` seconds of silence the watch should look again: at the next
+    /// limit this silence hasn't reached, or a notice's length later when it reached them all.
+    private func nextStallCheck(silent: TimeInterval) -> TimeInterval {
+        let (notice, stop) = stallLimit
+        let ahead = [notice, stop].compactMap { $0 }.filter { $0 > silent }.min()
+        return (ahead ?? silent + notice) - silent
+    }
+
+    /// What the conversation says when the agent has said nothing for `limit` seconds.
+    static func silenceNotice(name: String, after limit: TimeInterval) -> String {
+        "\(name) hasn't responded for \(duration(limit)). It may still be working; press Stop to end this response."
+    }
+
+    /// `seconds` as words: "a minute", "10 minutes", "2 hours".
+    static func duration(_ seconds: TimeInterval) -> String {
+        if seconds >= 2 * 3600, seconds.truncatingRemainder(dividingBy: 3600) == 0 { return "\(Int(seconds / 3600)) hours" }
+        if seconds >= 3600, seconds.truncatingRemainder(dividingBy: 3600) == 0 { return "an hour" }
+        let minutes = max(1, Int((seconds / 60).rounded()))
+        return minutes == 1 ? "a minute" : "\(minutes) minutes"
+    }
+
+    /// The agent said nothing for too long while a prompt waited on it: it is stopped, so the
+    /// conversation isn't left working forever, and the next message starts it again.
+    private func stalled(prompt requestID: String, after limit: TimeInterval) {
+        AgentLog.logger.error("acp_prompt_stalled provider=\(self.name, privacy: .public) seconds=\(Int(limit), privacy: .public)")
+        if let sessionID { try? notify("session/cancel", params: ["sessionId": sessionID]) }
+        pending.removeValue(forKey: requestID)
+        updates.endTurn(interrupted: false, failed: true)
+        fail(AgentTurnFailure(kind: .processCrashed,
+                              message: "\(name) stopped responding: nothing came from it for \(Self.duration(limit)), "
+                                + "so AgentKit stopped it. Send your message again to start it afresh.",
+                              recovery: .retry, code: "stalled"))
     }
 
     private func finishTurn(_ result: Result<Any, Error>, generation: Int) {
@@ -337,6 +493,7 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
             let response = value as? [String: Any] ?? [:]
             let reason = response["stopReason"] as? String ?? "end_turn"
             let cancelled = reason == "cancelled" || interruptRequested
+            if cancelled { cancelledAt = Date() }
             let usage = response["usage"] as? [String: Any]
             onEvent(.turnUsage(AgentTurnUsage(inputTokens: agentTokenCount(usage?["inputTokens"]),
                                               outputTokens: agentTokenCount(usage?["outputTokens"]),
@@ -364,16 +521,64 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
             completeTurn()
         case .failure(let error):
             if interruptRequested {
+                cancelledAt = Date()
                 updates.endTurn(interrupted: true)
+                completeTurn()
+            } else if let acp = error as? AcpError, !acp.isRateLimit, !acp.isAuthRequired {
+                // The agent answered the prompt with an error: the turn failed, not the agent,
+                // so it stays running for the next message. A rate limit or a lost sign-in
+                // still ends it, as the conversation's recovery for those relaunches it.
+                let failure = AgentFailureClassifier.acp(acp, provider: name)
+                if retryPrompt(after: failure) { return }
+                updates.endTurn(interrupted: false, failed: true)
+                antigravityStepBeforePrompt = nil
+                // Recorded as the turn's failure, so the conversation shows the turn failed.
+                onEvent(.turnFailed(failure))
                 completeTurn()
             } else {
                 updates.endTurn(interrupted: false, failed: true)
                 if let acp = error as? AcpError, acp.isRateLimit {
                     onEvent(.activity(AgentChatActivity(kind: .rateLimited, resumesAt: acp.resetsAt, message: "Usage limit reached")))
                 }
-                fail(error.localizedDescription)
+                fail(error)
             }
         }
+    }
+
+    // MARK: Retrying a prompt
+
+    /// The waits before each automatic retry of a prompt a passing failure ended; tests shorten them.
+    var promptRetryDelays: [TimeInterval] = [2, 6]
+    /// What the turn's latest prompt sent, instructions included, to send again.
+    private var lastPrompt: [[String: Any]]?
+    /// The agent wrote or ran something for the turn's prompt, so sending it again could repeat it.
+    private var promptProgressed = false
+    private var promptRetries = 0
+    /// A retry is waiting for its moment, with no prompt out.
+    private var retryingPrompt = false
+
+    /// Sends the turn's prompt again, after a pause, when the agent answered it with an
+    /// overloaded or network error before it wrote or ran anything, so nothing it did is
+    /// repeated; at most `promptRetryDelays.count` times a turn. Says whether it will.
+    private func retryPrompt(after failure: AgentTurnFailure) -> Bool {
+        guard [.overloaded, .network].contains(failure.kind), !promptProgressed, !promptSettled,
+              let last = lastPrompt, promptRetries < promptRetryDelays.count else { return false }
+        let delay = promptRetryDelays[promptRetries]
+        promptRetries += 1
+        retryingPrompt = true
+        AgentLog.logger.info("acp_prompt_retry provider=\(self.name, privacy: .public) attempt=\(self.promptRetries, privacy: .public)")
+        onEvent(.activity(AgentChatActivity(kind: .retrying, attempt: promptRetries, resumesAt: Date().addingTimeInterval(delay),
+                                            message: failure.message, maxAttempts: promptRetryDelays.count)))
+        let generation = promptGeneration
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.retryingPrompt, self.busy, self.promptGeneration == generation,
+                  !self.closed, !self.failed else { return }
+            self.retryingPrompt = false
+            self.onEvent(.activity(nil))
+            do { try self.send(prompt: last, beginTurn: false) }
+            catch { self.fail(error) }
+        }
+        return true
     }
 
     // MARK: Work that outlives the prompt
@@ -393,6 +598,7 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
     /// Ends a held turn: one whose prompt already answered.
     private func endHeldTurn(interrupted: Bool) {
         guard busy, promptSettled else { return }
+        if interrupted { cancelledAt = Date() }
         updates.endTurn(interrupted: interrupted)
         completeTurn()
     }
@@ -410,7 +616,9 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
     private func completeTurn() {
         busy = false
         promptSettled = false
+        retryingPrompt = false
         holdGeneration += 1
+        watchGeneration += 1
         interruptRequested = false
         applicationRunner?.cancelAll()
         cancelPermissions(reason: "The response ended")
@@ -447,6 +655,25 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
 
     func interrupt() async throws {
         try await perform {
+            if let opening = self.opening {
+                // The session is still opening, or the prompt's options are being set: the turn
+                // ends now, and the session opens without the prompt.
+                self.opening = nil
+                self.sendAttempt += 1
+                self.cancelledAt = Date()
+                self.completeTurn()
+                opening.resume()
+                return
+            }
+            if self.retryingPrompt {
+                // No prompt is out while a retry waits: the turn ends now, unsent.
+                self.retryingPrompt = false
+                self.cancelledAt = Date()
+                self.onEvent(.activity(nil))
+                self.updates.endTurn(interrupted: true)
+                self.completeTurn()
+                return
+            }
             guard self.busy, let sessionID = self.sessionID else { return }
             self.interruptRequested = true
             self.applicationRunner?.cancelAll()
@@ -465,11 +692,18 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
     /// Whether the agent can load or resume its session in a fresh process.
     var canResumeSession: Bool { resumable.withLock { $0 } }
 
+    var runsOtherProcesses: Bool {
+        let leader: Int32? = queue.sync { process.flatMap { $0.isRunning ? $0.processIdentifier : nil } }
+        return leader.map(AgentProcessGroup.hasOtherMembers(leader:)) ?? false
+    }
+
     func terminate() {
-        let running: AgentProcess? = queue.sync {
-            let p = self.process
-            self.close()
-            return p
+        let (running, closing): (AgentProcess?, Bool) = queue.sync { (self.process, self.close(promptly: true)) }
+        if let running, closing {
+            // A short, bounded wait for an agent closing its session to exit by itself.
+            let deadline = Date().addingTimeInterval(sessionCloseGrace)
+            while running.isRunning, Date() < deadline { usleep(10_000) }
+            running.stop()
         }
         running?.waitForExit()
     }
@@ -487,17 +721,14 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
         }
         do {
             try startProcess()
-            try request("initialize", params: [
-                "protocolVersion": 1,
-                "clientCapabilities": [
-                    "fs": ["readTextFile": false, "writeTextFile": false],
-                    "terminal": false,
-                    "elicitation": ["form": [String: Any]()],
-                ],
-                "clientInfo": ["name": "agentkit", "title": "AgentKit", "version": AgentKitVersion.current],
-            ]) { result in
+            try request("initialize", params: Self.initializeParams()) { result in
                 do {
                     let response = try result.get() as? [String: Any] ?? [:]
+                    // An agent answers with the version it speaks; one AgentKit doesn't can't go on.
+                    if let version = (response["protocolVersion"] as? NSNumber)?.intValue, version != Self.protocolVersion {
+                        throw AgentRuntimeError("\(self.name) speaks Agent Client Protocol version \(version), but AgentKit speaks version "
+                                                + "\(Self.protocolVersion). Install a version of \(self.name) that speaks it, or update AgentKit.")
+                    }
                     self.initialized = response
                     self.openSession(authenticated: false, completion: finish)
                 } catch { finish(.failure(error)) }
@@ -506,11 +737,10 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
     }
 
     private func startProcess() throws {
-        var environment = AgentProcess.environment()
-        environment.removeValue(forKey: "CLAUDECODE")
-        environment.removeValue(forKey: "TAB_SESSION_ID")
+        // `AgentProcess.environment()` comes without the parent agent's session markers.
         let config = launch.provider ?? .builtIn(provider)
-        environment = AgentProviderLaunch.environment(config, base: environment)
+        let base = AgentProcess.environment().merging(launch.inheritedEnvironment) { _, inherited in inherited }
+        var environment = AgentProviderLaunch.environment(config, base: base)
         environment.merge(launch.environment) { _, host in host }
         if let path = launch.path { environment["PATH"] = [path, environment["PATH"]].compactMap { $0 }.joined(separator: ":") }
         scratch = AgentProviderLaunch.scratchDirectory(config)
@@ -521,7 +751,11 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
             arguments: arguments, environment: environment)
         let generation = processGeneration
         let scratch = scratch
-        process = try AgentProcess(launch: launch, directory: directory, onLine: { [weak self] line in
+        let recorder = self.launch.recording.flatMap {
+            AgentWireRecorder($0, session: self.launch.session, provider: provider.rawValue, wire: "acp")
+        }
+        process = try AgentProcess(launch: launch, directory: directory, recorder: recorder, ledger: self.launch.ledger,
+                                   onLine: { [weak self] line in
             self?.queue.async { [weak self] in
                 guard let self, self.processGeneration == generation else { return }
                 self.receive(line)
@@ -531,8 +765,7 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
             self?.queue.async { [weak self] in
                 guard let self, !self.closed, !self.failed, self.processGeneration == generation else { return }
                 let detail = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                self.fail("\(self.name) exited (\(code)). " + (detail.isEmpty
-                    ? "Check that it is installed, signed in and up to date." : String(detail.suffix(2000))))
+                self.fail(AgentRuntime.exitFailure(provider: self.name, code: code, stderr: String(detail.suffix(4000))))
             }
         })
     }
@@ -550,12 +783,13 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
         var params: [String: Any] = ["cwd": directory, "mcpServers": mcpServers]
         let method: String
         // Antigravity resumes without replaying.
-        let prefersResume = provider == .antigravity && sessionCapabilities["resume"] != nil
+        let resumes = Self.advertises(sessionCapabilities["resume"])
+        let prefersResume = provider == .antigravity && resumes
         if let resumeSession {
             params["sessionId"] = resumeSession
             if capabilities["loadSession"] as? Bool == true, !prefersResume {
                 method = "session/load"
-            } else if sessionCapabilities["resume"] != nil {
+            } else if resumes {
                 method = "session/resume"
             } else {
                 onEvent(.item(AgentChatItem(kind: .notice, text: "\(name) can't resume its earlier session, so this message starts a new one.")))
@@ -566,9 +800,16 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
         } else {
             method = "session/new"
         }
-        if method == "session/new", let instructions = launch.instructions, appendsSystemPrompt {
-            params["_meta"] = ["antigravity": ["systemPrompt": ["append": instructions]]]
-            sentInstructions = true
+        if let instructions = launch.instructions, !instructions.isEmpty {
+            if Self.advertises(sessionCapabilities["systemPrompt"]) {
+                // The protocol's own system prompt, sent again on load and resume as it asks,
+                // so the instructions hold however the session comes back.
+                params["systemPrompt"] = ["mode": "append", "content": [["type": "text", "text": instructions]]]
+                sentInstructions = true
+            } else if method == "session/new", appendsSystemPrompt {
+                params["_meta"] = ["antigravity": ["systemPrompt": ["append": instructions]]]
+                sentInstructions = true
+            }
         }
         do {
             try request(method, params: params) { result in
@@ -594,6 +835,10 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
                             self.openSession(authenticated: true, completion: completion)
                         }
                         return
+                    }
+                    // Only the answer to loading or resuming says the session is gone.
+                    if method != "session/new", let missing = AgentFailureClassifier.acpSessionLoad(error, provider: self.name) {
+                        return completion(.failure(AgentFailureError(failure: missing)))
                     }
                     completion(.failure(self.explain(error)))
                 }
@@ -622,6 +867,7 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
             currentTurnID: { [weak self] in self?.updates.turnID ?? "acp-turn-0" },
             onToolActivity: { [weak self] in
                 guard let self else { return }
+                self.lastHeard = Date()
                 self.updates.breakOpenChunks()
                 if self.promptSettled { self.touchHold() }
             })
@@ -631,6 +877,8 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
                     reply(nil)
                     return
                 }
+                // A call to the host's tools is the agent at work.
+                self.lastHeard = Date()
                 runner.receive(data: data, reply: reply)
             }
         }
@@ -707,13 +955,17 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
                 return completion(.failure(AgentRuntimeError("\(name) has no plan mode. Turn Plan off to send.")))
             }
             mode = plan
-        } else if accessMode == .fullAccess, let full = options.fullAccessMode {
+        } else if accessMode == .fullAccess, launch.permissionPolicy == nil, let full = options.fullAccessMode {
+            // With a host policy the agent keeps asking, so the policy can refuse; AgentKit
+            // allows the rest, as Full access does.
             mode = full
-        } else if provider == .antigravity, accessMode == .standard, let auto = options.autoMode {
+        } else if provider == .antigravity, accessMode == .standard, launch.permissionPolicy == nil, let auto = options.autoMode {
             mode = auto
         } else {
             mode = initialMode
         }
+        promptAsksNothing = !applicationOnly && !planMode && mode != nil
+            && (mode == options.fullAccessMode || mode == options.autoMode)
         if let mode, mode != options.mode {
             if let option = options.option("mode") {
                 steps.append { done in try self.setOption(option.id, value: mode, done) }
@@ -767,15 +1019,23 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
         try await perform {
             self.accessMode = mode
             for id in self.permissions.keys.sorted() {
-                guard let permission = self.permissions[id], self.allowsAutomatically(permission.toolKind),
-                      let choice = permission.request.decisions.first(where: { $0.kind == .allowOnce })
-                        ?? permission.request.decisions.first(where: { $0.kind == .allowSession }) else { continue }
+                guard let permission = self.permissions[id], self.allowsByGrantOrAccess(permission),
+                      let choice = Self.automaticAllow(permission.request) else { continue }
                 try self.resolve(id, decision: choice.id, automatic: true)
             }
         }
     }
 
     // MARK: Permissions
+
+    /// What AgentKit answers when it allows a request by itself, for the host's policy or the
+    /// access mode: the agent's one-time allow, never its “always allow”. Always would have
+    /// the agent run every later call of that kind without asking, where neither the policy
+    /// nor a later change of access mode would see it. An agent that offers no one-time allow
+    /// leaves the request to the person.
+    static func automaticAllow(_ request: AgentApprovalRequest) -> AgentApprovalDecision? {
+        request.decisions.first { $0.kind == .allowOnce }
+    }
 
     private func allowsAutomatically(_ toolKind: String?) -> Bool {
         switch accessMode {
@@ -799,6 +1059,14 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
         let title = (warning["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let text = (message?.isEmpty == false ? message : title), !text.isEmpty else { return nil }
         return text.count > 512 ? String(text.prefix(509)) + "..." : text
+    }
+
+    /// The most entries an approval lists before it counts the rest: one under what
+    /// `AgentApprovalRequest` carries, leaving room for the count.
+    static let listedLocations = 63
+    /// The entry counting locations past `listedLocations`.
+    static func unlistedLocations(_ count: Int) -> String {
+        "And \(count.formatted()) more \(count == 1 ? "location" : "locations") not listed"
     }
 
     private func presentPermission(wireID: Any, params: [String: Any]) throws {
@@ -830,19 +1098,31 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
             if let path = (raw["path"] ?? raw["file_path"] ?? raw["filePath"]) as? String { requested.append("Path: " + path) }
             if let url = raw["url"] as? String { requested.append("URL: " + url) }
         }
-        for location in (tool["locations"] as? [[String: Any]] ?? []).prefix(8) {
-            if let path = location["path"] as? String, !requested.contains("Path: " + path) {
-                requested.append("Path: " + path)
-            }
+        // Every location the call affects is listed, or counted where a request can't carry
+        // more, so the approval never shows less than what it allows.
+        var unlisted = 0
+        for location in tool["locations"] as? [[String: Any]] ?? [] {
+            guard let path = location["path"] as? String, !requested.contains("Path: " + path) else { continue }
+            if requested.count < Self.listedLocations { requested.append("Path: " + path) } else { unlisted += 1 }
         }
+        if unlisted > 0 { requested.append(Self.unlistedLocations(unlisted)) }
+        let asked = AgentPermissionRequests.acp(provider: provider, tool: tool, directory: directory)
+        let options = params["options"] as? [[String: Any]] ?? []
+        let held = Self.heldGrant(for: asked, options: options, policy: launch.permissionPolicy)
         var decisions: [AgentApprovalDecision] = []
-        for option in params["options"] as? [[String: Any]] ?? [] {
+        for option in options {
             guard let id = option["optionId"] as? String, !id.isEmpty, decisions.count < 8,
                   !decisions.contains(where: { $0.id == id }) else { continue }
             let label = (option["name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             switch option["kind"] as? String {
             case "allow_once":
                 decisions.append(.init(id: id, kind: .allowOnce, label: label ?? "Allow once", consequence: "\(name) runs this tool this time."))
+            case "allow_always" where launch.permissionPolicy != nil:
+                // The agent would keep it and stop asking, out of the policy's sight: AgentKit
+                // keeps a grant instead, when it can name one, and answers the agent once.
+                guard let held else { continue }
+                decisions.append(.init(id: id, kind: .allowSession, label: "Allow in this conversation",
+                                       consequence: "Runs it, and allows \(held.summary) without asking for the rest of this conversation; the app's policy is still asked first."))
             case "allow_always":
                 let base = "\(name) runs matching tools without asking again."
                 decisions.append(.init(id: id, kind: .allowSession, label: label ?? "Always allow",
@@ -850,11 +1130,18 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
             case "reject_once":
                 decisions.append(.init(id: id, kind: .decline, label: label ?? "Decline", consequence: "\(name) skips this tool and carries on."))
             case "reject_always":
-                decisions.append(.init(id: id, kind: .decline, label: label ?? "Always decline",
+                decisions.append(.init(id: id, kind: .declineAlways, label: label ?? "Always decline",
                                        consequence: "\(name) skips matching tools without asking again."))
             default:
                 continue
             }
+        }
+        // Every card can refuse this call alone: without a one-time rejection on offer, a
+        // Decline of AgentKit's own answers `cancelled`, which refuses this call only.
+        if decisions.contains(where: { $0.kind.allows }), !decisions.contains(where: { $0.kind == .decline }),
+           !decisions.contains(where: { $0.id == Self.declineOnce }) {
+            decisions.append(.init(id: Self.declineOnce, kind: .decline, label: "Decline",
+                                   consequence: "\(name) skips this tool this time, and may ask again."))
         }
         guard !decisions.isEmpty else {
             try write(["jsonrpc": "2.0", "id": wireID, "result": ["outcome": ["outcome": "cancelled"]]])
@@ -866,20 +1153,74 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
                                            summary: title == "Tool approval" ? nil : title,
                                            requested: requested,
                                            decisions: decisions,
-                                           origin: AgentRequestOrigin(threadID: sessionID))
+                                           origin: AgentRequestOrigin(threadID: sessionID),
+                                           toolItemID: self.toolItemID(tool["toolCallId"]),
+                                           fileChanges: AcpSessionUpdates.approvalFileChanges(tool))
         let row = AgentChatItem(id: key, kind: .approval, text: title, detail: agentRuntimeJSON(tool["rawInput"]), isComplete: false,
                                 workContext: .init(providerTurnID: updates.turnID, requestKind: toolKind == "execute" ? "command"
                                                    : ["edit", "delete", "move"].contains(toolKind ?? "") ? "file-change" : "tool"),
                                 interaction: request)
-        permissions[key] = Permission(wireID: wireID, toolKind: toolKind, row: row, request: request)
-        if allowsAutomatically(toolKind),
-           let choice = request.decisions.first(where: { $0.kind == .allowOnce })
-            ?? request.decisions.first(where: { $0.kind == .allowSession }) {
+        // Settings of agents, git and the shell are the person's to change: see `AgentProtectedPaths`.
+        let protectedEdit = AgentPermissionRequests.editsProtectedPath(asked, protecting: launch.permissionPolicy?.protectedPaths ?? .standard)
+        permissions[key] = Permission(wireID: wireID, toolKind: toolKind, row: row, request: request, protectedEdit: protectedEdit,
+                                      command: toolKind == "execute" ? asked.command : nil, heldGrant: held)
+        if let policy = launch.permissionPolicy {
+            switch policy.decide(asked) {
+            case .ask: break
+            case .allow:
+                if !protectedEdit, let choice = Self.automaticAllow(request) {
+                    try resolve(key, decision: choice.id, automatic: true)
+                    return
+                }
+                // Only “always allow” on offer, or a protected path: the person decides, as for `.ask`.
+                onEvent(.item(row))
+                onEvent(.status(.waiting))
+                return
+            case .deny(let reason):
+                // The protocol carries no reason; the conversation shows it.
+                let words = AgentPermissionRequests.denial(reason)
+                if let choice = request.decisions.first(where: { $0.kind == .decline && $0.id != Self.declineOnce }) {
+                    try write(["jsonrpc": "2.0", "id": wireID, "result": ["outcome": ["outcome": "selected", "optionId": choice.id]]])
+                    permissions.removeValue(forKey: key)
+                    settle(Permission(wireID: wireID, toolKind: toolKind, row: row, request: request), text: words, chosen: choice.id, outcome: .automatic)
+                } else {
+                    // Without a one-time rejection, `cancelled` refuses this call only.
+                    try write(["jsonrpc": "2.0", "id": wireID, "result": ["outcome": ["outcome": "cancelled"]]])
+                    permissions.removeValue(forKey: key)
+                    settle(Permission(wireID: wireID, toolKind: toolKind, row: row, request: request), text: words, chosen: nil, outcome: .automatic)
+                }
+                lastHeard = Date()
+                return
+            }
+        }
+        if let permission = permissions[key], allowsByGrantOrAccess(permission), let choice = Self.automaticAllow(request) {
             try resolve(key, decision: choice.id, automatic: true)
             return
         }
         onEvent(.item(row))
         onEvent(.status(.waiting))
+    }
+
+    /// Whether AgentKit allows `permission` itself, after the policy: a grant the person made
+    /// covers its command, or the access mode allows its kind. Never a protected path's edit.
+    private func allowsByGrantOrAccess(_ permission: Permission) -> Bool {
+        guard !permission.protectedEdit else { return false }
+        if let command = permission.command,
+           approvalGrants.contains(where: { $0.covers(tool: AgentRuntime.codexCommandTool, subject: command) }) {
+            return true
+        }
+        return allowsAutomatically(permission.toolKind)
+    }
+
+    /// The grant AgentKit keeps for an “always allow” chosen while the host has `policy`: the
+    /// exact command of a call that runs one, when the agent also offers a one-time allow to
+    /// answer it with. Nil otherwise, and then “always allow” isn't offered at all.
+    private static func heldGrant(for request: AgentPermissionRequest, options: [[String: Any]],
+                                  policy: AgentPermissionPolicy?) -> AgentApprovalGrant? {
+        guard policy != nil, request.kind == .command, let command = request.command, !command.isEmpty, command.utf8.count <= 4096,
+              options.contains(where: { $0["kind"] as? String == "allow_once" }) else { return nil }
+        let grant = AgentApprovalGrant.command(command, tool: AgentRuntime.codexCommandTool)
+        return grant.covers(tool: AgentRuntime.codexCommandTool, subject: command) ? grant : nil
     }
 
     func approve(request: String, allow: Bool) async throws {
@@ -896,6 +1237,16 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
                 ? (always ? request.decisions.first(where: { $0.kind == .allowSession }) ?? request.decisions.first(where: { $0.kind == .allowAlways })
                           : request.decisions.first(where: { $0.kind == .allowOnce }))
                 : request.decisions.first(where: { $0.kind == .decline })
+            if !allow, choice == nil, request.decisions.contains(where: { $0.kind == .declineAlways }) {
+                // A plain Deny never rejects for good; with no one-time rejection offered, the
+                // request is answered `cancelled`, which refuses this call only.
+                try self.write(["jsonrpc": "2.0", "id": permission.wireID, "result": ["outcome": ["outcome": "cancelled"]]])
+                self.permissions.removeValue(forKey: id)
+                self.lastHeard = Date()
+                self.settle(permission, text: "Declined", chosen: nil, outcome: .decided)
+                self.onEvent(.status(self.permissions.isEmpty && self.elicitations.isEmpty ? (self.busy ? .working : .idle) : .waiting))
+                return
+            }
             guard let choice else {
                 throw AgentRuntimeError(allow && always ? "This request can only be allowed once." : "\(self.name) didn't offer that choice.")
             }
@@ -927,19 +1278,40 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
 
     func setAlwaysAllowed(_ tools: Set<String>) async throws {}
 
-    /// An ACP `session/elicitation`, such as Antigravity's questions or an MCP server's form:
-    /// flat fields become the native question card, an empty form an approval, and anything
-    /// else is dismissed with a notice.
-    private func presentElicitation(wireID: Any, params: [String: Any]) throws {
+    /// The conversation's standing approvals: AgentKit's own command grants, kept while the
+    /// host's policy is on; whole-tool grants don't apply to ACP agents.
+    func setApprovalGrants(_ grants: [AgentApprovalGrant]) async throws {
+        try await perform {
+            self.approvalGrants = grants.filter { $0.tool == AgentRuntime.codexCommandTool && $0.rule != nil }
+        }
+    }
+
+    /// The transcript item of an ACP tool call, by its `toolCallId`.
+    private func toolItemID(_ toolCallID: Any?) -> String? {
+        guard let id = toolCallID as? String, !id.isEmpty, id.utf8.count <= 1000 else { return nil }
+        return updates.itemID(forToolCall: id)
+    }
+
+    /// An ACP elicitation, `elicitation/create` or the `session/elicitation` early Antigravity
+    /// builds send, such as Antigravity's questions or an MCP server's form: flat fields become
+    /// the native question card, an empty form an approval, and a form AgentKit can't show is
+    /// dismissed with a notice. A mode AgentKit didn't advertise, such as `url`, is refused
+    /// with `-32602`, as the protocol asks.
+    private func presentElicitation(wireID: Any, method: String, params: [String: Any]) throws {
         let key = "acp-elicitation:" + agentRuntimeID(wireID)
+        let mode = params["mode"] as? String ?? "form"
+        guard mode == "form" else {
+            try write(["jsonrpc": "2.0", "id": wireID, "error": ["code": -32602, "message": "AgentKit does not support \(mode) elicitations."]])
+            return
+        }
         let server = (params["serverName"] as? String).flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
         let asker = server ?? name
         let message = (params["message"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "\(asker) asks for input"
         let parsed: Result<(AgentQuestionnaire?, [String: [String: Any]]), AgentRuntimeError>
-        if (params["mode"] as? String ?? "form") == "form", let schema = params["requestedSchema"] as? [String: Any] {
+        if let schema = params["requestedSchema"] as? [String: Any] {
             parsed = AgentRuntime.elicitationForm(schema)
         } else {
-            parsed = .failure(AgentRuntimeError("its \(params["mode"] as? String ?? "unknown") mode isn't supported"))
+            parsed = .failure(AgentRuntimeError("it sent no form"))
         }
         guard case .success(let (form, fields)) = parsed else {
             if case .failure(let reason) = parsed {
@@ -954,9 +1326,10 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
                   consequence: form == nil ? "Tells \(asker) to go ahead." : "Sends your answers to \(asker)."),
             .init(id: "decline", kind: .decline, label: "Decline", consequence: "Tells \(asker) you declined."),
             .init(id: "cancel", kind: .cancel, label: "Cancel", consequence: "Dismisses the request without an answer.")]
-        let request = AgentApprovalRequest(method: "session/elicitation", providerRequestID: agentProviderRequestValue(wireID),
+        let request = AgentApprovalRequest(method: method, providerRequestID: agentProviderRequestValue(wireID),
                                            summary: message, scope: server.map { "MCP server " + $0 }, decisions: decisions,
-                                           origin: AgentRequestOrigin(threadID: sessionID))
+                                           origin: AgentRequestOrigin(threadID: sessionID),
+                                           toolItemID: self.toolItemID(params["toolCallId"]))
         let row = AgentChatItem(id: key, kind: .approval, text: message, isComplete: false,
                                 workContext: .init(providerTurnID: updates.turnID, requestKind: "elicitation"),
                                 questionnaire: form, interaction: request)
@@ -986,6 +1359,7 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
         }
         elicitations.removeValue(forKey: id)
         try write(["jsonrpc": "2.0", "id": elicitation.wireID, "result": result])
+        lastHeard = Date()
         var row = elicitation.row
         row.text = choice.kind == .cancel ? "Cancelled" : AgentRuntime.recorded(choice)
         row.detail = summary
@@ -998,14 +1372,50 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
         onEvent(.status(permissions.isEmpty && elicitations.isEmpty ? (busy ? .working : .idle) : .waiting))
     }
 
+    /// The one-time Decline AgentKit adds when the agent offers no one-time rejection.
+    static let declineOnce = "agentkit.declineOnce"
+
     private func resolve(_ id: String, decision: String, automatic: Bool = false) throws {
-        guard let permission = permissions.removeValue(forKey: id), let choice = permission.request.decision(decision) else {
+        guard let permission = permissions[id], let choice = permission.request.decision(decision) else {
             throw AgentRuntimeError("That option isn't offered for this request.")
         }
-        try write(["jsonrpc": "2.0", "id": permission.wireID, "result": ["outcome": ["outcome": "selected", "optionId": decision]]])
+        if decision == Self.declineOnce {
+            permissions.removeValue(forKey: id)
+            try write(["jsonrpc": "2.0", "id": permission.wireID, "result": ["outcome": ["outcome": "cancelled"]]])
+            lastHeard = Date()
+            settle(permission, text: "Declined", chosen: choice.id, outcome: automatic ? .automatic : .decided)
+            onEvent(.status(permissions.isEmpty && elicitations.isEmpty ? (busy ? .working : .idle) : .waiting))
+            return
+        }
+        // While the host has a policy, a standing allow is never sent: the agent is answered
+        // once, and a grant, if any, stays in AgentKit, weighed after the policy.
+        var sent = decision, held: AgentApprovalGrant?
+        if launch.permissionPolicy != nil || permission.heldGrant != nil, choice.kind == .allowSession || choice.kind == .allowAlways {
+            guard let once = Self.automaticAllow(permission.request) else {
+                throw AgentRuntimeError("While the app's permission policy is on, \(name) can only be allowed once, and it offered no one-time allow.")
+            }
+            sent = once.id
+            held = permission.heldGrant
+        }
+        permissions.removeValue(forKey: id)
+        try write(["jsonrpc": "2.0", "id": permission.wireID, "result": ["outcome": ["outcome": "selected", "optionId": sent]]])
+        lastHeard = Date()
         let text = automatic ? "Automatically approved" : AgentRuntime.recorded(choice)
         settle(permission, text: text, chosen: choice.id, outcome: automatic ? .automatic : .decided)
+        if let held { try grant(held) }
         onEvent(.status(permissions.isEmpty && elicitations.isEmpty ? (busy ? .working : .idle) : .waiting))
+    }
+
+    /// Keeps `grant`, says so, and answers the pending requests it covers.
+    private func grant(_ grant: AgentApprovalGrant) throws {
+        if !approvalGrants.contains(grant) { approvalGrants.append(grant) }
+        onEvent(.approvalGrant(grant))
+        onEvent(.item(AgentChatItem(kind: .notice, text: "Allowed \(grant.summary) for the rest of this conversation.")))
+        for id in permissions.keys.sorted() {
+            guard let permission = permissions[id], allowsByGrantOrAccess(permission),
+                  let choice = Self.automaticAllow(permission.request) else { continue }
+            try resolve(id, decision: choice.id, automatic: true)
+        }
     }
 
     /// Answers every pending request `cancelled`, as the protocol asks when a turn ends or stops.
@@ -1028,6 +1438,29 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
         }
     }
 
+    /// The agent withdrew a request it asked, with `$/cancel_request`: its card ends unanswered,
+    /// and the request is answered `-32800`, as the protocol asks. Others are ignored.
+    private func withdraw(request wireID: Any) throws {
+        let id = agentRuntimeID(wireID)
+        let cancelled: [String: Any] = ["code": -32800, "message": "Request cancelled"]
+        if let permission = permissions.removeValue(forKey: "acp-permission:" + id) {
+            try write(["jsonrpc": "2.0", "id": permission.wireID, "error": cancelled])
+            settle(permission, text: "No longer pending", chosen: nil, outcome: .expired)
+        } else if let elicitation = elicitations.removeValue(forKey: "acp-elicitation:" + id) {
+            try write(["jsonrpc": "2.0", "id": elicitation.wireID, "error": cancelled])
+            var row = elicitation.row
+            row.text = "No longer pending"
+            row.isComplete = true
+            row.interaction?.outcome = .expired
+            if settledRequests.count > 512 { settledRequests.removeAll() }
+            settledRequests.insert(row.id)
+            onEvent(.item(row))
+        } else {
+            return
+        }
+        onEvent(.status(permissions.isEmpty && elicitations.isEmpty ? (busy ? .working : .idle) : .waiting))
+    }
+
     private func settle(_ permission: Permission, text: String, chosen: String?, outcome: AgentApprovalRequest.Outcome) {
         var row = permission.row
         row.text = text
@@ -1043,7 +1476,9 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
 
     private func receive(_ data: Data) {
         guard !closed, !failed else { return }
-        guard let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        // Text an agent damaged, such as half an emoji, is repaired rather than the message lost.
+        guard let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                ?? AgentProviderJSON.repaired(data).flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) else {
             // Some agents log to stdout before they start; only JSON is protocol. A sign-in link
             // means the agent wants a browser sign-in, which belongs in its own terminal.
             if AcpAuthentication.asksForBrowser(data) {
@@ -1052,6 +1487,7 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
             }
             return
         }
+        lastHeard = Date()
         let method = message["method"] as? String
         if method == nil, let wireID = message["id"] {
             guard let completion = pending.removeValue(forKey: agentRuntimeID(wireID)) else { return }
@@ -1069,19 +1505,41 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
                 switch method {
                 case "session/request_permission":
                     try presentPermission(wireID: wireID, params: params)
-                case "session/elicitation":
-                    try presentElicitation(wireID: wireID, params: params)
+                case "elicitation/create", "session/elicitation":
+                    try presentElicitation(wireID: wireID, method: method, params: params)
                 default:
                     try write(["jsonrpc": "2.0", "id": wireID, "error": ["code": -32601, "message": "AgentKit does not support \(method)."]])
                 }
             } catch { fail("Couldn't answer \(name): \(error.localizedDescription)") }
             return
         }
-        guard method == "session/update", let update = params["update"] as? [String: Any] else { return }
+        switch method {
+        case "$/cancel_request":
+            guard let requestID = params["requestId"] else { return }
+            do { try withdraw(request: requestID) } catch { fail("Couldn't answer \(name): \(error.localizedDescription)") }
+            return
+        case "elicitation/complete":
+            // Completes a URL elicitation, which AgentKit doesn't advertise, so the ID is unknown
+            // and ignored, as the protocol asks.
+            return
+        case "session/update":
+            break
+        default:
+            return
+        }
+        guard let update = params["update"] as? [String: Any] else { return }
         if let id = params["sessionId"] as? String, let sessionID, id != sessionID { return }
+        let kind = update["sessionUpdate"] as? String ?? ""
+        if kind == "session_info_update" {
+            // Omitted leaves the title alone; null clears it.
+            guard update.keys.contains("title") else { return }
+            let title = (update["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            onEvent(.sessionTitle(title.flatMap { $0.isEmpty ? nil : String($0.prefix(256)) }))
+            return
+        }
         // A session being loaded replays its history, which the transcript already holds.
         guard sessionID != nil else { return }
-        switch update["sessionUpdate"] as? String {
+        switch kind {
         case "available_commands_update", "usage_update":
             updates.receive(update)
         case "current_mode_update":
@@ -1093,15 +1551,29 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
             if let model = options.model, model != before { onEvent(.resolvedModel(model)) }
             agentChangedMode()
         default:
-            let kind = update["sessionUpdate"] as? String ?? ""
             if !busy {
-                guard ["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"].contains(kind) else { return }
-                beginAgentTurn()
+                if Self.startsWork.contains(kind) {
+                    // What trails a stopped prompt, or updates a tool an ended turn settled,
+                    // is left over from that turn rather than work the agent began by itself.
+                    if updates.isLateUpdate(update) { return }
+                    if let cancelledAt, Date().timeIntervalSince(cancelledAt) < cancelGrace { return }
+                    beginAgentTurn()
+                } else if !Self.showsBetweenTurns.contains(kind) {
+                    return
+                }
             }
+            if busy, ["agent_message_chunk", "tool_call", "tool_call_update"].contains(kind) { promptProgressed = true }
             updates.receive(update)
             if promptSettled { touchHold() }
         }
     }
+
+    /// Updates that mean the agent works, so one arriving between turns begins a turn of its own.
+    private static let startsWork: Set<String> = ["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update",
+                                                  "plan", "plan_update"]
+    /// Updates that show between turns without beginning one: live notices, which may come at
+    /// any time, compactions and plan removals.
+    private static let showsBetweenTurns: Set<String> = ["notice", "compaction_update", "compaction_summary_chunk", "plan_removed"]
 
     /// The agent left plan mode by itself, as when the user approves its plan.
     private func agentChangedMode() {
@@ -1110,6 +1582,17 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
         guard inPlan != planMode else { return }
         planMode = inPlan
         onEvent(.planMode(inPlan))
+    }
+
+    /// An agent moved into a mode of its own that asks about nothing keeps it for the prompt
+    /// under way, as it may not take a new mode mid-prompt, and says so; the next prompt
+    /// leaves it, and the policy sees every call the agent asks about from then on.
+    func permissionPolicyChanged() {
+        queue.async { [self] in
+            guard busy, promptAsksNothing, launch.permissionPolicy != nil else { return }
+            promptAsksNothing = false
+            onEvent(.item(AgentChatItem(kind: .notice, text: AgentPermissionRequests.policyFromNextMessage(name: name))))
+        }
     }
 
     private func perform(_ action: @escaping () throws -> Void) async throws {
@@ -1133,18 +1616,20 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
         try write(["jsonrpc": "2.0", "method": method, "params": params])
     }
 
-    /// Sends a request; `timeout` nil waits as long as it takes, as a prompt does.
+    /// Sends a request and returns its ID; `timeout` nil waits as long as it takes, as a prompt does.
+    @discardableResult
     private func request(_ method: String, params: [String: Any], timeout: TimeInterval? = 0,
-                         completion: @escaping (Result<Any, Error>) -> Void) throws {
+                         completion: @escaping (Result<Any, Error>) -> Void) throws -> String {
         sequence += 1
         let id = String(sequence)
         try write(["jsonrpc": "2.0", "id": sequence, "method": method, "params": params])
         pending[id] = completion
-        guard let wait = timeout.map({ $0 == 0 ? requestTimeout : $0 }) else { return }
+        guard let wait = timeout.map({ $0 == 0 ? requestTimeout : $0 }) else { return id }
         queue.asyncAfter(deadline: .now() + wait) { [weak self] in
             guard let self, let completion = self.pending.removeValue(forKey: id) else { return }
             completion(.failure(AgentRuntimeError("\(self.name) timed out responding to \(method). Check that it is signed in and up to date.")))
         }
+        return id
     }
 
     private func resolvePending(_ error: Error) {
@@ -1153,20 +1638,53 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
         for completion in completions { completion(.failure(error)) }
     }
 
-    private func close() {
-        guard !closed else { return }
+    /// How long a stopped agent that closes sessions gets to close this one before its process
+    /// is stopped; tests shorten it.
+    var sessionCloseGrace: TimeInterval = 0.5
+
+    /// Stops the agent. One that advertises `session/close` is told first, so it frees the
+    /// session; unless `promptly`, as for a host about to exit, it gets `sessionCloseGrace` to.
+    @discardableResult
+    private func close(promptly: Bool = false) -> Bool {
+        guard !closed else { return false }
         closed = true
         applicationRunner?.cancelAll(stop: true)
         applicationRunner = nil
         applicationServer?.stop()
         applicationServer = nil
         cancelPermissions(reason: "The agent stopped")
-        process?.stop()
+        let sessions = (initialized?["agentCapabilities"] as? [String: Any])?["sessionCapabilities"] as? [String: Any]
+        var closing = false
+        if let sessionID, Self.advertises(sessions?["close"]), let process, process.isRunning {
+            // Fire and forget: nothing waits for the answer. The input then closes, which an
+            // agent may exit on once it closed the session, and the process stops regardless
+            // once the grace is over: here, or for `terminate`, by its caller.
+            sequence += 1
+            try? process.write(["jsonrpc": "2.0", "id": sequence, "method": "session/close", "params": ["sessionId": sessionID]])
+            process.closeInput()
+            closing = true
+            if !promptly {
+                // Kept alive meanwhile: releasing the runtime would stop its process at once.
+                queue.asyncAfter(deadline: .now() + sessionCloseGrace) { withExtendedLifetime(self) { process.stop() } }
+            }
+        } else {
+            process?.stop()
+        }
         resolvePending(AgentRuntimeError("Agent stopped."))
         onEvent(.status(.closed))
+        return closing
     }
 
     private func fail(_ message: String) {
+        fail(AgentFailureClassifier.classify(message, provider: name))
+    }
+
+    /// Fails with what the agent's error says, by its code where it has one.
+    private func fail(_ error: Error) {
+        fail(AgentFailureClassifier.acp(error, provider: name))
+    }
+
+    private func fail(_ failure: AgentTurnFailure) {
         guard !failed, !closed else { return }
         applicationRunner?.cancelAll(stop: true)
         applicationRunner = nil
@@ -1176,9 +1694,9 @@ internal final class AcpAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
         failed = true
         busy = false
         process?.stop()
-        onEvent(.failure(message))
+        onEvent(.runtimeFailed(failure))
         onEvent(.status(.failed))
-        resolvePending(AgentRuntimeError(message))
+        resolvePending(AgentFailureError(failure: failure))
     }
 
     deinit {
@@ -1206,7 +1724,8 @@ struct AcpError: LocalizedError {
     init(_ error: [String: Any], now: Date = Date()) {
         code = (error["code"] as? NSNumber)?.intValue ?? 0
         let details = error["data"] as? [String: Any]
-        let data = details?["details"] as? String ?? error["data"] as? String
+        // Agents put the cause behind a generic message, under `details` or `message`.
+        let data = details?["details"] as? String ?? details?["message"] as? String ?? error["data"] as? String
         message = [error["message"] as? String ?? "The agent reported an error.", data].compactMap { $0 }.joined(separator: ": ")
         let status = (details?["status"] as? String ?? error["status"] as? String ?? "").uppercased()
         let lower = message.lowercased()

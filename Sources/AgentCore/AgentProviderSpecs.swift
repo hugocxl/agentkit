@@ -14,9 +14,11 @@ public enum AgentProviderWire: Sendable {
 /// What AgentKit knows about a kind of provider: how to start it, where it keeps its
 /// sign-in, how it is installed and updated, and the oldest version AgentKit works with.
 public struct AgentProviderSpec: Sendable {
+    /// The provider's name, as the interface shows it.
     public var name: String
     /// Who makes it, such as "Google".
     public var vendor: String?
+    /// The protocol AgentKit speaks to it.
     public var wire: AgentProviderWire
     /// The command run when the provider sets none; nil when it must be set.
     public var executable: String?
@@ -32,6 +34,7 @@ public struct AgentProviderSpec: Sendable {
     public var npmPackage: String?
     /// The Homebrew formula or cask the CLI ships as.
     public var homebrew: String?
+    /// Whether `homebrew` names a cask rather than a formula.
     public var homebrewIsCask: Bool
     /// Arguments that make the CLI update itself, such as `["update"]`.
     public var selfUpdateArguments: [String]?
@@ -43,6 +46,7 @@ public struct AgentProviderSpec: Sendable {
     public var minimumVersion: String?
     /// Variables that sign it in with an API key instead of an account.
     public var apiKeyVariables: [String]
+    /// The page that explains how to set it up.
     public var documentationURL: String?
     /// A JSON manifest of the latest release, `{version, url, sha512}`, with `{target}` standing
     /// for the platform, such as `darwin_arm64`. AgentKit can install and verify such a release itself.
@@ -50,6 +54,7 @@ public struct AgentProviderSpec: Sendable {
     /// Whether a new backend turns its built-in provider on.
     public var enabledByDefault: Bool
 
+    /// A provider kind's description; only `name`, `wire` and `executable` are required.
     public init(name: String, vendor: String? = nil, wire: AgentProviderWire, executable: String?,
                 sessionArguments: [String] = [], homeVariable: String? = nil, defaultHome: String? = nil,
                 argumentsExample: String? = nil, npmPackage: String? = nil, homebrew: String? = nil,
@@ -79,6 +84,7 @@ public struct AgentProviderSpec: Sendable {
 }
 
 extension AgentChatProvider {
+    /// How AgentKit starts, installs and signs in this kind of provider.
     public var spec: AgentProviderSpec {
         switch self {
         case .claude:
@@ -163,6 +169,7 @@ public enum AgentProviderVersion {
         compare(a, b) == .orderedAscending
     }
 
+    /// Orders two version numbers, comparing each part as a number and a prerelease before its release.
     public static func compare(_ a: String, _ b: String) -> ComparisonResult {
         let (aCore, aPre) = split(a), (bCore, bPre) = split(b)
         for index in 0 ..< max(aCore.count, bCore.count) {

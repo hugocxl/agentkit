@@ -1,0 +1,25 @@
+{"agentkitRecording":1,"provider":"claude"}
+// Claude's own permission modes, kept apart from the access mode: Accept edits goes to the
+// CLI before the next message. Auto, which this CLI refuses, is dropped with a notice, and
+// the message goes in Claude's default mode.
+{"host":"nativeMode","mode":"acceptEdits"}
+{"host":"send","text":"Tidy the README"}
+{"d":"launch","argumentsInclude":["--permission-mode","default"]}
+{"d":"out","json":{"type":"control_request","request_id":"1","request":{"subtype":"initialize"}}}
+{"d":"in","json":{"type":"control_response","response":{"subtype":"success","request_id":"1","response":{}}}}
+{"d":"out","match":{"type":"control_request","request_id":"2","request":{"subtype":"set_permission_mode","mode":"acceptEdits"}}}
+{"d":"in","json":{"type":"control_response","response":{"subtype":"success","request_id":"2","response":{}}}}
+{"d":"out","json":{"type":"user"}}
+{"d":"in","json":{"type":"assistant","message":{"id":"msg_a","content":[{"type":"text","text":"Tidied."}]},"parent_tool_use_id":null}}
+{"d":"in","json":{"type":"result","subtype":"success","is_error":false,"result":"Tidied."}}
+{"await":{"status":"idle","nativeMode":"acceptEdits"}}
+{"host":"nativeMode","mode":"auto"}
+{"host":"send","text":"Now the changelog"}
+{"d":"out","match":{"type":"control_request","request_id":"3","request":{"subtype":"set_permission_mode","mode":"auto"}}}
+{"d":"in","json":{"type":"control_response","response":{"subtype":"error","request_id":"3","error":"Cannot set permission mode to auto: auto mode is unavailable"}}}
+{"d":"out","match":{"type":"control_request","request_id":"4","request":{"subtype":"set_permission_mode","mode":"default"}}}
+{"d":"in","json":{"type":"control_response","response":{"subtype":"success","request_id":"4","response":{}}}}
+{"d":"out","json":{"type":"user"}}
+{"d":"in","json":{"type":"assistant","message":{"id":"msg_b","content":[{"type":"text","text":"Updated."}]},"parent_tool_use_id":null}}
+{"d":"in","json":{"type":"result","subtype":"success","is_error":false,"result":"Updated."}}
+{"expect":{"status":"idle","assistant":["Tidied.","Updated."],"nativeMode":null,"noticesInclude":["didn't accept the Auto (Claude reviews) mode"],"failures":[]}}

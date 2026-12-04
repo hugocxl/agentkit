@@ -40,6 +40,7 @@ public actor AgentUsageLimitsService {
         lastRead = [:]
     }
 
+    /// How much of each signed-in provider account's usage limits is used, read again when the last reading is stale or `forceRefresh` asks.
     public func handle(_ request: AgentUsageLimitsRequest) async -> AgentUsageLimitsReply {
         if !request.forceRefresh, let cached, now().timeIntervalSince(cached.0) < Self.freshness { return cached.1 }
         if let pending { return await pending.value }
@@ -394,9 +395,7 @@ final class AgentUsageLimitsProbe: @unchecked Sendable {
     static func read(_ config: AgentProviderConfig) async -> AgentUsageLimits? {
         let provider = config.kind
         guard let request = request(provider) else { return nil }
-        var environment = AgentProviderLaunch.environment(config, base: AgentProcess.environment())
-        environment.removeValue(forKey: "CLAUDECODE")
-        environment.removeValue(forKey: "TAB_SESSION_ID")
+        let environment = AgentLaunchEnvironment.withoutSessionMarkers(AgentProviderLaunch.environment(config, base: AgentProcess.environment()))
         if provider == .codex { try? AgentProviderLaunch.prepareShadowHome(config) }
         guard let executable = try? AgentProviderLaunch.executable(config, environment: environment) else {
             return AgentUsageLimits(provider: provider, failure: "\(provider.name) isn't installed on this computer.")

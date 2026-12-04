@@ -1,0 +1,21 @@
+{"agentkitRecording":1,"provider":"opencode","wire":"acp"}
+// An ACP agent that offers only “always allow” and a one-time rejection (review 3 M2). The
+// host policy allows the call, but answering “always” would let the agent run every later
+// call of that kind without asking, out of the policy's sight, so neither the policy nor
+// Full access picks it: the person is asked, and declines.
+{"host":"setAccess","mode":"fullAccess"}
+{"await":{"status":"idle"}}
+{"host":"send","text":"Check the status"}
+{"d":"launch"}
+{"d":"out","json":{"jsonrpc":"2.0","id":1,"method":"initialize"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}}
+{"d":"out","json":{"jsonrpc":"2.0","id":2,"method":"session/new"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-always"}}}
+{"d":"out","json":{"jsonrpc":"2.0","id":3,"method":"session/prompt"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":"acp-always","toolCall":{"toolCallId":"call-1","title":"git status","kind":"execute","rawInput":{"command":"git status"}},"options":[{"optionId":"always","name":"Always allow","kind":"allow_always"},{"optionId":"no","name":"Reject","kind":"reject_once"}]}}}
+{"await":{"approvalPending":true,"status":"waiting"}}
+{"host":"approve","allow":false}
+{"d":"out","json":{"jsonrpc":"2.0","id":7,"result":{"outcome":{"outcome":"selected","optionId":"no"}}}}
+{"d":"in","json":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-always","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Skipped."}}}}}
+{"d":"in","json":{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}}
+{"expect":{"status":"idle","approvals":["Declined: Reject"],"assistant":["Skipped."]}}

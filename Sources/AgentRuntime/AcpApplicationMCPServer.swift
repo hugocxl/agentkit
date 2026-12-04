@@ -747,6 +747,9 @@ internal final class AcpApplicationToolRunner: @unchecked Sendable {
         self.onToolActivity = onToolActivity
     }
 
+    /// Whether a host tool call runs or waits its turn, so a quiet agent is busy, not stalled.
+    var runsCalls: Bool { !tasks.isEmpty || !serialQueue.isEmpty }
+
     /// Handles one incoming MCP JSON-RPC 2.0 message on `queue`.
     func receive(data: Data, reply: @escaping @Sendable (Data?) -> Void) {
         guard !stopped else {

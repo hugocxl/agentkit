@@ -16,11 +16,13 @@ public struct AgentTurnRateLimit: Codable, Hashable, Sendable {
     /// Set once the retry was submitted, by either path.
     public var retried: Bool?
 
+    /// A limit; `retryPromptID` must be a UUID, so a manual and a scheduled retry deliver the prompt once.
     public init(resetsAt: Date?, message: String?, retryPromptID: String, retryAt: Date? = nil, retried: Bool? = nil) {
         self.resetsAt = resetsAt; self.message = message; self.retryPromptID = retryPromptID
         self.retryAt = retryAt; self.retried = retried
     }
 
+    /// Throws `.badRequest` unless `retryPromptID` is a UUID and the message is short and free of NUL bytes.
     public func validate() throws(ErrorCode) {
         guard UUID(uuidString: retryPromptID) != nil, (message?.utf8.count ?? 0) <= 4096, message?.contains("\0") != true else {
             throw .badRequest

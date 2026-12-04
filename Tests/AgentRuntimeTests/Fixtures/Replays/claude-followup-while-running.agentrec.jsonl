@@ -1,0 +1,17 @@
+{"agentkitRecording":1,"provider":"claude"}
+// A follow-up sent while Claude works joins the running turn: AgentKit writes it with a uuid,
+// Claude echoes it back once it takes it, and the single result ends the turn.
+{"host":"send","text":"Fix the bug"}
+{"d":"launch"}
+{"d":"out","json":{"type":"control_request","request_id":"1","request":{"subtype":"initialize"}}}
+{"d":"in","json":{"type":"control_response","response":{"subtype":"success","request_id":"1","response":{}}}}
+{"d":"out","json":{"type":"user"}}
+{"d":"in","json":{"type":"system","subtype":"init","session_id":"s-follow"}}
+{"d":"in","json":{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_a","content":[]}},"parent_tool_use_id":null}}
+{"await":{"status":"working"}}
+{"host":"send","text":"Also add a test"}
+{"d":"out","json":{"type":"user","uuid":"followup-1"}}
+{"d":"in","json":{"type":"user","isReplay":true,"uuid":"followup-1","message":{"role":"user","content":"Also add a test"}}}
+{"d":"in","json":{"type":"assistant","message":{"id":"msg_a","content":[{"type":"text","text":"Fixed, and added a test."}]},"parent_tool_use_id":null}}
+{"d":"in","json":{"type":"result","subtype":"success","is_error":false,"result":"Fixed, and added a test."}}
+{"expect":{"status":"idle","user":["Fix the bug","Also add a test"],"assistant":["Fixed, and added a test."],"queued":0,"launches":1}}

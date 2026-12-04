@@ -1,0 +1,18 @@
+{"agentkitRecording":1,"provider":"opencode","wire":"acp"}
+// ACP: the agent answers a prompt with an error after a tool started, so AgentKit doesn't
+// send it again by itself: the turn fails, the agent stays up, and the next prompt succeeds.
+{"host":"send","text":"Edit the file"}
+{"d":"launch"}
+{"d":"out","json":{"jsonrpc":"2.0","id":1,"method":"initialize"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}}
+{"d":"out","json":{"jsonrpc":"2.0","id":2,"method":"session/new"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-session-2"}}}
+{"d":"out","json":{"jsonrpc":"2.0","id":3,"method":"session/prompt"}}
+{"d":"in","json":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-session-2","update":{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Read notes.md","kind":"read","status":"completed"}}}}
+{"d":"in","json":{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"Internal error","data":{"message":"Provider overloaded (529), please retry"}}}}
+{"await":{"status":"idle","failures":["overloaded"]}}
+{"host":"send","text":"Try again"}
+{"d":"out","json":{"jsonrpc":"2.0","id":4,"method":"session/prompt"}}
+{"d":"in","json":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-session-2","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Edited."}}}}}
+{"d":"in","json":{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}}
+{"expect":{"status":"idle","assistant":["Edited."],"failures":["overloaded"],"launches":1}}

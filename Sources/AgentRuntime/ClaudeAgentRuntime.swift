@@ -47,6 +47,9 @@ internal final class ClaudeAgentRuntime {
     /// in a turn of its own.
     private(set) var lastFinishedBackground: AgentSubagent?
     private var reportedServers: Set<String> = []
+    /// What this Claude says it supports, from its `system/init` `capabilities`, such as
+    /// `interrupt_cancel_queued_v1`. Empty for CLIs that predate them.
+    private(set) var capabilities: Set<String> = []
 
     /// The user stopped the turn, so tools its result leaves unfinished were interrupted.
     var interrupted = false
@@ -87,6 +90,10 @@ internal final class ClaudeAgentRuntime {
                 onEvent(.resolvedModel(model))
             }
             if message["subtype"] as? String == "init" { reportServers(message["mcp_servers"] as? [[String: Any]] ?? []) }
+            if message["subtype"] as? String == "init", let list = message["capabilities"] as? [Any] {
+                capabilities = Set(list.prefix(256).compactMap { $0 as? String })
+            }
+            receiveNotice(message)
         case "stream_event":
             guard let event = message["event"] as? [String: Any] else { return }
             stream(event, source: source)
@@ -233,6 +240,21 @@ internal final class ClaudeAgentRuntime {
             compaction = nil
         default: break
         }
+    }
+
+    /// Claude's own notices: its fallback from a model that refused, and warnings or notices
+    /// that explain a blocked turn, such as a hook that stopped it. Informational ones, and a
+    /// Stop hook's message that doesn't stop anything, stay quiet.
+    private func receiveNotice(_ message: [String: Any]) {
+        let subtype = message["subtype"] as? String, level = message["level"] as? String
+        guard subtype == "model_refusal_fallback" || (subtype == "informational" && level != nil && level != "info"),
+              let content = (message["content"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !content.isEmpty else { return }
+        if subtype == "informational", level == "notice", content.hasPrefix("Stop says: "),
+           message["prevent_continuation"] as? Bool != true { return }
+        let id = "claude-notice:" + ((message["uuid"] as? String).flatMap { $0.utf8.count <= 256 ? $0 : nil } ?? UUID().uuidString)
+        let text = content.count > 4000 ? String(content.prefix(3999)) + "…" : content
+        onEvent(.item(AgentChatItem(id: id, kind: .notice, text: text,
+                                    workContext: .init(itemType: subtype == "model_refusal_fallback" ? "model_refusal" : "provider_notice"))))
     }
 
     /// MCP servers that failed to start, said once in one notice, since their tools are

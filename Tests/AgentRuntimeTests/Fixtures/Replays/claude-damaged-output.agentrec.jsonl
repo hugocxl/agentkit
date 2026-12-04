@@ -1,0 +1,23 @@
+{"agentkitRecording":1,"provider":"claude"}
+// Output that arrives badly: a line split across reads in the middle of a character, a stray
+// line that isn't JSON, a byte that isn't UTF-8, a tool result Claude cut in half an emoji (a
+// lone surrogate escape), and a 3 MB line. None of them may end the session.
+{"host":"send","text":"Read the notes"}
+{"d":"launch"}
+{"d":"out","json":{"type":"control_request","request_id":"1","request":{"subtype":"initialize"}}}
+{"d":"in","json":{"type":"control_response","response":{"subtype":"success","request_id":"1","response":{}}}}
+{"d":"out","json":{"type":"user"}}
+{"d":"in","line":"Debugger listening on ws://127.0.0.1:9229/1b2c"}
+{"d":"in","json":{"type":"system","subtype":"init","session_id":"s-bytes"}}
+{"d":"in","json":{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_a","content":[]}},"parent_tool_use_id":null}}
+{"d":"in","json":{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}},"parent_tool_use_id":null}}
+{"d":"chunk","b64":"eyJ0eXBlIjoic3RyZWFtX2V2ZW50IiwiZXZlbnQiOnsidHlwZSI6ImNvbnRlbnRfYmxvY2tfZGVsdGEiLCJpbmRleCI6MCwiZGVsdGEiOnsidHlwZSI6InRleHRfZGVsdGEiLCJ0ZXh0IjoiTGUgY2Fmww=="}
+{"d":"chunk","b64":"qSDimJXvuI8g"}
+{"d":"chunk","b64":"In19LCJwYXJlbnRfdG9vbF91c2VfaWQiOm51bGx9Cg=="}
+{"d":"in","b64":"eyJ0eXBlIjoic3RyZWFtX2V2ZW50IiwiZXZlbnQiOnsidHlwZSI6ImNvbnRlbnRfYmxvY2tfZGVsdGEiLCJpbmRleCI6MCwiZGVsdGEiOnsidHlwZSI6InRleHRfZGVsdGEiLCJ0ZXh0IjoiYmFkIP8gYnl0ZSJ9fSwicGFyZW50X3Rvb2xfdXNlX2lkIjpudWxsfQ=="}
+{"d":"in","json":{"type":"stream_event","event":{"type":"content_block_stop","index":0},"parent_tool_use_id":null}}
+{"d":"in","json":{"type":"assistant","message":{"id":"msg_a","content":[{"type":"tool_use","id":"toolu_read","name":"Read","input":{"file_path":"/tmp/notes.txt"}}]},"parent_tool_use_id":null}}
+{"d":"in","line":"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_read\",\"content\":\"notes ending in half an emoji \\ud83d\",\"is_error\":false}]},\"parent_tool_use_id\":null}"}
+{"d":"in","line":"{\"type\":\"assistant\",\"message\":{\"id\":\"msg_b\",\"content\":[{\"type\":\"text\",\"text\":\"%PAD%\"}]},\"parent_tool_use_id\":null}","pad":3000000}
+{"d":"in","json":{"type":"result","subtype":"success","is_error":false,"result":"done"}}
+{"expect":{"status":"idle","kinds":["user","assistant","tool","assistant"],"itemsInclude":["Le café ☕️ bad � byte","notes ending in half an emoji �"],"failures":[],"launches":1}}

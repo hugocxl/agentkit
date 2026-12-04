@@ -6,12 +6,14 @@ public struct AgentUsageLimitsRequest: Hashable, Codable, Sendable {
     /// Asks the CLIs again instead of answering from the last minute's reading.
     public var forceRefresh: Bool
 
+    /// A request; `forceRefresh` asks the CLIs again.
     public init(forceRefresh: Bool = false) {
         self.forceRefresh = forceRefresh
     }
 
     private enum CodingKeys: String, CodingKey { case forceRefresh }
 
+    /// Reads a request; a missing `forceRefresh` is false.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         forceRefresh = try container.decodeIfPresent(Bool.self, forKey: .forceRefresh) ?? false
@@ -20,9 +22,11 @@ public struct AgentUsageLimitsRequest: Hashable, Codable, Sendable {
 
 /// One rate-limit window of a provider's plan, such as its five-hour session.
 public struct AgentUsageWindow: Hashable, Codable, Sendable, Identifiable {
+    /// How long a window lasts, by name; `unknown` for one this build doesn't know.
     public enum Kind: String, Hashable, Codable, Sendable {
         case session, weekly, monthly, unknown
 
+        /// Reads a kind; one from a newer build is `unknown`.
         public init(from decoder: Decoder) throws {
             self = Kind(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
         }
@@ -30,6 +34,7 @@ public struct AgentUsageWindow: Hashable, Codable, Sendable, Identifiable {
 
     /// Stable within a provider, such as `five_hour` or `seven_day_fable`.
     public var id: String
+    /// Which kind of window it is.
     public var kind: Kind
     /// What the window is called, such as "Weekly · Fable".
     public var label: String
@@ -37,8 +42,10 @@ public struct AgentUsageWindow: Hashable, Codable, Sendable, Identifiable {
     public var usedPercent: Double
     /// How long the window lasts, when known; lets clients compare spending with time.
     public var windowDurationMinutes: Int?
+    /// When the window starts over, when the provider says.
     public var resetsAt: Date?
 
+    /// A window; `usedPercent` is clamped to 0–100.
     public init(id: String, kind: Kind, label: String, usedPercent: Double,
                 windowDurationMinutes: Int? = nil, resetsAt: Date? = nil) {
         self.id = id
@@ -51,6 +58,7 @@ public struct AgentUsageWindow: Hashable, Codable, Sendable, Identifiable {
 
     private enum CodingKeys: String, CodingKey { case id, kind, label, usedPercent, windowDurationMinutes, resetsAt }
 
+    /// Reads a window; a missing kind is `unknown`.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(String.self, forKey: .id)
@@ -64,6 +72,7 @@ public struct AgentUsageWindow: Hashable, Codable, Sendable, Identifiable {
 
 /// One agent account's limits, or why they could not be read.
 public struct AgentUsageLimits: Hashable, Codable, Sendable {
+    /// The kind of agent the account signs in to.
     public var provider: AgentChatProvider
     /// The provider configuration the limits belong to, such as `claude-work`, when the
     /// server has several of one kind. Nil from servers that read one per kind.
@@ -74,11 +83,14 @@ public struct AgentUsageLimits: Hashable, Codable, Sendable {
     public var plan: String?
     /// Who is signed in: an email address or a workspace name.
     public var account: String?
+    /// The account's limit windows; empty when `failure` says why.
     public var windows: [AgentUsageWindow]
     /// Why the windows are missing, such as a signed-out CLI. Nil when they were read.
     public var failure: String?
+    /// When the limits were read.
     public var checkedAt: Date
 
+    /// An account's limits; give `failure` instead of `windows` when they couldn't be read.
     public init(provider: AgentChatProvider, providerId: String? = nil, providerName: String? = nil,
                 plan: String? = nil, account: String? = nil, windows: [AgentUsageWindow] = [],
                 failure: String? = nil, checkedAt: Date = Date()) {
@@ -96,6 +108,7 @@ public struct AgentUsageLimits: Hashable, Codable, Sendable {
         case provider, providerId, providerName, plan, account, windows, failure, checkedAt
     }
 
+    /// Reads limits; missing optional fields take their defaults, so older servers' replies load.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         provider = try container.decode(AgentChatProvider.self, forKey: .provider)
@@ -109,12 +122,16 @@ public struct AgentUsageLimits: Hashable, Codable, Sendable {
     }
 }
 
+/// How much of each provider account's usage limits is used, by provider.
 public struct AgentUsageLimitsReply: Hashable, Codable, Sendable {
+    /// The most accounts a reply may carry.
     public static let maxProviders = 128
+    /// The most windows one account may carry.
     public static let maxWindows = 32
     /// Providers this build doesn't know are left out rather than failing the reply.
     public var providers: [AgentUsageLimits]
 
+    /// A reply listing each account's limits.
     public init(providers: [AgentUsageLimits]) {
         self.providers = providers
     }
@@ -126,11 +143,13 @@ public struct AgentUsageLimitsReply: Hashable, Codable, Sendable {
         init(from decoder: Decoder) throws { value = try? AgentUsageLimits(from: decoder) }
     }
 
+    /// Reads a reply, leaving out accounts this build can't read.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         providers = (try container.decodeIfPresent([Lossy].self, forKey: .providers) ?? []).compactMap(\.value)
     }
 
+    /// Throws `.badRequest` when the reply carries more accounts, windows or text than a client accepts.
     public func validate() throws(ErrorCode) {
         guard providers.count <= Self.maxProviders else { throw .badRequest }
         for limits in providers {

@@ -4,6 +4,7 @@ import Foundation
 /// every build and client derives the same one without storing it. Names can
 /// repeat; an ID always tells sessions apart.
 public enum SessionName {
+    /// The readable name of `session`; the same on every build and client.
     public static func of(_ session: SessionId) -> String {
         let bytes = session.uuid.uuid
         return "\(adjectives[Int(bytes.0) & 0x7F])-\(nouns[Int(bytes.1) & 0x7F])"

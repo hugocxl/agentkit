@@ -79,6 +79,12 @@ private final class FakeAgentRuntime: AgentSessionRuntime, @unchecked Sendable {
         try await approve(request: request, allow: allow)
     }
     func setAlwaysAllowed(_ tools: Set<String>) async throws { lock.withLock { allowedTools = tools } }
+    private var heldGrants: [AgentApprovalGrant]?
+    /// The standing approvals the conversation last gave it.
+    var grants: [AgentApprovalGrant]? { lock.withLock { heldGrants } }
+    func setApprovalGrants(_ grants: [AgentApprovalGrant]) async throws {
+        lock.withLock { heldGrants = grants; allowedTools = Set(grants.filter { $0.rule == nil }.map(\.tool)) }
+    }
     func setAccess(_ mode: AgentAccessMode) async throws {
         lock.withLock { currentAccess = mode }
         if let onAccess { try await onAccess(mode) }
@@ -1134,7 +1140,7 @@ final class AgentSessionsTests: XCTestCase {
         XCTAssertEqual(afterBusy, working)
     }
 
-    func testClaudeSelectionChangeRestartsWithResumeAndNilClearsBothOverrides() async throws {
+    func testClaudeSelectionChangeKeepsTheRuntimeWhichChangesItAndNilClearsBothOverrides() async throws {
         let root = try root(), box = AgentRuntimeBox()
         let sessions = try AgentSessions(root: root, projectDirectory: { _ in root.path }, factory: { provider, _, resume, callback in
             XCTAssertEqual(provider, .claude)
@@ -1152,14 +1158,15 @@ final class AgentSessionsTests: XCTestCase {
         let selected = try await sessions.handle(.send(session: session, text: "two", model: "claude-opus-5-5", reasoningEffort: .max))
         XCTAssertEqual(selected.providerSession, "provider-resume-id")
         XCTAssertEqual(selected.reasoningEffort, .max)
-        XCTAssertFalse(old === box.runtime)
-        old.callback(.providerSession("stale"))
+        // The running Claude changes model and effort itself, restarting only if its CLI can't,
+        // so its background agents aren't stopped for it.
+        XCTAssertTrue(old === box.runtime)
         let reset = try await sessions.handle(.send(session: session, text: "default", model: nil, reasoningEffort: nil))
         XCTAssertNil(reset.model)
         XCTAssertNil(reset.reasoningEffort)
         XCTAssertEqual(reset.providerSession, "provider-resume-id")
-        XCTAssertEqual(box.runtime?.models, [nil])
-        XCTAssertEqual(box.runtime?.efforts, [nil])
+        XCTAssertEqual(box.runtime?.models, ["claude-opus-5-5", "claude-opus-5-5", nil])
+        XCTAssertEqual(box.runtime?.efforts, [.low, .max, nil])
     }
 
     func testSuccessfulTurnWithoutProviderIDHandsOffItsHistoryAfterRestart() async throws {
@@ -1595,6 +1602,38 @@ final class AgentSessionsTests: XCTestCase {
             _ = try await sessions.conversation(.toolOutput(session: session, item: "nothing"))
             XCTFail("Only kept outputs can be read")
         } catch {}
+    }
+
+    /// Review 4 L7: when outputs can't be written, the copies kept in memory instead are the
+    /// bounded text, within a cap that drops the oldest first.
+    func testOutputsKeptInMemoryAfterFailedWritesStayBounded() async throws {
+        let root = try root(), box = AgentRuntimeBox()
+        // A file where the outputs folder goes: every write fails.
+        try Data().write(to: root.appendingPathComponent("outputs"))
+        let sessions = try AgentSessions(root: root, projectDirectory: { _ in root.path }, factory: { _, _, _, callback in
+            let runtime = FakeAgentRuntime(callback); box.install(runtime); return runtime
+        })
+        defer { sessions.shutdown() }
+        let session = SessionId()
+        _ = try await sessions.handle(.create(session: session, project: ProjectId(), provider: .claude))
+        _ = try await sessions.handle(.send(session: session, text: "go", model: nil))
+        let line = String(repeating: "x", count: 1023) + "\n"
+        let huge = String(repeating: line, count: 5 * 1024) // 5 MiB, past the 4 MiB kept
+        for index in 0..<10 {
+            box.runtime?.callback(.item(AgentChatItem(id: "bash-\(index)", kind: .tool, text: "Bash",
+                tool: .init(name: "Bash", category: .command, input: "make", output: huge, status: .completed, presentation: .command))))
+        }
+        box.runtime?.callback(.status(.idle))
+        _ = try await waitForQueue(sessions, session) { $0.status == .idle }
+        try await Task.sleep(for: .milliseconds(200))
+        let kept = sessions.pendingOutputBytes(session)
+        XCTAssertGreaterThan(kept, 0, "Copies stay in memory while their files can't be written")
+        XCTAssertLessThanOrEqual(kept, AgentSessions.pendingOutputLimit, "Within the cap")
+        guard case .toolOutput(let newest) = try await sessions.conversation(.toolOutput(session: session, item: "bash-9")) else {
+            return XCTFail("Unexpected reply")
+        }
+        XCTAssertLessThanOrEqual(newest.text.utf8.count, AgentToolOutput.maximumBytes, "The bounded text, not the raw output")
+        XCTAssertTrue(newest.truncated)
     }
 
     func testRepeatedMessagesOnlyUpdateItemsTheConversationStillHolds() async throws {
@@ -2045,7 +2084,7 @@ extension AgentSessionsTests {
         XCTAssertEqual(repeated.items.first { $0.id == "questions" }?.text, "Answered")
     }
 
-    func testAlwaysAllowedToolsOutliveRestartUntilAskIsChosen() async throws {
+    func testScopedGrantsLastTheSessionAndOldWholeToolGrantsOfCommandsEnd() async throws {
         let root = try root(), box = AgentRuntimeBox()
         let factory: AgentSessions.Factory = { _, _, _, callback in
             let runtime = FakeAgentRuntime(callback)
@@ -2066,15 +2105,35 @@ extension AgentSessionsTests {
             XCTFail("A question is never allowed for the rest of the conversation")
         } catch {}
         _ = try await sessions.handle(.approve(session: id, request: "bash", allow: true, always: true))
+        // The runtime reports how far the grant reaches: here one command.
+        box.runtime?.callback(.approvalGrant(AgentApprovalGrant(tool: "Bash", rule: "ls")))
+        _ = try await sessions.handle(.setAccess(session: id, mode: .standard))
+        try await waitUntil { box.runtime?.grants == [AgentApprovalGrant(tool: "Bash", rule: "ls")] }
         sessions.shutdown()
+
+        // A record from a build that granted whole tools, Bash among them.
+        let file = root.appendingPathComponent(id.description + ".json")
+        var saved = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        saved["alwaysAllowedTools"] = ["Bash", "Read"]
+        try JSONSerialization.data(withJSONObject: saved).write(to: file)
 
         let restored = try AgentSessions(root: root, projectDirectory: { _ in root.path }, factory: factory)
         defer { restored.shutdown() }
-        _ = try await restored.handle(.send(session: id, text: "again", model: nil))
-        XCTAssertEqual(box.runtime?.alwaysAllowed, ["Bash"])
+        let reopened = try await restored.handle(.send(session: id, text: "again", model: nil))
+        try await waitUntil { box.runtime?.grants != nil }
+        XCTAssertEqual(box.runtime?.grants, [AgentApprovalGrant(tool: "Read")],
+                       "a scoped grant lasts the session; an old whole-tool grant of Bash is dropped, and Read's is kept")
+        XCTAssertTrue(reopened.items.contains { $0.text.hasPrefix("Always Allow for Bash no longer applies") })
         _ = try await restored.handle(.setAccess(session: id, mode: .ask))
-        try await Task.sleep(for: .milliseconds(50))
-        XCTAssertEqual(box.runtime?.alwaysAllowed, [])
+        try await waitUntil { box.runtime?.grants == [] }
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        for _ in 0..<300 {
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("Condition never held")
     }
 
     func testConversationsClosedLongAgoArePrunedWithTheirFiles() async throws {
@@ -2845,7 +2904,7 @@ extension AgentSessionsTests {
                 case " $* " in
                   *" show-ref --exists "*) head -c 5000000 /dev/zero; exit 0 ;;
                   *" update-ref --no-deref -d "*) exit 1 ;;
-                  *" update-ref refs/tab/checkpoints/"*)
+                  *" update-ref refs/agentkit/checkpoints/"*)
                     n=$(($(cat '\(made.path)' 2>/dev/null || echo 0) + 1)); echo $n > '\(made.path)'
                     if [ $n -ge \(unsettledFrom) ]; then /usr/bin/git "$@"; head -c 5000000 /dev/zero; exit 0; fi ;;
                 esac
@@ -3355,7 +3414,7 @@ extension AgentSessionsTests {
         worker.arguments = ["60"]
         worker.currentDirectoryURL = outside
         try worker.run()
-        defer { worker.terminate(); worker.waitUntilExit() }
+        defer { worker.terminate() }
         let projectA = ProjectId(), projectB = ProjectId(), box = AgentRuntimeBox()
         let sessions = try AgentSessions(root: root, projectDirectory: { $0 == projectA ? outside.path : repo.path }, factory: { _, directory, _, callback in
             let runtime = FakeAgentRuntime(callback)
@@ -4373,6 +4432,41 @@ extension AgentSessionsTests {
         defer { restored.shutdown() }
         let reloaded = try await restored.handle(.read(session: id))
         XCTAssertEqual(reloaded.items.first { $0.id == "review" }?.attachments, [image.descriptor])
+    }
+
+    /// A tool's whole output reads at once after it finishes, even while the writer has not
+    /// yet put it on disk, and still reads from disk once it has.
+    func testFullToolOutputReadsBeforeTheWriterKeepsIt() async throws {
+        let root = try root(), writer = DispatchQueue(label: "writer")
+        let output = String(repeating: "b", count: 20_000)
+        let sessions = try AgentSessions(root: root, projectDirectory: { _ in root.path }, writer: writer, factory: { _, _, _, callback in
+            let runtime = FakeAgentRuntime(callback)
+            runtime.onSend = {
+                callback(.item(.init(id: "run", kind: .tool, text: "run", tool: .init(name: "run", output: output, status: .completed))))
+                callback(.status(.idle))
+            }
+            return runtime
+        })
+        defer { sessions.shutdown() }
+        let id = SessionId()
+        _ = try await sessions.handle(.create(session: id, project: ProjectId(), provider: .codex))
+        writer.suspend()
+        var suspended = true
+        defer { if suspended { writer.resume() } }
+        _ = try await sessions.handle(.send(session: id, text: "Run", model: nil))
+        _ = try await waitForQueue(sessions, id) { $0.status == .idle }
+        guard case .toolOutput(let early) = try await sessions.conversation(.toolOutput(session: id, item: "run")) else {
+            return XCTFail("No full output while the writer is behind")
+        }
+        XCTAssertEqual(early.text, output)
+        XCTAssertFalse(early.truncated)
+        writer.resume()
+        suspended = false
+        writer.sync {}
+        guard case .toolOutput(let kept) = try await sessions.conversation(.toolOutput(session: id, item: "run")) else {
+            return XCTFail("No full output once kept")
+        }
+        XCTAssertEqual(kept.text, output)
     }
 }
 

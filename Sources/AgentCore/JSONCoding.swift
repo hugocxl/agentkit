@@ -6,12 +6,14 @@ import Foundation
 /// has a natural empty value (`WireDefaultable`: false, 0, "", [], [:], nil)
 /// decodes as that value, so builds can add fields without breaking each other.
 public enum WireJSON {
+    /// Encodes `value` with sorted keys, so equal values give equal bytes.
     public static func encode<T: Encodable>(_ value: T) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         return try encoder.encode(value)
     }
 
+    /// Decodes `type` from `data`, tolerating unknown keys and missing ones that have a natural empty value.
     public static func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
         try JSONDecoder().decode(TolerantBox<T>.self, from: data).value
     }
@@ -47,10 +49,12 @@ public protocol OpenEnum: RawRepresentable, Codable, Hashable, Sendable where Ra
 }
 
 extension OpenEnum {
+    /// The case whose wire string is `rawValue`, or `unknown` with it.
     public init(rawValue: String) {
         self = Self.resolve(rawValue)
     }
 
+    /// Reads a wire string; one from a newer build is `unknown`.
     public init(from decoder: Decoder) throws {
         self = Self.resolve(try decoder.singleValueContainer().decode(String.self))
     }
@@ -59,6 +63,7 @@ extension OpenEnum {
         knownCases.first { $0.rawValue == rawValue } ?? .unknown(rawValue)
     }
 
+    /// Writes the wire string.
     public func encode(to encoder: Encoder) throws {
         var container = encoder.singleValueContainer()
         try container.encode(rawValue)

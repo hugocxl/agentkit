@@ -1,0 +1,19 @@
+{"agentkitRecording":1,"provider":"opencode","wire":"acp"}
+// An ACP agent can't take a message mid-prompt, so a follow-up sent while it works waits in
+// the queue, then goes out as the next prompt once the turn ends.
+{"host":"send","text":"Write the summary"}
+{"d":"launch"}
+{"d":"out","json":{"jsonrpc":"2.0","id":1,"method":"initialize"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}}
+{"d":"out","json":{"jsonrpc":"2.0","id":2,"method":"session/new"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-q"}}}
+{"d":"out","json":{"jsonrpc":"2.0","id":3,"method":"session/prompt"}}
+{"d":"in","json":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-q","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Summary written."}}}}}
+{"await":{"status":"working"}}
+{"host":"submit","text":"Now shorten it"}
+{"await":{"queued":1}}
+{"d":"in","json":{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}}
+{"d":"out","match":{"jsonrpc":"2.0","id":4,"method":"session/prompt"},"contains":["Now shorten it"]}
+{"d":"in","json":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-q","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Shortened."}}}}}
+{"d":"in","json":{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}}
+{"expect":{"status":"idle","user":["Write the summary","Now shorten it"],"assistant":["Summary written.","Shortened."],"queued":0,"launches":1}}

@@ -1,0 +1,15 @@
+{"agentkitRecording":1,"provider":"opencode","wire":"acp"}
+// An ACP agent and a host policy that denies the network: the fetch is rejected with the
+// agent's own one-time rejection, and the conversation shows the policy's reason.
+{"host":"send","text":"Check the site"}
+{"d":"launch"}
+{"d":"out","json":{"jsonrpc":"2.0","id":1,"method":"initialize"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}}
+{"d":"out","json":{"jsonrpc":"2.0","id":2,"method":"session/new"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-p"}}}
+{"d":"out","json":{"jsonrpc":"2.0","id":3,"method":"session/prompt"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":"acp-p","toolCall":{"toolCallId":"call-1","title":"Fetch example.com","kind":"fetch","rawInput":{"url":"https://example.com/"}},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"},{"optionId":"no","name":"Reject","kind":"reject_once"}]}}}
+{"d":"out","json":{"jsonrpc":"2.0","id":7,"result":{"outcome":{"outcome":"selected","optionId":"no"}}}}
+{"d":"in","json":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-p","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"I can't reach the site."}}}}}
+{"d":"in","json":{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}}
+{"expect":{"status":"idle","approvals":["The app's permission policy denied this: This app keeps agents offline (example.com)."],"assistant":["I can't reach the site."]}}

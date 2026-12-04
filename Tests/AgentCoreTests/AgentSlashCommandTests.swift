@@ -36,4 +36,14 @@ final class AgentSlashCommandTests: XCTestCase {
         XCTAssertNil(try XCTUnwrap(AgentSlashCommand(text: "/review change")).validationError(provider: .claude,
             commands: descriptors.flatMap(\.names), descriptors: descriptors))
     }
+
+    func testPluginCommandsAreRefusedOnlyWhenTheHostListsThem() throws {
+        let setup = try XCTUnwrap(AgentSlashCommand(text: "/status-plugin:setup"))
+        XCTAssertFalse(AgentSlashCommand.unavailableNames.contains { $0.contains(":") }, "The built-in list names no plugin")
+        XCTAssertNil(setup.validationError(provider: .claude, commands: ["status-plugin:setup"]))
+        XCTAssertNotNil(setup.validationError(provider: .claude, commands: ["status-plugin:setup"], unavailable: ["status-plugin:setup"]))
+        let alias = AgentCommandDescriptor(name: "status-plugin:setup", description: "Set up", aliases: ["hud"])
+        XCTAssertNotNil(try XCTUnwrap(AgentSlashCommand(text: "/hud")).validationError(provider: .claude, commands: alias.names,
+            descriptors: [alias], unavailable: ["status-plugin:setup"]), "An alias can't bypass the host's list")
+    }
 }

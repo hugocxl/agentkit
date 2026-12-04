@@ -1,0 +1,23 @@
+{"agentkitRecording":1,"provider":"codex","wire":"codex-app-server"}
+// Codex offering no refusal at all (review 4 L3). The card still offers a one-time Decline,
+// which answers the request with an error, as a request AgentKit can't show is refused.
+{"host":"send","text":"Check the status"}
+{"d":"launch","argumentsInclude":["app-server"]}
+{"d":"out","json":{"id":1,"method":"initialize"}}
+{"d":"in","json":{"id":1,"result":{}}}
+{"d":"out","json":{"method":"initialized"}}
+{"d":"out","json":{"id":2,"method":"thread/start"}}
+{"d":"in","json":{"id":2,"result":{"thread":{"id":"thread-d"},"model":"gpt-5-codex"}}}
+{"d":"out","json":{"id":3,"method":"config/read"}}
+{"d":"in","json":{"id":3,"result":{"config":{"model":"gpt-5-codex"}}}}
+{"d":"out","json":{"id":4,"method":"model/list"}}
+{"d":"in","json":{"id":4,"result":{"data":[{"id":"gpt-5-codex","model":"gpt-5-codex","isDefault":true}]}}}
+{"d":"out","match":{"id":5,"method":"turn/start"}}
+{"d":"in","json":{"id":5,"result":{"turn":{"id":"turn-1"}}}}
+{"d":"in","json":{"method":"turn/started","params":{"turn":{"id":"turn-1"}}}}
+{"d":"in","json":{"id":"d1","method":"item/commandExecution/requestApproval","params":{"itemId":"cmd-1","turnId":"turn-1","command":"git status","availableDecisions":["accept","acceptForSession"]}}}
+{"await":{"approvalPending":true}}
+{"host":"decideKind","kind":"decline"}
+{"d":"out","match":{"id":"d1","error":{"code":-32000}}}
+{"d":"in","json":{"method":"turn/completed","params":{"turn":{"id":"turn-1","status":"completed","error":null}}}}
+{"expect":{"status":"idle","approvals":["Declined"]}}

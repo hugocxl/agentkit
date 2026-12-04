@@ -1,0 +1,27 @@
+{"agentkitRecording":1,"provider":"claude"}
+// A grant ended while Claude's process lives (review 3 H1). Always Allow for `ls` commands
+// covers the next listing; switching to Ask every time ends it, and the very next `ls`, in
+// the same process, is asked about again, as Claude never held the rule itself.
+{"host":"send","text":"Look around"}
+{"d":"launch"}
+{"d":"out","json":{"type":"control_request","request_id":"1","request":{"subtype":"initialize"}}}
+{"d":"in","json":{"type":"control_response","response":{"subtype":"success","request_id":"1","response":{}}}}
+{"d":"out","json":{"type":"user"}}
+{"d":"in","json":{"type":"system","subtype":"init","session_id":"s-revoke"}}
+{"d":"in","json":{"type":"control_request","request_id":"perm-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls -la"},"tool_use_id":"toolu_1","permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"ls:*"}],"behavior":"allow","destination":"session"}]}}}
+{"await":{"approvalPending":true}}
+{"host":"alwaysAllow"}
+{"d":"out","json":{"type":"control_response","response":{"subtype":"success","request_id":"perm-1","response":{"behavior":"allow"}}},"excludes":["updatedPermissions"]}
+{"d":"in","json":{"type":"control_request","request_id":"perm-2","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls src"},"tool_use_id":"toolu_2"}}}
+{"d":"out","json":{"type":"control_response","response":{"subtype":"success","request_id":"perm-2","response":{"behavior":"allow"}}}}
+{"d":"in","json":{"type":"result","subtype":"success","is_error":false,"result":"Listed."}}
+{"await":{"status":"idle","noticesInclude":["Allowed commands starting with “ls” for the rest of this conversation."]}}
+{"host":"setAccess","mode":"ask"}
+{"host":"send","text":"Again"}
+{"d":"out","json":{"type":"user"}}
+{"d":"in","json":{"type":"control_request","request_id":"perm-3","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls src"},"tool_use_id":"toolu_3"}}}
+{"await":{"approvalPending":true}}
+{"host":"approve","allow":false}
+{"d":"out","json":{"type":"control_response","response":{"subtype":"success","request_id":"perm-3","response":{"behavior":"deny"}}}}
+{"d":"in","json":{"type":"result","subtype":"success","is_error":false,"result":"Stopped."}}
+{"expect":{"status":"idle","approvals":["Approved","Automatically approved","Declined"],"launches":1}}

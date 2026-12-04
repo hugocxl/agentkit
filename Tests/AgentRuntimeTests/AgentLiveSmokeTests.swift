@@ -142,8 +142,10 @@ private final class LiveAgentEvents: @unchecked Sendable {
                 }
             case .textDelta(let id, let text): rows[id, default: ""] += text
             case .providerSession(let id): session = id
-            case .contextUsage, .resolvedModel, .providerMessage, .planMode, .subagents, .subagentSteps, .providerTurn, .activity, .turnUsage: break
+            case .contextUsage, .resolvedModel, .providerMessage, .planMode, .nativePermissionMode, .subagents, .subagentSteps, .providerTurn, .activity, .turnUsage,
+                 .sessionTitle, .approvalGrant: break
             case .failure(let message): error = message
+            case .turnFailed(let failure), .runtimeFailed(let failure): error = failure.message + (failure.detail.map { "\n" + $0 } ?? "")
             case .status(let status):
                 statuses.append(status.rawValue)
                 switch status {

@@ -1,0 +1,18 @@
+{"agentkitRecording":1,"provider":"claude"}
+// Claude retries an overloaded API: the conversation shows each attempt, and clears it once
+// the request gets through.
+{"host":"send","text":"Summarise"}
+{"d":"launch"}
+{"d":"out","json":{"type":"control_request","request_id":"1","request":{"subtype":"initialize"}}}
+{"d":"in","json":{"type":"control_response","response":{"subtype":"success","request_id":"1","response":{}}}}
+{"d":"out","json":{"type":"user"}}
+{"d":"in","json":{"type":"system","subtype":"init","session_id":"s-retry"}}
+{"d":"in","json":{"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":500,"error_status":529,"error":"overloaded"}}
+{"await":{"activity":"retrying","activityAttempt":1}}
+{"d":"in","json":{"type":"system","subtype":"api_retry","attempt":2,"max_retries":10,"retry_delay_ms":1000,"error_status":529,"error":"overloaded"}}
+{"await":{"activity":"retrying","activityAttempt":2}}
+{"d":"in","json":{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_a","content":[]}},"parent_tool_use_id":null}}
+{"await":{"activity":null}}
+{"d":"in","json":{"type":"assistant","message":{"id":"msg_a","content":[{"type":"text","text":"Summary."}]},"parent_tool_use_id":null}}
+{"d":"in","json":{"type":"result","subtype":"success","is_error":false,"result":"Summary."}}
+{"expect":{"status":"idle","assistant":["Summary."],"activity":null,"failures":[]}}

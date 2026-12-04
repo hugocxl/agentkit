@@ -1,0 +1,24 @@
+{"agentkitRecording":1,"provider":"opencode","wire":"acp"}
+// ACP: the agent answers a prompt with an overloaded error before it wrote or ran anything,
+// so AgentKit sends the same prompt again after a pause, showing the retry, and the turn
+// succeeds without a failure. A second turn whose errors outlast the retries fails.
+{"host":"send","text":"Plan the release"}
+{"d":"launch"}
+{"d":"out","json":{"jsonrpc":"2.0","id":1,"method":"initialize"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}}
+{"d":"out","json":{"jsonrpc":"2.0","id":2,"method":"session/new"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-r"}}}
+{"d":"out","json":{"jsonrpc":"2.0","id":3,"method":"session/prompt"},"contains":["Plan the release"]}
+{"d":"in","json":{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"Internal error","data":{"message":"529 Overloaded"}}}}
+{"d":"out","json":{"jsonrpc":"2.0","id":4,"method":"session/prompt"},"contains":["Plan the release"]}
+{"d":"in","json":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-r","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Release plan ready."}}}}}
+{"d":"in","json":{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}}
+{"await":{"status":"idle","assistant":["Release plan ready."],"failures":[],"activity":null}}
+{"host":"send","text":"And the changelog"}
+{"d":"out","json":{"jsonrpc":"2.0","id":5,"method":"session/prompt"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"Internal error","data":{"message":"fetch failed: ECONNRESET"}}}}
+{"d":"out","json":{"jsonrpc":"2.0","id":6,"method":"session/prompt"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":6,"error":{"code":-32603,"message":"Internal error","data":{"message":"fetch failed: ECONNRESET"}}}}
+{"d":"out","json":{"jsonrpc":"2.0","id":7,"method":"session/prompt"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":7,"error":{"code":-32603,"message":"Internal error","data":{"message":"fetch failed: ECONNRESET"}}}}
+{"expect":{"status":"idle","user":["Plan the release","And the changelog"],"assistant":["Release plan ready."],"failures":["network"],"activity":null,"launches":1}}

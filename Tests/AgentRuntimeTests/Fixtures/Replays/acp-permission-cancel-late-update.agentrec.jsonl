@@ -1,0 +1,29 @@
+{"agentkitRecording":1,"provider":"opencode","wire":"acp"}
+// ACP: the person allows a command, then stops the turn while it runs. The agent answers the
+// prompt `cancelled`, then reports the aborted tool failed: that trailing update belongs to
+// the stopped turn and must not start one the agent “continued on its own”.
+{"host":"send","text":"Build it"}
+{"d":"launch"}
+{"d":"out","json":{"jsonrpc":"2.0","id":1,"method":"initialize"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}}
+{"d":"out","json":{"jsonrpc":"2.0","id":2,"method":"session/new"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-session-1"}}}
+{"d":"out","json":{"jsonrpc":"2.0","id":3,"method":"session/prompt"}}
+{"d":"in","json":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-session-1","update":{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"swift build","kind":"execute","status":"pending","rawInput":{"command":"swift build"}}}}}
+{"d":"in","json":{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"acp-session-1","toolCall":{"toolCallId":"call-1","title":"swift build","kind":"execute","rawInput":{"command":"swift build"}},"options":[{"optionId":"once","name":"Allow once","kind":"allow_once"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]}}}
+{"await":{"status":"waiting","approvalPending":true}}
+{"host":"approve","allow":true}
+{"d":"out","json":{"jsonrpc":"2.0","id":"perm-1","result":{"outcome":{"outcome":"selected","optionId":"once"}}}}
+{"d":"in","json":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-session-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"in_progress"}}}}
+{"await":{"status":"working","approvalPending":false}}
+{"host":"interrupt"}
+{"d":"out","json":{"jsonrpc":"2.0","method":"session/cancel"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}}
+{"d":"in","json":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-session-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"failed","content":[{"type":"content","content":{"type":"text","text":"Interrupted"}}]}}}}
+{"await":{"status":"idle"}}
+// A new prompt afterwards runs normally on the same process.
+{"host":"send","text":"Just say done"}
+{"d":"out","json":{"jsonrpc":"2.0","id":4,"method":"session/prompt"}}
+{"d":"in","json":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-session-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}}}}
+{"d":"in","json":{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}}
+{"expect":{"status":"idle","user":["Build it","Just say done"],"assistant":["Done."],"approvals":["Approved"],"toolsComplete":true,"launches":1,"providerSession":"acp-session-1"}}

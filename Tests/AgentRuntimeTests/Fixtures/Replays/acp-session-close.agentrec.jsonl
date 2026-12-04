@@ -1,0 +1,17 @@
+{"agentkitRecording":1,"provider":"opencode","wire":"acp"}
+// ACP: an agent that advertises `session/close` is told to close the session when the
+// conversation closes, then its process stops, whether it answers or not.
+{"host":"send","text":"Hi"}
+{"d":"launch"}
+{"d":"out","json":{"jsonrpc":"2.0","id":1,"method":"initialize"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{}}}}}}
+{"d":"out","json":{"jsonrpc":"2.0","id":2,"method":"session/new"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-c"}}}
+{"d":"out","json":{"jsonrpc":"2.0","id":3,"method":"session/prompt"}}
+{"d":"in","json":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello."}}}}}
+{"d":"in","json":{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}}
+{"await":{"status":"idle","assistant":["Hello."]}}
+{"host":"close"}
+{"d":"out","match":{"jsonrpc":"2.0","id":4,"method":"session/close","params":{"sessionId":"acp-c"}}}
+{"d":"eof"}
+{"expect":{"status":"closed"}}

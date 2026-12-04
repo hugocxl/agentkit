@@ -1,0 +1,26 @@
+{"agentkitRecording":1,"provider":"claude"}
+// Stop while an allowed command runs: AgentKit asks Claude to interrupt, Claude ends the
+// turn with its error result, which is the stop, not a failure. The stream frames Claude
+// still flushes after that result belong to the stopped turn and start nothing.
+{"host":"send","text":"Run the tests"}
+{"d":"launch"}
+{"d":"out","json":{"type":"control_request","request_id":"1","request":{"subtype":"initialize"}}}
+{"d":"in","json":{"type":"control_response","response":{"subtype":"success","request_id":"1","response":{}}}}
+{"d":"out","json":{"type":"user"}}
+{"d":"in","json":{"type":"system","subtype":"init","session_id":"s-stop"}}
+{"d":"in","json":{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_a","content":[]}},"parent_tool_use_id":null}}
+{"d":"in","json":{"type":"assistant","message":{"id":"msg_a","content":[{"type":"tool_use","id":"toolu_test","name":"Bash","input":{"command":"swift test"}}]},"parent_tool_use_id":null}}
+{"d":"in","json":{"type":"control_request","request_id":"perm-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"swift test"},"tool_use_id":"toolu_test"}}}
+{"await":{"approvalPending":true}}
+{"host":"approve","allow":true}
+{"d":"out","json":{"type":"control_response","response":{"subtype":"success","request_id":"perm-1","response":{"behavior":"allow"}}}}
+{"await":{"status":"working","approvalPending":false}}
+{"host":"interrupt"}
+{"d":"out","json":{"type":"control_request","request_id":"2","request":{"subtype":"interrupt"}}}
+{"d":"in","json":{"type":"control_response","response":{"subtype":"success","request_id":"2","response":{}}}}
+{"d":"in","json":{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_test","content":"[Request interrupted by user for tool use]","is_error":true}]},"parent_tool_use_id":null}}
+{"d":"in","json":{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["Request was aborted."]}}
+{"d":"in","json":{"type":"stream_event","event":{"type":"content_block_stop","index":0},"parent_tool_use_id":null}}
+{"d":"in","json":{"type":"stream_event","event":{"type":"message_stop"},"parent_tool_use_id":null}}
+{"d":"in","json":{"type":"system","subtype":"session_state_changed","state":"idle"}}
+{"expect":{"status":"idle","user":["Run the tests"],"approvals":["Approved"],"toolsComplete":true,"failures":[]}}

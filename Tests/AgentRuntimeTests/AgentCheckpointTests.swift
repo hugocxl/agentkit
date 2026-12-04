@@ -190,24 +190,24 @@ final class AgentCheckpointTests: XCTestCase {
         let repo = try GitTestRepo(commit: true)
         let git = try Self.git(#"for a in "$@"; do [ "$a" = --git-common-dir ] && exit 1; done"#, in: try folder())
         XCTAssertThrowsError(try AgentCheckpointStore(git: git).capture(directory: repo.path))
-        XCTAssertEqual(try repo.run("for-each-ref", "refs/tab/checkpoints/").trimmingCharacters(in: .whitespacesAndNewlines), "")
+        XCTAssertEqual(try repo.run("for-each-ref", "refs/agentkit/checkpoints/").trimmingCharacters(in: .whitespacesAndNewlines), "")
     }
 
     /// A pin Git made before failing, as when its hook outlasted the time allowed, counts;
     /// one it may have made is removed; one it didn't make leaves nothing behind.
     func testACaptureWhosePinFailedLeavesNoRefItDoesNotTrack() throws {
         let repo = try GitTestRepo(commit: true)
-        func refs() throws -> String { try repo.run("for-each-ref", "refs/tab/checkpoints/").trimmingCharacters(in: .whitespacesAndNewlines) }
-        let madeThenFailed = AgentCheckpointStore(git: try Self.git(#"case "$*" in *"update-ref refs/tab"*) /usr/bin/git "$@"; echo "error: timed out" >&2; exit 1 ;; esac"#, in: try folder()))
+        func refs() throws -> String { try repo.run("for-each-ref", "refs/agentkit/checkpoints/").trimmingCharacters(in: .whitespacesAndNewlines) }
+        let madeThenFailed = AgentCheckpointStore(git: try Self.git(#"case "$*" in *"update-ref refs/agentkit"*) /usr/bin/git "$@"; echo "error: timed out" >&2; exit 1 ;; esac"#, in: try folder()))
         let kept = try madeThenFailed.capture(directory: repo.path)
         XCTAssertNoThrow(try repo.run("rev-parse", "--verify", kept.reference), "The ref Git made is the snapshot's")
         try AgentCheckpointStore().remove(kept)
 
-        let neverMade = AgentCheckpointStore(git: try Self.git(#"case "$*" in *"update-ref refs/tab"*) echo "error: timed out" >&2; exit 1 ;; esac"#, in: try folder()))
+        let neverMade = AgentCheckpointStore(git: try Self.git(#"case "$*" in *"update-ref refs/agentkit"*) echo "error: timed out" >&2; exit 1 ;; esac"#, in: try folder()))
         XCTAssertThrowsError(try neverMade.capture(directory: repo.path))
         XCTAssertEqual(try refs(), "")
 
-        let unclear = AgentCheckpointStore(git: try Self.git(#"case "$*" in *"update-ref refs/tab"*) /usr/bin/git "$@"; exit 1 ;; *--exists*) exit 1 ;; esac"#, in: try folder()))
+        let unclear = AgentCheckpointStore(git: try Self.git(#"case "$*" in *"update-ref refs/agentkit"*) /usr/bin/git "$@"; exit 1 ;; *--exists*) exit 1 ;; esac"#, in: try folder()))
         XCTAssertThrowsError(try unclear.capture(directory: repo.path))
         XCTAssertEqual(try refs(), "", "A ref that may be there is removed")
     }
@@ -218,7 +218,7 @@ final class AgentCheckpointTests: XCTestCase {
     /// be kept track of.
     func testACaptureWhosePinCantBeSettledIsNeverACheckpoint() throws {
         let repo = try GitTestRepo(commit: true)
-        func refs() throws -> String { try repo.run("for-each-ref", "refs/tab/checkpoints/").trimmingCharacters(in: .whitespacesAndNewlines) }
+        func refs() throws -> String { try repo.run("for-each-ref", "refs/agentkit/checkpoints/").trimmingCharacters(in: .whitespacesAndNewlines) }
         let tools = try folder(), lookups = tools.appendingPathComponent("lookups")
         // A Git before 2.43 whose ref changes go through unreported, and whose first lookup goes unanswered.
         let unreported = AgentCheckpointStore(git: try Self.git("""
@@ -342,7 +342,7 @@ final class AgentCheckpointTests: XCTestCase {
         let repo = try GitTestRepo(commit: true)
         let store = AgentCheckpointStore()
         let git = URL(fileURLWithPath: repo.path).appendingPathComponent(".git")
-        for folder in [git.appendingPathComponent("refs/tab/checkpoints"), git.appendingPathComponent("refs/tab"), git] {
+        for folder in [git.appendingPathComponent("refs/agentkit/checkpoints"), git.appendingPathComponent("refs/agentkit"), git] {
             let snapshot = try store.capture(directory: repo.path)
             try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: folder.path)
             defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
@@ -402,7 +402,7 @@ final class AgentCheckpointTests: XCTestCase {
         let first = try store.capture(directory: repo.path)
         defer { try? store.remove(first) }
         let gitDirectory = try repo.run("rev-parse", "--absolute-git-dir").trimmingCharacters(in: .whitespacesAndNewlines)
-        let cache = URL(fileURLWithPath: gitDirectory).appendingPathComponent("tab-checkpoint-index-" + AgentCheckpointStore.folderKey(repo.path))
+        let cache = URL(fileURLWithPath: gitDirectory).appendingPathComponent("agentkit-checkpoint-index-" + AgentCheckpointStore.folderKey(repo.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: cache.path))
         try repo.write("edited.txt", "two\n")
         try repo.write("new.txt", "new\n")
@@ -416,5 +416,35 @@ final class AgentCheckpointTests: XCTestCase {
         XCTAssertEqual(Set(try store.files(from: first, to: second).map(\.path)), ["edited.txt", "new.txt"])
         XCTAssertEqual(try store.files(from: second, to: third).map(\.path), ["kept.txt"])
         XCTAssertEqual(try repo.run("show", ":kept.txt"), "kept\n", "The user's index is untouched")
+    }
+
+    /// Checkpoints an earlier build pinned under `refs/tab/checkpoints/`, with its index cache
+    /// under its old name, still restore and are still removed; new ones use neutral names.
+    func testCheckpointsUnderTheOldNamesStillRestoreAndAreRemoved() throws {
+        let repo = try GitTestRepo(commit: false)
+        try repo.write("file.txt", "before\n")
+        try repo.commit("initial")
+        let store = AgentCheckpointStore()
+        let current = try store.capture(directory: repo.path)
+        XCTAssertTrue(current.reference.hasPrefix("refs/agentkit/checkpoints/"))
+        try store.remove(current)
+        // The repository as the earlier build left it: its ref, and its index cache.
+        let gitDirectory = try repo.run("rev-parse", "--absolute-git-dir").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cache = URL(fileURLWithPath: gitDirectory).appendingPathComponent("agentkit-checkpoint-index-" + AgentCheckpointStore.folderKey(repo.path))
+        let legacyCache = URL(fileURLWithPath: gitDirectory).appendingPathComponent("tab-checkpoint-index-" + AgentCheckpointStore.folderKey(repo.path))
+        try FileManager.default.moveItem(at: cache, to: legacyCache)
+        let legacy = AgentCheckpointStore.Snapshot(tree: current.tree, reference: "refs/tab/checkpoints/" + UUID().uuidString.lowercased(),
+                                                   directory: current.directory, repository: current.repository)
+        try repo.run("update-ref", legacy.reference, legacy.tree)
+
+        try repo.write("file.txt", "after\n")
+        try store.restore(legacy, paths: ["file.txt"])
+        XCTAssertEqual(try String(contentsOfFile: (repo.path as NSString).appendingPathComponent("file.txt"), encoding: .utf8), "before\n")
+        let next = try store.capture(directory: repo.path)
+        defer { try? store.remove(next) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cache.path), "The old cache is taken over")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyCache.path))
+        try store.remove(legacy)
+        XCTAssertEqual(try repo.run("for-each-ref", "refs/tab/").trimmingCharacters(in: .whitespacesAndNewlines), "", "The old ref is removed")
     }
 }

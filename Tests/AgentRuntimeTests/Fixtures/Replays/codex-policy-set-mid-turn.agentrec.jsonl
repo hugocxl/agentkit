@@ -1,0 +1,36 @@
+{"agentkitRecording":1,"provider":"codex","wire":"codex-app-server"}
+// The host sets its permission policy while a Codex turn in Full access runs. Codex fixed
+// "never" as that turn started, so it can't ask about the rest of it: the conversation says
+// so, and the next turn asks again for the policy to decide.
+{"host":"setAccess","mode":"fullAccess"}
+{"await":{"status":"idle"}}
+{"host":"send","text":"List the files"}
+{"d":"launch"}
+{"d":"out","json":{"id":1,"method":"initialize"}}
+{"d":"in","json":{"id":1,"result":{}}}
+{"d":"out","json":{"method":"initialized"}}
+{"d":"out","match":{"id":2,"method":"thread/start","params":{"approvalPolicy":"never"}}}
+{"d":"in","json":{"id":2,"result":{"thread":{"id":"thread-mid"}}}}
+{"d":"out","json":{"id":3,"method":"config/read"}}
+{"d":"in","json":{"id":3,"result":{"config":{"model":"gpt-5-codex"}}}}
+{"d":"out","json":{"id":4,"method":"model/list"}}
+{"d":"in","json":{"id":4,"result":{"data":[{"id":"gpt-5-codex","model":"gpt-5-codex","isDefault":true}]}}}
+{"d":"out","match":{"id":5,"method":"turn/start","params":{"approvalPolicy":"never"}}}
+{"d":"in","json":{"id":5,"result":{"turn":{"id":"turn-1"}}}}
+{"d":"in","json":{"method":"turn/started","params":{"turn":{"id":"turn-1"}}}}
+{"await":{"status":"working"}}
+{"host":"policy","name":"offline"}
+{"await":{"noticesInclude":["applies from your next message"]}}
+{"d":"in","json":{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg-1","text":"Two files."}}}}
+{"d":"in","json":{"method":"turn/completed","params":{"turn":{"id":"turn-1","status":"completed","error":null}}}}
+{"await":{"status":"idle","assistant":["Two files."]}}
+{"host":"send","text":"Install the dependencies"}
+{"d":"out","json":{"id":6,"method":"config/read"}}
+{"d":"in","json":{"id":6,"result":{"config":{"model":"gpt-5-codex"}}}}
+{"d":"out","json":{"id":7,"method":"model/list"}}
+{"d":"in","json":{"id":7,"result":{"data":[{"id":"gpt-5-codex","model":"gpt-5-codex","isDefault":true}]}}}
+{"d":"out","match":{"id":8,"method":"turn/start","params":{"approvalPolicy":"untrusted"}}}
+{"d":"in","json":{"id":8,"result":{"turn":{"id":"turn-2"}}}}
+{"d":"in","json":{"method":"turn/started","params":{"turn":{"id":"turn-2"}}}}
+{"d":"in","json":{"method":"turn/completed","params":{"turn":{"id":"turn-2","status":"completed","error":null}}}}
+{"expect":{"status":"idle","assistant":["Two files."],"noticesInclude":["Codex started this response without asking"]}}

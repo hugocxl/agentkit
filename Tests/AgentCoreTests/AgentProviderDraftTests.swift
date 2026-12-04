@@ -47,7 +47,7 @@ final class AgentProviderDraftTests: XCTestCase {
         let settings = AgentProviderSettings(providers: [.builtIn(.claude)])
         var work = AgentProviderDraft(kind: .claude, settings: settings)
         XCTAssertEqual(work.accentColor, AgentProviderConfig.accentColors.first, "another account starts with a color of its own")
-        XCTAssertEqual(work.identityError(settings), "Enter a label, such as Work or Personal, to tell it apart from “Claude Code”.")
+        XCTAssertEqual(work.identityError(settings), "Enter a name, such as Work or Personal, to tell it apart from “Claude Code”.")
         work.setLabel("claude code", settings: settings)
         XCTAssertEqual(work.identityError(settings), "Another Claude Code provider is called “claude code”.")
         work.setLabel("Work", settings: settings)
@@ -155,5 +155,33 @@ final class AgentProviderDraftTests: XCTestCase {
         FileManager.default.createFile(atPath: claude.path, contents: Data(), attributes: [.posixPermissions: 0o755])
         let found = AgentProviderDraft.detectInstallations(kinds: [.claude, .codex], environment: ["PATH": folder.path, "HOME": folder.path])
         XCTAssertEqual(found[.claude], claude.path, "a CLI on PATH is found before the usual install folders")
+    }
+
+    /// Settings reorder providers and save the same keys; a file an older build wrote loads unchanged.
+    func testAProvidersFileFromAnOlderBuildLoadsAndSavesItsOwnKeys() throws {
+        let saved = #"""
+        {"healthCheckInterval":900,"revision":2,"providers":[
+          {"id":"claude-work","kind":"claude","name":"Work","home":"~/.claude-work","environment":[{"name":"ANTHROPIC_API_KEY","value":"sk"}]},
+          {"id":"qwen","kind":"acp","executable":"qwen","arguments":["--acp"],"enabled":false}
+        ]}
+        """#
+        var settings = try JSONDecoder().decode(AgentProviderSettings.self, from: Data(saved.utf8))
+        XCTAssertEqual(settings.providers.map(\.id), ["claude-work", "qwen"])
+        XCTAssertEqual(settings.healthCheckInterval, 900)
+        XCTAssertEqual(settings.providers[0].environment, [AgentProviderVariable(name: "ANTHROPIC_API_KEY", value: "sk")])
+        XCTAssertFalse(settings.providers[1].enabled)
+        XCTAssertEqual(AgentProviderSummary.presentation(settings.providers[1], health: nil).title, "Off")
+        settings.providers.swapAt(0, 1)
+        let written = try JSONSerialization.jsonObject(with: JSONEncoder().encode(settings)) as? [String: Any]
+        XCTAssertEqual(Set(written?.keys.map { $0 } ?? []), ["providers", "healthCheckInterval", "revision"])
+        let again = try JSONDecoder().decode(AgentProviderSettings.self, from: JSONEncoder().encode(settings))
+        XCTAssertEqual(again.providers.map(\.id), ["qwen", "claude-work"], "the order the person chose is what is saved")
+    }
+
+    func testHowAProviderRunsInALine() {
+        XCTAssertEqual(AgentProviderSummary.runsWith(.builtIn(.claude)), "Runs `claude` from PATH with ~/.claude.")
+        XCTAssertEqual(AgentProviderSummary.runsWith(AgentProviderConfig(id: "qwen", kind: .acp, executable: "/opt/bin/qwen", arguments: ["--acp"])),
+                       "Runs `/opt/bin/qwen`, plus `--acp`.")
+        XCTAssertEqual(AgentProviderSummary.runsWith(AgentProviderConfig(id: "acp", kind: .acp)), "No command set.")
     }
 }

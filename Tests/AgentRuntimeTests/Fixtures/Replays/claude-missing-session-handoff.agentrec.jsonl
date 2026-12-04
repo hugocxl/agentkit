@@ -1,0 +1,28 @@
+{"agentkitRecording":1,"provider":"claude"}
+// A session Claude no longer has: the resume fails with “No conversation found”, and the
+// conversation carries on in a new session that reads the transcript so far, sending the
+// message that found the session missing again, once.
+{"host":"send","text":"Remember the word apricot"}
+{"d":"launch"}
+{"d":"out","json":{"type":"control_request","request_id":"1","request":{"subtype":"initialize"}}}
+{"d":"in","json":{"type":"control_response","response":{"subtype":"success","request_id":"1","response":{}}}}
+{"d":"out","json":{"type":"user"}}
+{"d":"in","json":{"type":"system","subtype":"init","session_id":"s-gone"}}
+{"d":"in","json":{"type":"assistant","message":{"id":"msg_a","content":[{"type":"text","text":"Noted: apricot."}]},"parent_tool_use_id":null}}
+{"d":"in","json":{"type":"result","subtype":"success","is_error":false,"result":"Noted: apricot."}}
+{"await":{"status":"idle","assistant":["Noted: apricot."]}}
+// The CLI quits between turns, as after an update.
+{"d":"exit","code":0}
+{"await":{"status":"failed","noticesInclude":["stopped unexpectedly"]}}
+{"host":"send","text":"What was the word?"}
+{"d":"launch","argumentsInclude":["--resume","s-gone"]}
+{"d":"err","text":"No conversation found with session ID: s-gone\n"}
+{"d":"exit","code":1}
+{"d":"launch"}
+{"d":"out","json":{"type":"control_request","request_id":"1","request":{"subtype":"initialize"}}}
+{"d":"in","json":{"type":"control_response","response":{"subtype":"success","request_id":"1","response":{}}}}
+{"d":"out","match":{"type":"user"},"contains":["Remember the word apricot","Noted: apricot.","What was the word?"]}
+{"d":"in","json":{"type":"system","subtype":"init","session_id":"s-new"}}
+{"d":"in","json":{"type":"assistant","message":{"id":"msg_b","content":[{"type":"text","text":"It was apricot."}]},"parent_tool_use_id":null}}
+{"d":"in","json":{"type":"result","subtype":"success","is_error":false,"result":"It was apricot."}}
+{"expect":{"status":"idle","user":["Remember the word apricot","What was the word?"],"assistant":["Noted: apricot.","It was apricot."],"noticesInclude":["couldn't reopen its earlier session"],"providerSession":"s-new","launches":3}}

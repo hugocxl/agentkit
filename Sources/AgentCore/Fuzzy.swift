@@ -15,9 +15,12 @@ import Foundation
 public enum Fuzzy {
     /// A candidate that contains every query character in order.
     public struct Match: Equatable, Sendable {
+        /// How good the match is; higher ranks first.
         public var score: Int
+        /// The matched characters' UTF-16 ranges, for highlighting.
         public var ranges: [Range<Int>]
 
+        /// A match with `score`, highlighting `ranges`.
         public init(score: Int = 0, ranges: [Range<Int>] = []) {
             self.score = score
             self.ranges = ranges
@@ -26,8 +29,11 @@ public enum Fuzzy {
 
     /// A candidate kept by `rank`, with its score and matched ranges.
     public struct Ranked<Item> {
+        /// The candidate.
         public var item: Item
+        /// Its match's score; higher ranks first.
         public var score: Int
+        /// Its matched characters' UTF-16 ranges.
         public var ranges: [Range<Int>]
     }
 

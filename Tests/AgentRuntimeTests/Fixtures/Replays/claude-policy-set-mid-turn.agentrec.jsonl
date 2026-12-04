@@ -1,0 +1,20 @@
+{"agentkitRecording":1,"provider":"claude"}
+// The host sets its permission policy while Claude runs a turn in Accept edits. Claude takes
+// a new permission mode mid-turn, so it is moved back to its default at once and its next
+// edit is asked about, for the policy to decide.
+{"host":"nativeMode","mode":"acceptEdits"}
+{"host":"send","text":"Tidy the README"}
+{"d":"launch","argumentsInclude":["--permission-mode","default"]}
+{"d":"out","json":{"type":"control_request","request_id":"1","request":{"subtype":"initialize"}}}
+{"d":"in","json":{"type":"control_response","response":{"subtype":"success","request_id":"1","response":{}}}}
+{"d":"out","match":{"type":"control_request","request_id":"2","request":{"subtype":"set_permission_mode","mode":"acceptEdits"}}}
+{"d":"in","json":{"type":"control_response","response":{"subtype":"success","request_id":"2","response":{}}}}
+{"d":"out","json":{"type":"user"}}
+{"d":"in","json":{"type":"system","subtype":"init","session_id":"s-mid"}}
+{"await":{"status":"working"}}
+{"host":"policy","name":"offline"}
+{"d":"out","match":{"type":"control_request","request_id":"3","request":{"subtype":"set_permission_mode","mode":"default"}}}
+{"d":"in","json":{"type":"control_response","response":{"subtype":"success","request_id":"3","response":{}}}}
+{"d":"in","json":{"type":"assistant","message":{"id":"msg_a","content":[{"type":"text","text":"Tidied."}]},"parent_tool_use_id":null}}
+{"d":"in","json":{"type":"result","subtype":"success","is_error":false,"result":"Tidied."}}
+{"expect":{"status":"idle","assistant":["Tidied."],"failures":[]}}

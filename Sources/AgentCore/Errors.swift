@@ -19,12 +19,14 @@ public enum ErrorCode: OpenEnum, Error {
     case unsupported
     case unknown(String)
 
+    /// Every case this build knows; others decode as `unknown`.
     public static let knownCases: [ErrorCode] = [
         .unknownProject, .catalogChanged, .unknownSession, .unknownChannel, .badSize, .badPath,
         .spawnFailed, .badRequest, .savedContentUnavailable, .staleHistoryCursor, .historyUnavailable,
         .persistenceFailed, .unauthorized, .unsupported,
     ]
 
+    /// The code's wire string.
     public var rawValue: String {
         switch self {
         case .unknownProject: "unknownProject"
@@ -48,9 +50,12 @@ public enum ErrorCode: OpenEnum, Error {
 
 /// A failed request's reply.
 public struct ErrorReply: Hashable, Codable, Sendable, Error {
+    /// Why it failed, for code to act on.
     public var code: ErrorCode
+    /// Why it failed, for the person.
     public var message: String
 
+    /// A reply that failed with `code`, explained by `message`.
     public init(code: ErrorCode, message: String) {
         self.code = code
         self.message = message
@@ -58,5 +63,6 @@ public struct ErrorReply: Hashable, Codable, Sendable, Error {
 }
 
 extension ErrorReply: LocalizedError {
+    /// The message, for the person.
     public var errorDescription: String? { message }
 }

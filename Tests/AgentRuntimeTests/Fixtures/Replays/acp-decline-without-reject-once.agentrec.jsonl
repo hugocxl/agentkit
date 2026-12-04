@@ -1,0 +1,16 @@
+{"agentkitRecording":1,"provider":"opencode","wire":"acp"}
+// An ACP agent that offers no one-time rejection, only “always reject” (review 4 L3). The card
+// still offers a one-time Decline, which answers `cancelled`, refusing this call only.
+{"host":"send","text":"Check the status"}
+{"d":"launch"}
+{"d":"out","json":{"jsonrpc":"2.0","id":1,"method":"initialize"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}}
+{"d":"out","json":{"jsonrpc":"2.0","id":2,"method":"session/new"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-decline"}}}
+{"d":"out","json":{"jsonrpc":"2.0","id":3,"method":"session/prompt"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":"acp-decline","toolCall":{"toolCallId":"call-1","title":"git status","kind":"execute","rawInput":{"command":"git status"}},"options":[{"optionId":"once","name":"Allow","kind":"allow_once"},{"optionId":"always","name":"Always allow","kind":"allow_always"},{"optionId":"never","name":"Always reject","kind":"reject_always"}]}}}
+{"await":{"approvalPending":true,"status":"waiting"}}
+{"host":"decideKind","kind":"decline"}
+{"d":"out","json":{"jsonrpc":"2.0","id":7,"result":{"outcome":{"outcome":"cancelled"}}}}
+{"d":"in","json":{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}}
+{"expect":{"status":"idle","approvals":["Declined"]}}

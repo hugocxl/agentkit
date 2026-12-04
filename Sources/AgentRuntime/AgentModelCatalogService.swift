@@ -6,7 +6,8 @@ import Foundation
 actor AgentModelCatalogService {
     private let home: URL
     private let executables: [AgentChatProvider: URL]
-    private let environment: [String: String]
+    /// The providers' environment, read at each use: the login shell's variables may arrive after this opens.
+    private let environment: @Sendable () -> [String: String]
     private let projectDirectory: @Sendable (ProjectId) throws -> URL
     private let launch: AgentProcess.Launch?
     private let timeout: TimeInterval
@@ -29,7 +30,7 @@ actor AgentModelCatalogService {
     private var cached: [Key: (Date, AgentModelCatalogReply)] = [:]
     private var pending: [Key: Refresh] = [:]
 
-    init(home: URL, executables: [AgentChatProvider: URL] = [:], environment: [String: String] = AgentProcess.environment(),
+    init(home: URL, executables: [AgentChatProvider: URL] = [:], environment: @escaping @Sendable @autoclosure () -> [String: String] = AgentProcess.environment(),
          launch: AgentProcess.Launch? = nil, timeout: TimeInterval = AgentModelCatalogService.defaultTimeout,
          cacheDirectory: URL? = nil,
          now: @escaping @Sendable () -> Date = { Date() }, processes: AgentProcessTracker = AgentProcessTracker(),
@@ -72,12 +73,14 @@ actor AgentModelCatalogService {
         let directory = try projectDirectory(request.project)
         let provider = request.provider
         let key = Key(project: request.project, provider: config.id)
-        let environment = AgentProviderLaunch.environment(config, base: self.environment)
         if !request.forceRefresh, let cached = cached[key], now().timeIntervalSince(cached.0) < Self.freshness(cached.1) { return cached.1 }
         if let pending = pending[key] {
             if !request.forceRefresh, let cached = cached[key], !cached.1.models.isEmpty { return cached.1 }
             return await completeRefresh(pending, key: key)
         }
+        let environment = AgentProviderLaunch.environment(config, base: await Self.current(self.environment))
+        // Another request may have started the same discovery while this read the environment.
+        if let pending = pending[key] { return await completeRefresh(pending, key: key) }
         // Even an older CLI cache is more useful than blocking the menu on a stuck executable.
         let memory = cached[key]?.1
         let disk = memory.flatMap { $0.models.isEmpty ? nil : $0 }
@@ -92,9 +95,7 @@ actor AgentModelCatalogService {
             if !request.forceRefresh, memory == nil, provider == .codex, disk.source == "cache", let modified,
                Date().timeIntervalSince(modified) < 300 { return disk }
         }
-        var launchEnvironment = environment
-        if provider == .claude { launchEnvironment.removeValue(forKey: "CLAUDECODE") }
-        launchEnvironment.removeValue(forKey: "TAB_SESSION_ID")
+        let launchEnvironment = AgentLaunchEnvironment.withoutSessionMarkers(environment)
         let override = launch
         let executable = executables[provider]
         let timeout = timeout
@@ -138,6 +139,14 @@ actor AgentModelCatalogService {
             return disk
         }
         return await completeRefresh(refresh, key: key)
+    }
+
+    /// `environment()` read on a dispatch worker: the first read may wait for the login shell,
+    /// which must hold up neither this actor nor one of Swift's cooperative threads.
+    static func current(_ environment: @escaping @Sendable () -> [String: String]) async -> [String: String] {
+        await withCheckedContinuation { result in
+            DispatchQueue.global(qos: .userInitiated).async { result.resume(returning: environment()) }
+        }
     }
 
     private func completeRefresh(_ refresh: Refresh, key: Key) async -> AgentModelCatalogReply {
@@ -305,7 +314,7 @@ actor AgentModelCatalogService {
 
 /// One bounded, short-lived provider handshake. All mutable state lives on its queue.
 private final class AgentModelCatalogDiscovery: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "tab.agent-model-catalog")
+    private let queue = DispatchQueue(label: "agentkit.agent-model-catalog")
     private var process: AgentProcess?
     private var continuation: CheckedContinuation<AgentModelCatalogReply, Never>?
     private var requestID = 1
@@ -426,9 +435,9 @@ private final class AcpModelDiscovery: @unchecked Sendable {
                     }, onExit: { _, _ in
                         discovery.queue.async { discovery.finish() }
                     })
-                    try discovery.write(1, "initialize", ["protocolVersion": 1,
-                        "clientCapabilities": ["fs": ["readTextFile": false, "writeTextFile": false], "terminal": false],
-                        "clientInfo": ["name": "agentkit", "title": "AgentKit", "version": AgentKitVersion.current]])
+                    // The same advertisement as a conversation's, so the agent offers the
+                    // models it would there.
+                    try discovery.write(1, "initialize", AcpAgentRuntime.initializeParams())
                 } catch { discovery.finish() }
             }
         }

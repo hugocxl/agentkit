@@ -1,0 +1,48 @@
+{"agentkitRecording":1,"provider":"codex","wire":"codex-app-server"}
+// Codex: a command approval the person allows, under Codex's numeric request id 0; then a
+// turn Codex ends failed, which leaves its process up; then a turn that succeeds on it.
+// Each turn reads Codex's defaults first, so it sends them explicitly.
+{"host":"send","text":"Where am I?"}
+{"d":"launch","argumentsInclude":["app-server"]}
+{"d":"out","json":{"id":1,"method":"initialize"}}
+{"d":"in","json":{"id":1,"result":{}}}
+{"d":"out","json":{"method":"initialized"}}
+{"d":"out","json":{"id":2,"method":"thread/start"}}
+{"d":"in","json":{"id":2,"result":{"thread":{"id":"thread-1"},"model":"gpt-5-codex"}}}
+{"d":"out","json":{"id":3,"method":"config/read"}}
+{"d":"in","json":{"id":3,"result":{"config":{"model":"gpt-5-codex"}}}}
+{"d":"out","json":{"id":4,"method":"model/list"}}
+{"d":"in","json":{"id":4,"result":{"data":[{"id":"gpt-5-codex","model":"gpt-5-codex","isDefault":true,"defaultReasoningEffort":"medium"}]}}}
+{"d":"out","match":{"id":5,"method":"turn/start","params":{"threadId":"thread-1","model":"gpt-5-codex","approvalPolicy":"on-request"}}}
+{"d":"in","json":{"id":5,"result":{"turn":{"id":"turn-1"}}}}
+{"d":"in","json":{"method":"turn/started","params":{"turn":{"id":"turn-1"}}}}
+{"d":"in","json":{"method":"item/started","params":{"item":{"type":"commandExecution","id":"cmd-1","command":"pwd","status":"inProgress"}}}}
+{"d":"in","json":{"id":0,"method":"item/commandExecution/requestApproval","params":{"itemId":"cmd-1","turnId":"turn-1","command":"pwd","cwd":"/project","availableDecisions":["accept","decline"]}}}
+{"await":{"status":"waiting","approvalPending":true}}
+{"host":"approve","allow":true}
+{"d":"out","json":{"id":0,"result":{"decision":"accept"}}}
+{"d":"in","json":{"method":"item/completed","params":{"item":{"type":"commandExecution","id":"cmd-1","command":"pwd","aggregatedOutput":"/project\n","exitCode":0,"status":"completed"}}}}
+{"d":"in","json":{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg-1","text":"You are in /project."}}}}
+{"d":"in","json":{"method":"turn/completed","params":{"turn":{"id":"turn-1","status":"completed","error":null}}}}
+{"await":{"status":"idle","assistant":["You are in /project."]}}
+{"host":"send","text":"Again"}
+{"d":"out","json":{"id":6,"method":"config/read"}}
+{"d":"in","json":{"id":6,"result":{"config":{"model":"gpt-5-codex"}}}}
+{"d":"out","json":{"id":7,"method":"model/list"}}
+{"d":"in","json":{"id":7,"result":{"data":[{"id":"gpt-5-codex","model":"gpt-5-codex","isDefault":true,"defaultReasoningEffort":"medium"}]}}}
+{"d":"out","json":{"id":8,"method":"turn/start"}}
+{"d":"in","json":{"id":8,"result":{"turn":{"id":"turn-2"}}}}
+{"d":"in","json":{"method":"turn/started","params":{"turn":{"id":"turn-2"}}}}
+{"d":"in","json":{"method":"turn/completed","params":{"turn":{"id":"turn-2","status":"failed","error":{"message":"stream disconnected before completion: We're currently experiencing high demand, which may cause temporary errors."}}}}}
+{"await":{"status":"idle","failures":["overloaded"]}}
+{"host":"send","text":"Once more"}
+{"d":"out","json":{"id":9,"method":"config/read"}}
+{"d":"in","json":{"id":9,"result":{"config":{"model":"gpt-5-codex"}}}}
+{"d":"out","json":{"id":10,"method":"model/list"}}
+{"d":"in","json":{"id":10,"result":{"data":[{"id":"gpt-5-codex","model":"gpt-5-codex","isDefault":true,"defaultReasoningEffort":"medium"}]}}}
+{"d":"out","json":{"id":11,"method":"turn/start"}}
+{"d":"in","json":{"id":11,"result":{"turn":{"id":"turn-3"}}}}
+{"d":"in","json":{"method":"turn/started","params":{"turn":{"id":"turn-3"}}}}
+{"d":"in","json":{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg-3","text":"Still in /project."}}}}
+{"d":"in","json":{"method":"turn/completed","params":{"turn":{"id":"turn-3","status":"completed","error":null}}}}
+{"expect":{"status":"idle","assistant":["You are in /project.","Still in /project."],"approvals":["Approved"],"failures":["overloaded"],"launches":1,"providerSession":"thread-1"}}

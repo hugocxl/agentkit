@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.21.0 - 2026-12-04
+
+### Changed
+
+- Agents keep approvals scoped, explain failures, recover lost sessions and never inherit billing credentials.
+
 ## 1.20.1 - 2026-12-04
 
 ### Fixed

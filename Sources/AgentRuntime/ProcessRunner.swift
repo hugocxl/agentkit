@@ -32,9 +32,15 @@ enum ProcessFailure: Error, Equatable, CustomStringConvertible {
 
 /// Runs programs directly (never through a shell) in their own process
 /// group, with bounded output and a deadline that kills the whole group.
+///
+/// The deadline covers the whole run: a program that closes its output and keeps running
+/// is killed when it passes, and input it stops reading can neither block the run nor, by
+/// `SIGPIPE`, end the host.
 enum ProcessRunner {
     static let defaultOutputLimit = 4 * 1024 * 1024
 
+    /// - Parameter newSession: Starts the program in a session of its own, with no
+    ///   controlling terminal, as an interactive shell that must not touch the host's needs.
     static func run(
         _ executable: String,
         _ arguments: [String],
@@ -43,7 +49,8 @@ enum ProcessRunner {
         input: Data? = nil,
         timeout: TimeInterval = 20,
         outputLimit: Int = defaultOutputLimit,
-        truncateStdout: Int? = nil
+        truncateStdout: Int? = nil,
+        newSession: Bool = false
     ) throws -> ProcessOutput {
         let name = (executable as NSString).lastPathComponent
         var stdinPipe: [Int32] = [-1, -1]
@@ -58,6 +65,12 @@ enum ProcessRunner {
             let code = errno
             closeAll(stdoutPipe + stderrPipe)
             throw ProcessFailure.launch(name, code)
+        }
+        if input != nil {
+            // A child that exits before reading its input must not end the host with SIGPIPE,
+            // and one that stops reading must not hold the writer past the deadline.
+            _ = fcntl(stdinPipe[1], F_SETNOSIGPIPE, 1)
+            _ = fcntl(stdinPipe[1], F_SETFL, fcntl(stdinPipe[1], F_GETFL) | O_NONBLOCK)
         }
 
         var actions: posix_spawn_file_actions_t?
@@ -77,7 +90,9 @@ enum ProcessRunner {
         var attributes: posix_spawnattr_t?
         posix_spawnattr_init(&attributes)
         defer { posix_spawnattr_destroy(&attributes) }
-        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT
+        // A new session also makes the child its group's leader, as SETPGROUP does.
+        let grouping = newSession ? POSIX_SPAWN_SETSID : POSIX_SPAWN_SETPGROUP
+        posix_spawnattr_setflags(&attributes, Int16(grouping | POSIX_SPAWN_CLOEXEC_DEFAULT
                 | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK))
         posix_spawnattr_setpgroup(&attributes, 0)
         var defaultSignals = sigset_t()
@@ -105,17 +120,17 @@ enum ProcessRunner {
             throw ProcessFailure.launch(name, spawned)
         }
 
+        let deadline = Date().addingTimeInterval(timeout)
         let writer = input.map { bytes -> DispatchGroup in
             let group = DispatchGroup()
             let descriptor = stdinPipe[1]
             DispatchQueue.global().async(group: group) {
-                writeAll(bytes, to: descriptor)
+                writeAll(bytes, to: descriptor, until: deadline)
                 close(descriptor)
             }
             return group
         }
 
-        let deadline = Date().addingTimeInterval(timeout)
         var stdout = Data()
         var stderr = Data()
         var truncated = false
@@ -157,32 +172,63 @@ enum ProcessRunner {
                 }
             }
         }
-        if failure != nil || truncated || !open.isEmpty {
-            kill(-pid, SIGKILL)
-            kill(pid, SIGKILL)
-        }
+        if failure != nil || truncated || !open.isEmpty { killGroup(pid) }
         close(stdoutPipe[0])
         close(stderrPipe[0])
         var status: Int32 = 0
-        while waitpid(pid, &status, 0) < 0, errno == EINTR {}
+        // A moment past the deadline lets one that closed its output at the last instant exit.
+        if !reap(pid, until: max(deadline, Date().addingTimeInterval(0.25)), status: &status) {
+            // It closed its output yet runs on, as a daemonizing helper does.
+            failure = failure ?? .timedOut(name)
+            killGroup(pid)
+            while waitpid(pid, &status, 0) < 0, errno == EINTR {}
+        }
         writer?.wait()
         if let failure { throw failure }
         let exit: Int32 = (status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f)
         return ProcessOutput(stdout: stdout, stderr: stderr, status: exit, truncated: truncated)
     }
 
-    private static func writeAll(_ data: Data, to descriptor: Int32) {
+    /// Kills the group `pid` leads, and `pid` itself should it have left the group.
+    private static func killGroup(_ pid: pid_t) {
+        kill(-pid, SIGKILL)
+        kill(pid, SIGKILL)
+    }
+
+    /// Reaps child `pid` into `status`, waiting no later than `deadline`; false if it still runs.
+    private static func reap(_ pid: pid_t, until deadline: Date, status: inout Int32) -> Bool {
+        var pause: useconds_t = 1_000
+        while true {
+            let result = waitpid(pid, &status, WNOHANG)
+            if result == pid { return true }
+            if result < 0, errno != EINTR { return true } // Nothing left to reap.
+            guard Date() < deadline else { return false }
+            if result == 0 {
+                usleep(pause)
+                pause = min(pause * 2, 50_000)
+            }
+        }
+    }
+
+    /// Writes `data` to the nonblocking `descriptor`, giving up once the reader closes it or
+    /// when it stops reading past `deadline`.
+    private static func writeAll(_ data: Data, to descriptor: Int32, until deadline: Date) {
         data.withUnsafeBytes { buffer in
             guard var pointer = buffer.baseAddress else { return }
             var remaining = buffer.count
             while remaining > 0 {
                 let written = write(descriptor, pointer, remaining)
-                if written < 0 {
-                    if errno == EINTR { continue }
-                    return
+                if written >= 0 {
+                    remaining -= written
+                    pointer += written
+                    continue
                 }
-                remaining -= written
-                pointer += written
+                if errno == EINTR { continue }
+                guard errno == EAGAIN else { return } // EPIPE: it will never read the rest.
+                let left = deadline.timeIntervalSinceNow
+                guard left > 0 else { return }
+                var readiness = pollfd(fd: descriptor, events: Int16(POLLOUT), revents: 0)
+                _ = poll(&readiness, 1, Int32(min(left, 1) * 1000) + 1)
             }
         }
     }

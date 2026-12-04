@@ -31,7 +31,27 @@ internal enum AgentRuntimeEvent: Sendable {
     case commands([String])
     case commandDescriptors([AgentCommandDescriptor])
     case planMode(Bool)
+    /// The provider's own permission mode now, as after it refused the one asked for.
+    case nativePermissionMode(AgentNativePermissionMode?)
+    /// The title the provider gave its session, such as ACP's `session_info_update`; nil clears it.
+    case sessionTitle(String?)
     case failure(String)
+    /// The turn failed while the provider stays healthy: the turn ends failed, and the
+    /// process, its background agents and its warm state carry on for the next message.
+    /// The runtime ends the turn itself after this, with its status.
+    case turnFailed(AgentTurnFailure)
+    /// The runtime failed and stopped: its process exited, or can't go on.
+    case runtimeFailed(AgentTurnFailure)
+    /// The user granted a standing approval the conversation keeps while the host runs.
+    case approvalGrant(AgentApprovalGrant)
+}
+
+/// An error carrying the typed failure it stands for.
+internal struct AgentFailureError: LocalizedError, AgentFailureCarrying {
+    var failure: AgentTurnFailure
+    var errorDescription: String? { failure.message }
+    /// What a host reads with `agentTurnFailure(_:)`.
+    var turnFailure: AgentTurnFailure { failure }
 }
 
 /// A follow-up arrived after the provider finished its turn; it needs a turn of its own.
@@ -77,6 +97,23 @@ internal final class AgentRuntime: @unchecked Sendable {
     private let launchOverride: AgentProcess.Launch?
     private let launchBuilder: (@Sendable ([String]) -> AgentProcess.Launch)?
     private let requestTimeout: TimeInterval
+    /// How long the provider may take to start: Claude waits for its MCP servers to connect
+    /// before it answers `initialize`, up to half a minute each.
+    private let startupTimeout: TimeInterval
+    /// Counts turns begun and ended, so a timer armed for one turn does nothing to the next.
+    private var turnSerial = 0
+    /// Counts Claude's reports of its session state, so an idle report a later one
+    /// contradicts ends nothing.
+    private var sessionStateSerial = 0
+    /// How long after Claude reports itself idle a turn whose result never came is ended.
+    var idleTurnGrace: TimeInterval = 0.5
+    /// How long Claude may stay silent after a result while follow-ups it hasn't echoed are
+    /// pending, before they count as lost and the turn ends.
+    var followUpQuiet: TimeInterval = 60
+    /// When the provider last wrote a line.
+    private var lastFrame = Date()
+    /// Claude's result ended the turn, and only unechoed follow-ups keep it open.
+    private var awaitingFollowUps = false
     private var process: AgentProcess?
     /// Processes replaced by a restart, until they exit.
     private(set) var replaced: [AgentProcess] = []
@@ -103,6 +140,8 @@ internal final class AgentRuntime: @unchecked Sendable {
     /// The running turn is one the provider began on its own, such as Claude answering
     /// a background agent that finished.
     private var providerInitiatedTurn = false
+    /// The Claude messages of the latest turn, so frames it flushes after its result start no other.
+    private var turnMessages: Set<String> = []
     /// Sends that arrived during a provider-initiated turn; they start when it ends,
     /// so a queued prompt's delivery is never refused or folded into that turn.
     private var deferredSends: [(Error?) -> Void] = []
@@ -144,6 +183,7 @@ internal final class AgentRuntime: @unchecked Sendable {
         launchOverride = nil
         launchBuilder = nil
         requestTimeout = 30
+        startupTimeout = 180
         queue.setSpecific(key: Self.queueKey, value: ObjectIdentifier(self))
     }
 
@@ -158,6 +198,7 @@ internal final class AgentRuntime: @unchecked Sendable {
         launchOverride = launch
         launchBuilder = nil
         self.requestTimeout = requestTimeout
+        startupTimeout = requestTimeout
         queue.setSpecific(key: Self.queueKey, value: ObjectIdentifier(self))
     }
 
@@ -173,6 +214,7 @@ internal final class AgentRuntime: @unchecked Sendable {
         self.launchBuilder = launchBuilder
         self.applicationTools = tools
         self.requestTimeout = requestTimeout
+        startupTimeout = requestTimeout
         queue.setSpecific(key: Self.queueKey, value: ObjectIdentifier(self))
     }
 
@@ -193,7 +235,7 @@ internal final class AgentRuntime: @unchecked Sendable {
     private func startSend(text: String, model: String?, reasoningEffort: AgentReasoningEffort?,
                            attachments: [StagedAgentAttachment], continuation: CheckedContinuation<Void, Error>) {
                 guard !self.closed, !self.failed else {
-                    continuation.resume(throwing: AgentRuntimeError("Agent is closed or failed; open a new agent pane to resume."))
+                    continuation.resume(throwing: AgentRuntimeError(Self.stoppedMessage))
                     return
                 }
                 if self.busy, self.providerInitiatedTurn {
@@ -213,17 +255,10 @@ internal final class AgentRuntime: @unchecked Sendable {
                     continuation.resume(throwing: AgentRuntimeError("This provider/model does not support \(reasoningEffort.title) reasoning."))
                     return
                 }
-                do {
-                    if self.provider == .claude, self.ready,
-                       model != self.model || reasoningEffort != self.reasoningEffort {
-                        try self.restartClaudeSelection()
-                    }
-                } catch {
-                    continuation.resume(throwing: error)
-                    return
-                }
                 self.busy = true
+                self.turnSerial += 1
                 self.interruptRequested = false
+                self.turnMessages.removeAll()
                 self.onEvent(.status(.working))
                 let submit: (Result<[String: Any], Error>) -> Void = { result in
                     do {
@@ -231,17 +266,64 @@ internal final class AgentRuntime: @unchecked Sendable {
                         try self.submit(text: text, model: model, reasoningEffort: reasoningEffort,
                                         attachments: attachments, continuation: continuation)
                     } catch {
-                        self.fail(error.localizedDescription)
+                        self.fail(error)
                         continuation.resume(throwing: error)
                     }
                 }
-                do {
-                    if self.ready { submit(.success([:])); return }
-                    try self.start(model: model, reasoningEffort: reasoningEffort, completion: submit)
-                } catch {
-                    self.fail(error.localizedDescription)
-                    continuation.resume(throwing: error)
+                let launch = {
+                    do {
+                        if self.ready { submit(.success([:])); return }
+                        try self.start(model: model, reasoningEffort: reasoningEffort, completion: submit)
+                    } catch {
+                        self.fail(error)
+                        continuation.resume(throwing: error)
+                    }
                 }
+                guard self.provider == .claude, self.ready,
+                      model != self.model || reasoningEffort != self.reasoningEffort else { return launch() }
+                // Claude changes model and effort in place, keeping its process and the agents
+                // it runs in the background; a CLI that can't is restarted with the new choice.
+                self.changeClaudeSelection(model: model, effort: reasoningEffort) { changed in
+                    guard !self.closed, !self.failed else { return continuation.resume(throwing: AgentRuntimeError(Self.stoppedMessage)) }
+                    if !changed {
+                        do { try self.restartClaudeSelection() } catch {
+                            self.busy = false
+                            return continuation.resume(throwing: error)
+                        }
+                    }
+                    launch()
+                }
+    }
+
+    /// Why a stopped runtime takes no more messages; the next one starts a new runtime.
+    static let stoppedMessage = "The agent stopped. Send your message again to start it afresh."
+
+    /// Changes the running Claude's model and reasoning effort with its `set_model` and
+    /// `apply_flag_settings` control requests. `completion` gets false when the CLI refused
+    /// either, or when the effort is cleared, which only a restart reverts to Claude's default.
+    private func changeClaudeSelection(model: String?, effort: AgentReasoningEffort?, completion: @escaping (Bool) -> Void) {
+        var steps: [(method: String, params: [String: Any])] = []
+        if model != self.model { steps.append(("set_model", model.map { ["model": $0] } ?? [:])) }
+        if effort != reasoningEffort {
+            guard let effort else { return completion(false) }
+            steps.append(("apply_flag_settings", ["settings": ["effortLevel": claudeWireEffort(effort, model: model ?? self.model)]]))
+        }
+        func run(_ index: Int) {
+            guard index < steps.count else {
+                self.model = model
+                self.reasoningEffort = effort
+                return completion(true)
+            }
+            do {
+                try request(steps[index].method, params: steps[index].params) { result in
+                    if case .success = result { run(index + 1) } else {
+                        AgentLog.logger.info("claude_selection_restart method=\(steps[index].method, privacy: .public)")
+                        completion(false)
+                    }
+                }
+            } catch { completion(false) }
+        }
+        run(0)
     }
 
     func steer(text: String, attachments: [StagedAgentAttachment]) async throws {
@@ -253,7 +335,7 @@ internal final class AgentRuntime: @unchecked Sendable {
             queue.async {
                 do {
                     guard !self.closed, !self.failed else {
-                        throw AgentRuntimeError("Agent is closed or failed; open a new agent pane to resume.")
+                        throw AgentRuntimeError(Self.stoppedMessage)
                     }
                     guard self.busy, self.ready else { throw AgentTurnFinishedError() }
                     // In order with Stop on this queue: once a stop is asked for, nothing joins the turn.
@@ -305,14 +387,16 @@ internal final class AgentRuntime: @unchecked Sendable {
 
     private func start(model: String?, reasoningEffort: AgentReasoningEffort?,
                        completion: @escaping (Result<[String: Any], Error>) -> Void) throws {
-        var environment = AgentProcess.environment()
-        // A nested SDK process is intentional, not an interactive Claude session.
-        environment.removeValue(forKey: "CLAUDECODE")
-        // Only terminals are Tab sessions; an inherited one isn't this agent's.
-        environment.removeValue(forKey: "TAB_SESSION_ID")
+        // Without the parent agent's session markers, such as `CLAUDECODE`: see `AgentLaunchEnvironment`.
         let config = launch.provider ?? .builtIn(provider)
-        environment = AgentProviderLaunch.environment(config, base: environment)
+        let base = AgentProcess.environment().merging(launch.inheritedEnvironment) { _, inherited in inherited }
+        var environment = AgentProviderLaunch.environment(config, base: base)
         environment.merge(launch.environment) { _, host in host }
+        // A resumed Claude otherwise takes the first message before its MCP servers connect,
+        // and tells the agent they are gone; startup waits for them instead.
+        if provider == .claude, resumeSession != nil, environment["MCP_CONNECTION_NONBLOCKING"] == nil {
+            environment["MCP_CONNECTION_NONBLOCKING"] = "0"
+        }
 
         if let path = launch.path { environment["PATH"] = [path, environment["PATH"]].compactMap { $0 }.joined(separator: ":") }
         let forking = launch.forkSource != nil && resumeSession == launch.forkSource
@@ -321,7 +405,8 @@ internal final class AgentRuntime: @unchecked Sendable {
                "--include-partial-messages", "--replay-user-messages", "--permission-prompt-tool", "stdio", "--permission-mode", "default"]
             : ["app-server"]
         if provider == .claude {
-            appliedClaudePlanMode = false
+            appliedClaudePlanMode = false; appliedNativeMode = nil
+            claudeSessionStarted = false
             if let resumeSession { arguments += ["--resume", resumeSession] }
             if forking {
                 arguments.append("--fork-session")
@@ -335,6 +420,9 @@ internal final class AgentRuntime: @unchecked Sendable {
                               "--allowedTools", "mcp__agentkit__*"]
                 if applicationOnly { arguments += ["--strict-mcp-config", "--tools", "", "--setting-sources", ""] }
             }
+            // Otherwise the project's settings stay loaded: `--setting-sources user` would also
+            // drop the hooks, MCP servers and rules the person keeps there. The agent can't
+            // add a rule of its own, since edits of those files always ask (`AgentProtectedPaths`).
             self.model = model
             self.reasoningEffort = reasoningEffort
         }
@@ -359,7 +447,11 @@ internal final class AgentRuntime: @unchecked Sendable {
             return true
         }) else { throw AgentRuntimeError("Agent stopped.") }
         defer { launches.withLock { _ = $0.reserved.removeValue(forKey: reservation) } }
-        let started = try AgentProcess(launch: launch, directory: launchDirectory, onLine: { [weak self] line in
+        let recorder = self.launch.recording.flatMap {
+            AgentWireRecorder($0, session: self.launch.session, provider: provider.rawValue, wire: provider == .claude ? "claude-stream-json" : "codex-app-server")
+        }
+        let started = try AgentProcess(launch: launch, directory: launchDirectory, recorder: recorder, ledger: self.launch.ledger,
+                                       onLine: { [weak self] line in
             self?.queue.async { [weak self] in
                 guard let self, self.processGeneration == generation else { return }
                 self.receive(line)
@@ -367,7 +459,7 @@ internal final class AgentRuntime: @unchecked Sendable {
         }, onExit: { [weak self] code, stderr in
             self?.queue.async { [weak self] in
                 guard let self, !self.closed, !self.failed, self.processGeneration == generation else { return }
-                self.fail("\(self.provider.name) exited (\(code)). \(stderr.isEmpty ? "Check CLI installation and authentication; update the CLI if stream-json/app-server is unsupported." : stderr)")
+                self.fail(Self.exitFailure(provider: self.provider.name, code: code, stderr: stderr, resuming: self.resumingClaudeSession))
             }
         })
         launches.withLock {
@@ -377,7 +469,8 @@ internal final class AgentRuntime: @unchecked Sendable {
         process = started
         self.launchDirectory = launchDirectory
         if provider == .claude {
-            try request("initialize", params: applicationTools == nil ? ["hooks": [:]] : ["hooks": [:], "sdkMcpServers": ["agentkit"]], completion: { result in
+            try request("initialize", params: applicationTools == nil ? ["hooks": [:]] : ["hooks": [:], "sdkMcpServers": ["agentkit"]],
+                        timeout: startupTimeout, completion: { result in
                 if case .success(let response) = result {
                     self.ready = true
                     let descriptors = AgentCommandDiscovery.descriptors(response["commands"] as? [[String: Any]] ?? [])
@@ -386,12 +479,13 @@ internal final class AgentRuntime: @unchecked Sendable {
                 completion(result)
             })
         } else {
-            try request("initialize", params: ["clientInfo": ["name": "agentkit", "version": AgentKitVersion.current], "capabilities": ["experimentalApi": true]], completion: { result in
+            try request("initialize", params: ["clientInfo": ["name": "agentkit", "version": AgentKitVersion.current], "capabilities": ["experimentalApi": true]],
+                        timeout: startupTimeout, completion: { result in
                 do {
                     _ = try result.get()
                     try self.write(["method": "initialized"])
                     var params: [String: Any] = ["cwd": self.launchDirectory ?? self.directory,
-                        "approvalPolicy": self.accessMode == .fullAccess ? "never" : self.accessMode == .ask ? "untrusted" : "on-request",
+                        "approvalPolicy": self.codexApprovalPolicy,
                         "sandbox": self.accessMode == .fullAccess ? "danger-full-access" : self.accessMode == .ask ? "read-only" : "workspace-write"]
                     if self.applicationOnly { params["approvalPolicy"] = "never"; params["sandbox"] = "read-only" }
                     if self.resumeSession == nil, let tools = self.applicationTools { params["dynamicTools"] = tools.codexDefinitions }
@@ -399,9 +493,16 @@ internal final class AgentRuntime: @unchecked Sendable {
                     if let instructions = self.launch.instructions { params["developerInstructions"] = instructions }
                     if let resumeSession = self.resumeSession { params["threadId"] = resumeSession }
                     let method = self.resumeSession == nil ? "thread/start" : forking ? "thread/fork" : "thread/resume"
-                    try self.request(method, params: params) { result in
+                    try self.request(method, params: params, timeout: self.startupTimeout) { result in
                         do {
-                            let response = try result.get()
+                            let response: [String: Any]
+                            do { response = try result.get() } catch where method == "thread/resume" {
+                                // A thread Codex no longer has, said in its answer to resuming it:
+                                // the conversation carries on in a new one.
+                                guard AgentFailureClassifier.codexResumeFoundNothing(error.localizedDescription) else { throw error }
+                                throw AgentFailureError(failure: AgentFailureClassifier.classify(
+                                    error.localizedDescription, provider: "Codex", kind: .sessionNotFound))
+                            }
                             guard let thread = response["thread"] as? [String: Any], let id = thread["id"] as? String else {
                                 throw AgentRuntimeError("Codex did not return a thread ID.")
                             }
@@ -432,16 +533,11 @@ internal final class AgentRuntime: @unchecked Sendable {
                     self.hasSubmittedTurn = true
                     continuation.resume()
                 } catch {
-                    self.fail(error.localizedDescription)
+                    self.fail(error)
                     continuation.resume(throwing: error)
                 }
             }
-            if planMode != appliedClaudePlanMode {
-                try request("set_permission_mode", params: ["mode": planMode ? "plan" : "default"]) { result in
-                    if case .success = result { self.appliedClaudePlanMode = self.planMode }
-                    submitUser(result)
-                }
-            } else { submitUser(.success([:])) }
+            try applyClaudeMode(then: submitUser)
         } else {
             guard let threadID else { throw AgentRuntimeError("Codex thread is not initialized.") }
             let invocation = AgentSlashCommand(text: text)
@@ -460,7 +556,7 @@ internal final class AgentRuntime: @unchecked Sendable {
                 }
                 try request(method, params: params) { result in
                     do { _ = try result.get(); continuation.resume() }
-                    catch { self.fail(error.localizedDescription); continuation.resume(throwing: error) }
+                    catch { self.fail(error); continuation.resume(throwing: error) }
                 }
                 return
             }
@@ -470,12 +566,14 @@ internal final class AgentRuntime: @unchecked Sendable {
                     var params: [String: Any] = ["threadId": threadID, "input": AgentAttachments.codexInput(text: text, attachments: attachments)]
                     // Source codexRuntimeModeTurnDefaults: explicitly reset on every
                     // turn so leaving Full access restores native prompting/sandboxing.
-                    params["approvalPolicy"] = self.accessMode == .fullAccess ? "never" : self.accessMode == .ask ? "untrusted" : "on-request"
+                    params["approvalPolicy"] = self.codexApprovalPolicy
                     params["sandboxPolicy"] = ["type": self.accessMode == .fullAccess ? "dangerFullAccess" : self.accessMode == .ask ? "readOnly" : "workspaceWrite"]
                     if self.applicationOnly {
                         params["approvalPolicy"] = "never"
                         params["sandboxPolicy"] = ["type": "readOnly"]
                     }
+                    // Application tools are the app's own, which no policy governs.
+                    self.turnAsksNothing = !self.applicationOnly && params["approvalPolicy"] as? String == "never"
                     if let wireModel { params["model"] = wireModel }
                     if let effort { params["effort"] = effort }
                     if self.planModeConfigured, let collaborationModel = wireModel {
@@ -495,12 +593,12 @@ internal final class AgentRuntime: @unchecked Sendable {
                             if self.busy, let turn = response["turn"] as? [String: Any] { self.turnID = turn["id"] as? String }
                             continuation.resume()
                         } catch {
-                            self.fail(error.localizedDescription)
+                            self.fail(error)
                             continuation.resume(throwing: error)
                         }
                     }
                 } catch {
-                    self.fail(error.localizedDescription)
+                    self.fail(error)
                     continuation.resume(throwing: error)
                 }
             }
@@ -571,13 +669,97 @@ internal final class AgentRuntime: @unchecked Sendable {
     }
 
     private var planMode = false
-    /// Tools the user allowed for the rest of the conversation; never questions or plans.
-    private var alwaysAllowedTools: Set<String> = []
+    /// Whether this Claude process said its session started (`system/init`).
+    private var claudeSessionStarted = false
+    /// Standing approvals the user granted in this conversation, each as narrow as its tool
+    /// allows; never questions or plans.
+    private var approvalGrants: [AgentApprovalGrant] = []
     private var planModeConfigured = false
     private var appliedClaudePlanMode = false
+    /// Claude's own permission mode the conversation asks for, and the one its process runs in.
+    private var nativeMode: AgentNativePermissionMode?
+    private var appliedNativeMode: AgentNativePermissionMode?
+    /// Whether Codex runs the current turn without asking about anything, which a policy
+    /// set during it can't reach until the next.
+    private var turnAsksNothing = false
+
+    /// Takes effect with the next message, as plan mode does. Only the modes AgentKit knows
+    /// reach Claude: any other, as a newer build or a hand edit may have saved, such as
+    /// `bypassPermissions`, is dropped, and the conversation says so.
+    func setNativePermissionMode(_ mode: AgentNativePermissionMode?) async throws {
+        try await perform {
+            guard self.provider == .claude else { return }
+            if let mode, !AgentNativePermissionMode.available(for: .claude).contains(mode) {
+                AgentLog.logger.info("claude_permission_mode_unknown mode=\(mode.rawValue, privacy: .public)")
+                self.nativeMode = nil
+                self.onEvent(.nativePermissionMode(nil))
+                self.onEvent(.item(AgentChatItem(kind: .notice, text: "AgentKit doesn't know the “\(String(mode.rawValue.prefix(64)))” permission mode, so Claude Code asks as usual.")))
+                return
+            }
+            self.nativeMode = mode
+        }
+    }
+
+    /// The native mode Claude itself runs in. While the host has a permission policy, none:
+    /// a mode in which Claude runs tools without asking would keep them from the policy.
+    /// Accept edits is then applied by AgentKit (`automaticallyAllows`), after the policy.
+    private var claudeNativeMode: AgentNativePermissionMode? { launch.permissionPolicy == nil ? nativeMode : nil }
+
+    /// Puts Claude in plan mode, the conversation's native mode or its default, as the next
+    /// message needs, then calls `next`. A native mode Claude refuses, as an older CLI refuses
+    /// `auto`, is dropped with a notice saying why, and the message goes in the default mode;
+    /// so is Auto while the host has a permission policy, since Claude's own reviewer would
+    /// approve commands the policy never sees.
+    private func applyClaudeMode(then next: @escaping (Result<[String: Any], Error>) -> Void) throws {
+        if nativeMode == .auto, launch.permissionPolicy != nil {
+            AgentLog.logger.info("claude_permission_mode_refused_by_policy mode=auto")
+            nativeMode = nil
+            onEvent(.nativePermissionMode(nil))
+            onEvent(.item(AgentChatItem(kind: .notice,
+                text: "\(AgentNativePermissionMode.auto.title) isn't available while the app's permission policy is on, so Claude Code asks as usual.")))
+        }
+        let native = claudeNativeMode
+        let wanted = planMode ? "plan" : native?.rawValue ?? "default"
+        let applied = appliedClaudePlanMode ? "plan" : appliedNativeMode?.rawValue ?? "default"
+        guard wanted != applied else { return next(.success([:])) }
+        try request("set_permission_mode", params: ["mode": wanted]) { result in
+            switch result {
+            case .success:
+                self.appliedClaudePlanMode = self.planMode
+                if !self.planMode { self.appliedNativeMode = native }
+                next(result)
+            case .failure(let error):
+                guard !self.planMode, let refused = self.nativeMode else { return next(result) }
+                AgentLog.logger.info("claude_permission_mode_refused mode=\(refused.rawValue, privacy: .public)")
+                self.nativeMode = nil
+                self.onEvent(.nativePermissionMode(nil))
+                self.onEvent(.item(AgentChatItem(kind: .notice, text: "Claude Code didn't accept the \(refused.title) mode, so it asks as usual.",
+                                                 detail: error.localizedDescription)))
+                do { try self.applyClaudeMode(then: next) } catch { next(.failure(error)) }
+            }
+        }
+    }
 
     func setPlan(_ enabled: Bool) async throws {
         try await perform { self.planMode = enabled; self.planModeConfigured = true }
+    }
+
+    /// Claude takes a new permission mode mid-turn, so one that skips asking is left at once
+    /// and the policy sees Claude's next tool call. Codex fixes its approval policy as a turn
+    /// starts, so a turn that asks about nothing runs on as it began, and says so.
+    func permissionPolicyChanged() {
+        queue.async { [self] in
+            guard busy, !closed, launch.permissionPolicy != nil else { return }
+            if provider == .claude {
+                guard appliedNativeMode != nil || nativeMode == .auto else { return }
+                do { try applyClaudeMode { _ in } } catch {
+                    AgentLog.logger.error("claude_permission_mode_policy_failed error=\(error.localizedDescription, privacy: .public)")
+                }
+            } else if turnAsksNothing {
+                turnAsksNothing = false
+                onEvent(.item(AgentChatItem(kind: .notice, text: AgentPermissionRequests.policyFromNextMessage(name: provider.name))))
+            }
+        }
     }
 
     func approve(request: String, allow: Bool) async throws {
@@ -597,27 +779,123 @@ internal final class AgentRuntime: @unchecked Sendable {
                 try self.resolveApproval(request, allow: allow, reason: reason)
                 return
             }
-            guard allow, self.provider == .claude, let tool = approval["tool_name"] as? String,
-                  AgentApprovalScope.canAlwaysAllow(tool) else {
+            guard allow, self.provider == .claude, let proposal = Self.proposedGrant(approval) else {
                 throw AgentRuntimeError("This request can only be allowed once.")
             }
-            self.alwaysAllowedTools.insert(tool)
             try self.resolveApproval(request, allow: true)
-            self.onEvent(.item(AgentChatItem(kind: .notice, text: "\(tool) runs without asking for the rest of this conversation.")))
+            try self.grant(proposal)
+        }
+    }
+
+    /// Keeps `grant`, says so, and answers the pending requests it covers.
+    private func grant(_ grant: AgentApprovalGrant) throws {
+        if !approvalGrants.contains(grant) { approvalGrants.append(grant) }
+        onEvent(.approvalGrant(grant))
+        onEvent(.item(AgentChatItem(kind: .notice, text: "Allowed \(grant.summary) for the rest of this conversation.")))
+        try allowPendingAutomatically()
+    }
+
+    /// Whole-tool grants, as conversations saved them before grants were scoped.
+    func setAlwaysAllowed(_ tools: Set<String>) async throws {
+        try await setApprovalGrants(tools.sorted().map { AgentApprovalGrant(tool: $0) })
+    }
+
+    /// The conversation's standing approvals, replacing those held.
+    func setApprovalGrants(_ grants: [AgentApprovalGrant]) async throws {
+        try await perform {
+            self.approvalGrants = grants
             try self.allowPendingAutomatically()
         }
     }
 
-    func setAlwaysAllowed(_ tools: Set<String>) async throws {
-        try await perform {
-            self.alwaysAllowedTools = tools
-            try self.allowPendingAutomatically()
+    /// What a Claude tool call is about, for grants: its command, file path or URL.
+    static func grantSubject(tool: String, input: [String: Any]) -> String? {
+        switch AgentApprovalScope.subject(of: tool) {
+        case .command: input["command"] as? String
+        case .path: (input["file_path"] ?? input["notebook_path"] ?? input["path"]) as? String
+        case .domain: input["url"] as? String
+        case .tool: nil
+        }
+    }
+
+    /// Whether a Claude call asks to run outside its sandbox: never answered by a grant or an
+    /// access mode, only by the host's policy or the person.
+    static func disablesSandbox(_ input: [String: Any]) -> Bool {
+        guard let value = input["dangerouslyDisableSandbox"] else { return false }
+        if let flag = value as? Bool { return flag }
+        // Anything but a plain `false` might be read as true by the CLI.
+        return !(value is NSNull)
+    }
+
+    /// What Always Allow grants for a Claude request: one grant, exactly what its button names.
+    ///
+    /// The grant stays in AgentKit; Claude is never sent a rule (`updatedPermissions`), so
+    /// every later call reaches the host's policy first and ending the grant takes effect at
+    /// once. Claude's own allow rules for the tool (`permission_suggestions` of type
+    /// `addRules`) may only shape it: the first of them that the strict matcher agrees covers
+    /// this very request becomes the grant, and every other rule is dropped. Without one, the
+    /// grant is this command, this file or this host exactly, and only tools named for one
+    /// narrow kind of call can be granted whole. Nil when the request can only be allowed
+    /// once, as one that disables the sandbox can.
+    static func proposedGrant(_ request: [String: Any]) -> AgentApprovalGrant? {
+        guard let tool = request["tool_name"] as? String, AgentApprovalScope.canAlwaysAllow(tool) else { return nil }
+        let input = request["input"] as? [String: Any] ?? [:]
+        guard !disablesSandbox(input) else { return nil }
+        let kind = AgentApprovalScope.subject(of: tool)
+        if kind == .tool { return AgentApprovalGrant(tool: tool) }
+        guard let subject = grantSubject(tool: tool, input: input), !subject.isEmpty, subject.utf8.count <= 4096 else { return nil }
+        for suggestion in (request["permission_suggestions"] as? [[String: Any]] ?? []).prefix(16)
+            where suggestion["type"] as? String == "addRules" && suggestion["behavior"] as? String == "allow" {
+            for entry in (suggestion["rules"] as? [[String: Any]] ?? []).prefix(16) where entry["toolName"] as? String == tool {
+                guard let content = entry["ruleContent"] as? String, let grant = suggestedGrant(tool: tool, kind: kind, rule: content),
+                      grant.covers(tool: tool, subject: subject) else { continue }
+                return grant
+            }
+        }
+        let exact: AgentApprovalGrant?
+        switch kind {
+        case .tool:
+            exact = nil
+        case .command:
+            exact = .command(subject, tool: tool)
+        case .path:
+            exact = subject.hasPrefix("/") ? AgentApprovalGrant(tool: tool, rule: URL(fileURLWithPath: subject).standardizedFileURL.path) : nil
+        case .domain:
+            exact = AgentWebOrigin(subject).map { origin in
+                AgentApprovalGrant(tool: tool, rule: "domain:" + origin.host + (origin.hasDefaultPort ? "" : ":\(origin.port)"))
+            }
+        }
+        // Offered only when it answers this very request, so the button never names a grant
+        // that wouldn't cover the call it is shown on.
+        return exact.flatMap { $0.covers(tool: tool, subject: subject) ? $0 : nil }
+    }
+
+    /// Claude's suggested rule `rule` for `tool` as a grant, when it is one AgentKit reads:
+    /// a command prefix (`prefix:*` or `prefix *`) or exact command, an absolute path or
+    /// folder, or a `domain:` host.
+    private static func suggestedGrant(tool: String, kind: AgentApprovalScope.Subject, rule: String) -> AgentApprovalGrant? {
+        let rule = rule.trimmingCharacters(in: .whitespaces)
+        guard !rule.isEmpty, rule.utf8.count <= 4096, rule != "*" else { return nil }
+        switch kind {
+        case .command:
+            for suffix in [":*", " *"] where rule.hasSuffix(suffix) {
+                return .commandPrefix(String(rule.dropLast(suffix.count)), tool: tool)
+            }
+            return .command(rule, tool: tool)
+        case .path, .domain:
+            return AgentApprovalGrant(tool: tool, rule: rule)
+        case .tool:
+            return nil
         }
     }
 
     private func allowPendingAutomatically() throws {
         for id in approvals.keys.sorted() {
-            guard let approval = approvals[id], automaticallyAllows(approval),
+            guard let approval = approvals[id] else { continue }
+            // The policy first, as for a new request: it may have changed to deny what a
+            // grant or the access mode would now allow.
+            if let request = policyRequest(approval), try answerByPolicy(id, request) { continue }
+            guard automaticallyAllows(approval),
                   interactions[id].map({ $0.only(.allowOnce) != nil }) ?? true else { continue }
             try resolveApproval(id, allow: true, automatic: true)
         }
@@ -636,23 +914,106 @@ internal final class AgentRuntime: @unchecked Sendable {
         let tool = approval["tool_name"] as? String
         // An MCP server's request is the user's to answer, whatever the access mode.
         guard tool != "AskUserQuestion", tool != "ExitPlanMode", approval["elicitation"] == nil else { return false }
-        if provider == .claude, let tool, alwaysAllowedTools.contains(tool) { return true }
+        if provider == .claude {
+            let input = approval["input"] as? [String: Any] ?? [:]
+            // Running unsandboxed is the person's call every time, whatever was allowed before.
+            if Self.disablesSandbox(input) { return false }
+            if let tool {
+                let subject = Self.grantSubject(tool: tool, input: input)
+                let project = launchDirectory ?? directory, protected = protectedPaths
+                // Settings of agents, git and the shell are the person's to change, whatever
+                // the grants, Accept edits or the access mode say: see `AgentProtectedPaths`.
+                if AgentApprovalScope.subject(of: tool) == .path, editsProtectedPath(subject) { return false }
+                if approvalGrants.contains(where: { $0.covers(tool: tool, subject: subject, protecting: protected, within: project) }) { return true }
+                // Accept edits, applied here rather than by Claude while a policy is set: an
+                // edit inside the working folder, its real location checked, runs unasked.
+                if nativeMode == .acceptEdits, claudeNativeMode == nil, !planMode, AgentApprovalScope.subject(of: tool) == .path,
+                   AgentApprovalGrant(tool: tool, rule: project + "/**").covers(tool: tool, subject: subject, protecting: protected, within: project) {
+                    return true
+                }
+            }
+        } else if let method = approval["method"] as? String {
+            let request = AgentPermissionRequests.codex(method: method, params: approval, directory: launchDirectory ?? directory)
+            if AgentPermissionRequests.editsProtectedPath(request, protecting: protectedPaths) { return false }
+            // A standing approval kept in AgentKit rather than Codex (see `heldStandingDecisions`).
+            if request.kind == .command, let command = request.command,
+               approvalGrants.contains(where: { $0.covers(tool: Self.codexCommandTool, subject: command) }) { return true }
+        }
         switch accessMode {
         case .ask: return false
         case .fullAccess: return true
         case .standard:
+            // Reading and searching only. Fetching a URL can carry what the agent read
+            // anywhere, so WebFetch asks.
             guard provider == .claude, let tool else { return false }
-            return ["Read", "Glob", "Grep", "WebSearch", "WebFetch"].contains(tool)
+            return ["Read", "Glob", "Grep", "WebSearch"].contains(tool)
         }
     }
 
-    private func resolveApproval(_ id: String, allow: Bool, automatic: Bool = false, reason: String? = nil) throws {
+    /// What the host's policy is asked about a pending request; nil for one it never sees,
+    /// such as a question, a plan's approval or an MCP server's prompt.
+    private func policyRequest(_ approval: [String: Any]) -> AgentPermissionRequest? {
+        guard approval["elicitation"] == nil else { return nil }
+        if provider == .claude {
+            guard let tool = approval["tool_name"] as? String, tool != "ExitPlanMode", tool != "AskUserQuestion" else { return nil }
+            return AgentPermissionRequests.claude(tool: tool, input: approval["input"] as? [String: Any] ?? [:], directory: launchDirectory ?? directory)
+        }
+        return (approval["method"] as? String).map { AgentPermissionRequests.codex(method: $0, params: approval, directory: launchDirectory ?? directory) }
+    }
+
+    /// The paths whose edits always ask: the policy's list, else the standard one.
+    private var protectedPaths: AgentProtectedPaths { launch.permissionPolicy?.protectedPaths ?? .standard }
+
+    /// Whether an edit of `path`, relative to the working folder or absolute, touches a protected path.
+    private func editsProtectedPath(_ path: String?) -> Bool {
+        path.map { AgentPermissionRequests.editsProtectedPath($0, in: launchDirectory ?? directory, protecting: protectedPaths) } ?? false
+    }
+
+    /// When Codex asks before it acts. In Full access it asks nothing, unless the host has a
+    /// permission policy, which can only refuse what Codex asks about: then it asks about
+    /// what isn't trusted, and AgentKit allows what the policy doesn't deny.
+    private var codexApprovalPolicy: String {
+        switch accessMode {
+        case .fullAccess: launch.permissionPolicy == nil ? "never" : "untrusted"
+        case .ask: "untrusted"
+        case .standard: "on-request"
+        }
+    }
+
+    /// Answers request `id` as the host's permission policy decides, and says whether it did:
+    /// false leaves it to the conversation's approvals, its access mode and the person.
+    private func answerByPolicy(_ id: String, _ request: AgentPermissionRequest) throws -> Bool {
+        guard let policy = launch.permissionPolicy else { return false }
+        switch policy.decide(request) {
+        case .ask:
+            return false
+        case .allow:
+            // An edit of a protected path is the person's, unless the host took it off the list.
+            if AgentPermissionRequests.editsProtectedPath(request, protecting: policy.protectedPaths) { return false }
+            try resolveApproval(id, allow: true, automatic: true)
+        case .deny(let reason):
+            let words = AgentPermissionRequests.denial(reason)
+            if provider != .claude, let approval = approvals[id], let interaction = interactions[id],
+               let decision = interaction.only(.decline) ?? interaction.only(.cancel) {
+                // Codex takes no reason; the conversation shows it.
+                try writeCodexDecision(id, approval: approval, decision: decision.id)
+                finishDecision(id, approval: approval, decision: decision, automatic: true, text: words)
+            } else {
+                try resolveApproval(id, allow: false, automatic: true, denial: words)
+            }
+        }
+        return true
+    }
+
+    private func resolveApproval(_ id: String, allow: Bool, automatic: Bool = false, reason: String? = nil,
+                                 denial: String? = nil) throws {
         guard let approval = approvals[id] else { throw AgentRuntimeError("Approval is no longer pending.") }
         if provider == .claude {
             let input = approval["input"] as? [String: Any] ?? [:]
             var response: [String: Any] = ["behavior": allow ? "allow" : "deny"]
             let reason = reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if allow { response["updatedInput"] = input }
+            else if let denial { response["message"] = denial }
             else { response["message"] = reason.isEmpty ? "User declined tool execution." : "User declined tool execution: " + reason }
             if let toolID = approval["tool_use_id"] { response["toolUseID"] = toolID }
             try write(["type": "control_response", "response": ["subtype": "success", "request_id": id, "response": response]])
@@ -675,7 +1036,7 @@ internal final class AgentRuntime: @unchecked Sendable {
             try write(["id": approval["wireID"] ?? id, "result": ["decision": decision]])
         }
         if allow, approval["tool_name"] as? String == "ExitPlanMode" {
-            planMode = false; appliedClaudePlanMode = false
+            planMode = false; appliedClaudePlanMode = false; appliedNativeMode = nil
             onEvent(.planMode(false))
         }
         approvals.removeValue(forKey: id)
@@ -685,7 +1046,7 @@ internal final class AgentRuntime: @unchecked Sendable {
                 completedApprovals.remove(completedApprovalOrder.removeFirst())
             }
         }
-        let text = automatic ? "Automatically approved" : allow ? "Approved" : "Declined"
+        let text = denial ?? (automatic ? "Automatically approved" : allow ? "Approved" : "Declined")
         if var interaction = interactions.removeValue(forKey: id) {
             let kind: AgentApprovalDecision.Kind = allow ? .allowOnce : .decline
             interaction.chosen = interaction.only(kind)?.id ?? (allow ? "allow" : "deny")
@@ -704,19 +1065,12 @@ internal final class AgentRuntime: @unchecked Sendable {
             self.cancelApplicationTools()
             if self.provider == .claude {
                 if !self.unconsumedClaudeInputs.isEmpty {
-                    self.resumeSession = self.claude.sessionID ?? self.resumeSession
-                    self.processGeneration = UUID()
-                    self.discardProcess()
-                    let stopped = self.claude.endProcess()
-                    if stopped > 0 {
-                        self.onEvent(.item(AgentChatItem(kind: .notice, text: Self.stoppedAgents(stopped, because: "Claude was restarted to stop the response"))))
+                    // A CLI that can withdraw follow-ups it hasn't taken stops without a restart,
+                    // keeping its background agents.
+                    guard self.claude.capabilities.contains("interrupt_cancel_queued_v1") else { return self.restartToStop() }
+                    try self.request("interrupt", params: ["cancel_queued": true]) { result in
+                        self.withdrawFollowUps(after: result)
                     }
-                    self.ready = false
-                    let count = self.unconsumedClaudeInputs.count
-                    self.unconsumedClaudeInputs.removeAll()
-                    self.onEvent(.item(AgentChatItem(kind: .notice, text: "Stopped Claude and cancelled \(count) unconsumed follow-up(s). Delivered prompts remain in the transcript; review them before retrying.")))
-                    self.resolvePending(AgentRuntimeError("Interrupted"))
-                    self.completeTurn()
                     return
                 }
                 try self.request("interrupt", params: [:], completion: self.interruptAcknowledged)
@@ -724,6 +1078,83 @@ internal final class AgentRuntime: @unchecked Sendable {
                 try self.request("turn/interrupt", params: ["threadId": threadID, "turnId": turnID],
                                  completion: self.interruptAcknowledged)
             } else { self.close() }
+        }
+    }
+
+    /// Stops Claude by restarting it, which cancels the follow-ups it hasn't taken and the
+    /// agents it runs in the background: for a CLI that can't withdraw follow-ups.
+    private func restartToStop() {
+        resumeSession = claude.sessionID ?? resumeSession
+        processGeneration = UUID()
+        discardProcess()
+        let stopped = claude.endProcess()
+        if stopped > 0 {
+            onEvent(.item(AgentChatItem(kind: .notice, text: Self.stoppedAgents(stopped, because: "Claude was restarted to stop the response"))))
+        }
+        ready = false
+        let count = unconsumedClaudeInputs.count
+        unconsumedClaudeInputs.removeAll()
+        onEvent(.item(AgentChatItem(kind: .notice, text: "Stopped Claude and cancelled \(count) unconsumed follow-up(s). Delivered prompts remain in the transcript; review them before retrying.")))
+        resolvePending(AgentRuntimeError("Interrupted"))
+        completeTurn()
+    }
+
+    /// Settles the follow-ups an `interrupt` with `cancel_queued` withdrew, as its receipt
+    /// lists them; any it says are still queued are withdrawn one by one with
+    /// `cancel_async_message`. A CLI that answers without a receipt is restarted instead.
+    private func withdrawFollowUps(after result: Result<[String: Any], Error>) {
+        guard !closed, !failed else { return }
+        guard case .success(let receipt) = result, let queued = receipt["still_queued"] as? [Any] else {
+            if case .failure(let error) = result { AgentLog.error("Claude did not withdraw follow-ups: \(error.localizedDescription)") }
+            if busy, !unconsumedClaudeInputs.isEmpty { restartToStop() }
+            return
+        }
+        var withdrawn = 0
+        for id in (receipt["cancelled"] as? [Any] ?? []).compactMap({ $0 as? String }) {
+            if unconsumedClaudeInputs.remove(id.lowercased()) != nil { withdrawn += 1 }
+        }
+        let remaining = queued.compactMap { $0 as? String }.filter { unconsumedClaudeInputs.contains($0.lowercased()) }
+        var waiting = remaining.count
+        let settle = {
+            if withdrawn > 0 {
+                self.onEvent(.item(AgentChatItem(kind: .notice, text: withdrawn == 1 ? "Cancelled 1 follow-up that hadn't reached Claude."
+                    : "Cancelled \(withdrawn) follow-ups that hadn't reached Claude.")))
+            }
+            // The turn already ended and waited only for them.
+            if self.awaitingFollowUps, self.busy, self.unconsumedClaudeInputs.isEmpty { self.completeTurn() }
+        }
+        guard waiting > 0 else { return settle() }
+        for id in remaining {
+            do {
+                try request("cancel_async_message", params: ["message_uuid": id]) { result in
+                    if case .success(let answer) = result, answer["cancelled"] as? Bool != false,
+                       self.unconsumedClaudeInputs.remove(id.lowercased()) != nil { withdrawn += 1 }
+                    waiting -= 1
+                    if waiting == 0 { settle() }
+                }
+            } catch {
+                waiting -= 1
+                if waiting == 0 { settle() }
+            }
+        }
+    }
+
+    /// Stops one task Claude runs in the background, such as an agent or a shell, with its
+    /// `stop_task` control request; the conversation and its other work carry on. Claude
+    /// reports the task's end as it does any other.
+    func stopTask(_ id: String) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            queue.async {
+                do {
+                    guard !self.closed, !self.failed, self.ready else { throw AgentRuntimeError("The agent isn't running.") }
+                    guard self.provider == .claude else {
+                        throw AgentRuntimeError("\(self.provider.name) can't stop one background task. Stop the response instead.")
+                    }
+                    try self.request("stop_task", params: ["task_id": id]) { result in
+                        continuation.resume(with: result.map { _ in () })
+                    }
+                } catch { continuation.resume(throwing: error) }
+            }
         }
     }
 
@@ -810,7 +1241,8 @@ internal final class AgentRuntime: @unchecked Sendable {
         try process.write(message)
     }
 
-    private func request(_ method: String, params: [String: Any], completion: @escaping (Result<[String: Any], Error>) -> Void) throws {
+    private func request(_ method: String, params: [String: Any], timeout: TimeInterval? = nil,
+                         completion: @escaping (Result<[String: Any], Error>) -> Void) throws {
         sequence += 1
         let id = String(sequence)
         if provider == .claude {
@@ -819,17 +1251,64 @@ internal final class AgentRuntime: @unchecked Sendable {
             try write(["type": "control_request", "request_id": id, "request": request])
         } else { try write(["id": sequence, "method": method, "params": params]) }
         pending[id] = completion
-        queue.asyncAfter(deadline: .now() + requestTimeout) { [weak self] in
+        let wait = timeout ?? requestTimeout
+        queue.asyncAfter(deadline: .now() + wait) { [weak self] in
             guard let self, let completion = self.pending.removeValue(forKey: id) else { return }
-            completion(.failure(AgentRuntimeError("\(self.provider.name) timed out responding to \(method). Check CLI authentication and updates; on macOS, also check whether system security is blocking the executable.")))
+            completion(.failure(AgentFailureError(failure: self.timeoutFailure(method, after: wait))))
         }
+    }
+
+    /// A request the provider never answered. A start that takes this long is most often an
+    /// MCP server that is slow to connect, or a CLI waiting for a sign-in it can't show.
+    private func timeoutFailure(_ method: String, after seconds: TimeInterval) -> AgentTurnFailure {
+        let name = provider.name, time = "\(Int(seconds.rounded())) seconds"
+        let starting = ["initialize", "thread/start", "thread/resume", "thread/fork"].contains(method)
+        let message = starting
+            ? "\(name) didn't finish starting within \(time). An MCP server may be slow to connect, or it may be waiting to sign in."
+            : "\(name) didn't answer within \(time)."
+        let detail = starting
+            ? "No answer to \(method). Run `\(provider.spec.executable ?? name)` in a terminal to check that it starts and is signed in; on macOS, also check whether system security is blocking it."
+            : "No answer to \(method)."
+        return AgentTurnFailure(kind: .processCrashed, message: message, detail: detail, recovery: .retry, code: "timeout")
+    }
+
+    /// Whether this Claude process was started to resume a session and hasn't started it yet:
+    /// only then does its word that the session is missing mean the session is gone.
+    private var resumingClaudeSession: Bool { provider == .claude && resumeSession != nil && !claudeSessionStarted }
+
+    /// A provider process that exited by itself: what its stderr says, else that it stopped.
+    /// `resuming` is a Claude process that was resuming a session it hadn't started.
+    static func exitFailure(provider name: String, code: Int32, stderr: String, resuming: Bool = false) -> AgentTurnFailure {
+        if resuming, AgentFailureClassifier.claudeResumeFoundNothing(stderr) {
+            return AgentFailureClassifier.failure(.sessionNotFound, provider: name, detail: AgentFailureClassifier.diagnostic(stderr),
+                                                  code: "exit \(code)")
+        }
+        let kind = AgentFailureClassifier.kind(of: stderr)
+        guard kind == .unknown || kind == .cancelled else {
+            return AgentFailureClassifier.failure(kind, provider: name, detail: AgentFailureClassifier.diagnostic(stderr), code: "exit \(code)")
+        }
+        return AgentTurnFailure(kind: .processCrashed, message: "\(name) stopped unexpectedly (exit code \(code)).",
+                                detail: AgentFailureClassifier.diagnostic(stderr)
+                                    ?? "It wrote nothing to stderr. Check that it is installed, signed in and up to date.",
+                                recovery: .retry, code: "exit \(code)")
     }
 
     /// Handles one provider line as if its process wrote it; replay tests feed captured shapes.
     func replay(_ line: String) { queue.sync { receive(Data(line.utf8)) } }
 
-    private func receive(_ data: Data) {
+    private func receive(_ line: Data) {
         guard !closed, !failed else { return }
+        var data = line
+        if (try? JSONSerialization.jsonObject(with: data)) == nil {
+            // Text a CLI damaged, such as half an emoji, is repaired rather than ending the
+            // session; a line that isn't a message at all, such as a debugger's notice, is skipped.
+            if let repaired = AgentProviderJSON.repaired(data), (try? JSONSerialization.jsonObject(with: repaired)) != nil {
+                data = repaired
+            } else if AgentProviderJSON.isStray(data) {
+                AgentLog.logger.info("provider_stray_output provider=\(self.provider.rawValue, privacy: .public) bytes=\(data.count, privacy: .public)")
+                return
+            }
+        }
         do {
             guard let message = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 throw AgentRuntimeError("Expected a JSON object from agent.")
@@ -880,19 +1359,26 @@ internal final class AgentRuntime: @unchecked Sendable {
                 claude.capturePlan(nativeID: request["tool_use_id"] as? String ?? id, name: "ExitPlanMode", input: request["input"])
             }
             approvals[id] = request
+            if let tool = request["tool_name"] as? String, tool != "ExitPlanMode", request["elicitation"] == nil,
+               try answerByPolicy(id, AgentPermissionRequests.claude(tool: tool, input: request["input"] as? [String: Any] ?? [:],
+                                                                      directory: launchDirectory ?? directory)) {
+                return
+            }
             if automaticallyAllows(request) {
                 try resolveApproval(id, allow: true, automatic: true)
                 return
             }
             let tool = request["tool_name"] as? String ?? "Tool approval"
+            let grant = Self.proposedGrant(request)
             // A subagent's request names the agent; its card says so and offers the same answers.
             let interaction = (request["agent_id"] as? String).map { agent in
-                claudeInteraction(id: id, tool: tool, origin: AgentRequestOrigin(agentID: agent, name: request["agent_type"] as? String))
+                claudeInteraction(id: id, tool: tool, grant: grant, origin: AgentRequestOrigin(agentID: agent, name: request["agent_type"] as? String))
             }
             if let interaction { interactions[id] = interaction }
             onEvent(.item(AgentChatItem(id: id, kind: .approval, text: tool,
                                        detail: agentRuntimeJSON(request["input"]), isComplete: false,
-                                       workContext: .init(requestKind: agentClaudeApprovalKind(tool)), interaction: interaction)))
+                                       workContext: .init(requestKind: agentClaudeApprovalKind(tool)), interaction: interaction,
+                                       grant: grant)))
             onEvent(.status(.waiting))
             return
         }
@@ -903,14 +1389,37 @@ internal final class AgentRuntime: @unchecked Sendable {
             }
             return
         }
+        lastFrame = Date()
         if type == "user", message["isReplay"] as? Bool == true, let input = message["uuid"] as? String {
             unconsumedClaudeInputs.remove(input.lowercased())
         }
+        let subtype = message["subtype"] as? String
+        if type == "system", subtype == "init" { claudeSessionStarted = true }
+        if type == "system", subtype == "session_state_changed" {
+            sessionStateSerial += 1
+            if message["state"] as? String == "idle", busy { endTurnIfResultMissing(serial: turnSerial, state: sessionStateSerial) }
+        }
+        if type == "system", subtype == "api_retry" {
+            retryAttempts = max(1, (message["attempt"] as? NSNumber)?.intValue ?? retryAttempts + 1)
+            onEvent(.activity(Self.claudeRetryActivity(message, attempt: retryAttempts)))
+        } else if retryAttempts > 0, type == "stream_event" || type == "assistant" {
+            // The request got through.
+            retryAttempts = 0
+            onEvent(.activity(nil))
+        }
+        if type == "stream_event" || type == "assistant" { awaitingFollowUps = false }
+        let messageID = Self.claudeMessageID(message)
+        if busy, let messageID, turnMessages.count < 1024 { turnMessages.insert(messageID) }
         // Output with no turn running is a turn Claude began itself, such as its answer
         // to a background agent that finished. It gets a turn, so it can be watched and stopped.
-        if !busy, ready, type == "stream_event" || type == "assistant",
+        // Only a new message begins one: the frames a stopped turn still flushes after its
+        // result, such as `message_stop`, or more of a message it was writing, belong to it.
+        if !busy, ready, type == "assistant" || (message["event"] as? [String: Any])?["type"] as? String == "message_start",
+           messageID.map({ !turnMessages.contains($0) }) ?? true,
            message["parent_tool_use_id"] == nil || message["parent_tool_use_id"] is NSNull {
+            turnMessages = messageID.map { [$0] } ?? []
             busy = true
+            turnSerial += 1
             providerInitiatedTurn = true
             interruptRequested = false
             claude.beginTurn()
@@ -925,9 +1434,79 @@ internal final class AgentRuntime: @unchecked Sendable {
         }
         claude.receive(message, source: source)
         if type == "result" {
+            guard busy else { return }
             if message["is_error"] as? Bool == true, !interruptRequested {
-                fail((message["errors"] as? [String])?.joined(separator: "\n") ?? message["result"] as? String ?? "Claude turn failed.")
-            } else { completeTurn() }
+                let failure = AgentFailureClassifier.claudeResult(message, provider: provider.name, resuming: resumingClaudeSession)
+                // A resumed session Claude no longer has can't carry this conversation on;
+                // its runtime ends, and the conversation continues in a new session.
+                if failure.kind == .sessionNotFound { return fail(failure) }
+                onEvent(.turnFailed(failure))
+            }
+            completeTurn()
+        }
+    }
+
+    /// The id of the message a Claude `assistant` frame or stream event belongs to, when it names one.
+    static func claudeMessageID(_ message: [String: Any]) -> String? {
+        let event = message["event"] as? [String: Any]
+        let owner = message["message"] as? [String: Any] ?? event?["message"] as? [String: Any]
+        return owner?["id"] as? String
+    }
+
+    /// Claude's `api_retry`: which attempt, of how many, when the next one goes, and why.
+    static func claudeRetryActivity(_ message: [String: Any], attempt: Int) -> AgentChatActivity {
+        let status = (message["error_status"] as? NSNumber)?.intValue
+        let delay = (message["retry_delay_ms"] as? NSNumber).map { max(0, $0.doubleValue) / 1000 }
+        let reason: String
+        switch (status, message["error"] as? String) {
+        case (529?, _), (_, "overloaded"?): reason = "Overloaded"
+        case (429?, _), (_, "rate_limit"?): reason = "Rate limited"
+        case (let code?, _) where code >= 500: reason = "Server error"
+        case (_, "authentication_failed"?): reason = "Authentication failed"
+        case (_, let error?) where !error.isEmpty && error.utf8.count <= 64:
+            reason = error.replacingOccurrences(of: "_", with: " ").prefix(1).uppercased() + error.replacingOccurrences(of: "_", with: " ").dropFirst()
+        default: reason = "Request failed"
+        }
+        let maxAttempts = (message["max_retries"] as? NSNumber)?.intValue
+        return AgentChatActivity(kind: .retrying, attempt: attempt, resumesAt: delay.map { Date().addingTimeInterval($0) },
+                                 message: status.map { "\(reason) (\($0))" } ?? reason,
+                                 maxAttempts: maxAttempts.flatMap { $0 > 0 ? $0 : nil })
+    }
+
+    /// Claude reported itself idle. Its result comes first, so a turn still running a moment
+    /// later lost it, or waits on follow-ups Claude won't answer: the turn ends, rather than
+    /// working until the user stops it.
+    private func endTurnIfResultMissing(serial: Int, state: Int) {
+        queue.asyncAfter(deadline: .now() + idleTurnGrace) { [weak self] in
+            guard let self, !self.closed, !self.failed, self.busy, self.turnSerial == serial,
+                  self.sessionStateSerial == state else { return }
+            AgentLog.logger.info("claude_turn_ended_idle followups=\(self.unconsumedClaudeInputs.count, privacy: .public)")
+            self.endTurnWithoutResult()
+        }
+    }
+
+    /// Ends a Claude turn whose result never came, or whose follow-ups were never answered.
+    private func endTurnWithoutResult() {
+        if !unconsumedClaudeInputs.isEmpty {
+            let count = unconsumedClaudeInputs.count
+            unconsumedClaudeInputs.removeAll()
+            onEvent(.item(AgentChatItem(kind: .notice, text: count == 1
+                ? "Claude finished without answering a follow-up. Send it again if it still matters."
+                : "Claude finished without answering \(count) follow-ups. Send them again if they still matter.")))
+        }
+        if !awaitingFollowUps { claude.receive(["type": "result", "subtype": "success", "is_error": false], source: nil) }
+        completeTurn()
+    }
+
+    /// After a result, Claude still owes follow-ups it hasn't echoed. A CLI that reports
+    /// neither them nor its idle state would leave the turn working forever, so a turn
+    /// silent for `followUpQuiet` ends.
+    private func watchFollowUps(serial: Int) {
+        queue.asyncAfter(deadline: .now() + followUpQuiet) { [weak self] in
+            guard let self, !self.closed, !self.failed, self.busy, self.awaitingFollowUps,
+                  self.turnSerial == serial, !self.unconsumedClaudeInputs.isEmpty else { return }
+            guard Date().timeIntervalSince(self.lastFrame) >= self.followUpQuiet else { return self.watchFollowUps(serial: serial) }
+            self.endTurnWithoutResult()
         }
     }
 
@@ -1003,8 +1582,10 @@ internal final class AgentRuntime: @unchecked Sendable {
             if turn["status"] as? String == "failed", !interruptRequested {
                 let error = turn["error"] as? [String: Any]
                 reportCodexUsageLimit(error)
-                fail(error?["message"] as? String ?? "Codex turn failed.")
-            } else { completeTurn() }
+                // The turn failed; Codex and its thread carry on for the next message.
+                onEvent(.turnFailed(AgentFailureClassifier.codexError(error)))
+            }
+            completeTurn()
         }
         if method == "error", params["willRetry"] as? Bool == true {
             retryAttempts += 1
@@ -1018,20 +1599,32 @@ internal final class AgentRuntime: @unchecked Sendable {
         }
         if method == "error", params["willRetry"] as? Bool != true, !interruptRequested {
             let error = params["error"] as? [String: Any]
-            reportCodexUsageLimit(error)
-            fail(error?["message"] as? String ?? "Codex reported an error.")
+            let failure = AgentFailureClassifier.codexError(error)
+            if busy {
+                reportCodexUsageLimit(error)
+                // Codex gave up on the turn; it and its thread carry on for the next message.
+                onEvent(.turnFailed(failure))
+                completeTurn()
+            } else {
+                onEvent(.item(AgentChatItem(kind: .notice, text: failure.message, detail: failure.detail,
+                                            workContext: .init(itemType: "error", sourceStatus: "failed"), failure: failure)))
+            }
         }
     }
 
     private func completeTurn() {
         cancelApplicationTools()
+        turnSerial += 1
         if provider == .claude, !unconsumedClaudeInputs.isEmpty {
             // Claude answers the remaining follow-ups in a turn of their own.
             claude.beginTurn()
             finishApprovals()
+            awaitingFollowUps = true
+            watchFollowUps(serial: turnSerial)
             onEvent(.status(.working))
             return
         }
+        awaitingFollowUps = false
         let deferred = deferredSends
         deferredSends.removeAll()
         providerInitiatedTurn = false
@@ -1087,17 +1680,29 @@ internal final class AgentRuntime: @unchecked Sendable {
         for completion in completions { completion(.failure(error)) }
     }
 
-    private func fail(_ message: String) {
+    /// Ends the runtime for a failure it can't carry on after, such as its process exiting,
+    /// a broken protocol or a handshake refused. A failed turn is `.turnFailed` instead.
+    private func fail(_ failure: AgentTurnFailure) {
         guard !failed, !closed else { return }
         failed = true
         cancelApplicationTools()
         busy = false
-        resolveDeferredSends(AgentRuntimeError(message))
+        let error = AgentFailureError(failure: failure)
+        resolveDeferredSends(error)
         process?.stop()
         finishApprovals()
-        onEvent(.failure(message))
+        onEvent(.runtimeFailed(failure))
         onEvent(.status(.failed))
-        resolvePending(AgentRuntimeError(message))
+        resolvePending(error)
+    }
+
+    private func fail(_ message: String) {
+        fail(AgentFailureClassifier.classify(message, provider: provider.name))
+    }
+
+    private func fail(_ error: Error) {
+        if let typed = error as? AgentFailureError { return fail(typed.failure) }
+        fail(error.localizedDescription)
     }
 
     deinit { process?.stop() }
@@ -1258,7 +1863,7 @@ extension AgentRuntime {
             onEvent(.item(item))
             if tools.concurrentTools.contains(call.name) { startApplicationTool(call.id) }
             else { applicationQueue.append(call.id); drainApplicationTools() }
-        } catch { fail(error.localizedDescription) }
+        } catch { fail(error) }
     }
 
     private func drainApplicationTools() {
@@ -1337,7 +1942,7 @@ extension AgentRuntime {
         onEvent(result.images.isEmpty ? .item(pending.item) : .toolItem(pending.item, images: result.images))
         if !closed, !failed {
             do { for reply in replies { try write(reply(result)) } }
-            catch { fail(error.localizedDescription) }
+            catch { fail(error) }
         }
         drainApplicationTools()
         // Keep enough completed call IDs to deduplicate provider retries without growing forever.
@@ -1390,7 +1995,17 @@ extension AgentRuntime {
         approval["wireID"] = wireID
         approval["method"] = method
         let permissions = method == "item/permissions/requestApproval"
-        let (decisions, values) = permissions ? Self.permissionDecisions() : Self.codexDecisions(method: method, params: params)
+        let (offered, offeredValues) = permissions ? Self.permissionDecisions() : Self.codexDecisions(method: method, params: params)
+        let (kept, keptValues, held) = heldStandingDecisions(method: method, params: params, decisions: offered, values: offeredValues)
+        var decisions = kept, values = keptValues
+        // Every card can refuse the request: offered no refusal, a Decline of AgentKit's own
+        // answers it with an error, as a request AgentKit can't show is refused.
+        if !decisions.contains(where: { $0.kind == .decline || $0.kind == .cancel }), values["decline"] == nil {
+            decisions.append(.init(id: "decline", kind: .decline, label: "Decline", consequence: "Refuses it; the agent carries on without it."))
+            values["decline"] = NSNull()
+        }
+        // As JSON, like the rest of the request it is kept with.
+        if let held, let rule = held.rule { approval["heldGrant"] = ["rule": rule, "exact": held.exact == true] }
         guard !decisions.isEmpty else {
             try write(["id": wireID, "error": ["code": -32602, "message": "AgentKit can't show any of the decisions offered for this request."]])
             onEvent(.item(AgentChatItem(kind: .notice, text: "Codex asked for an approval with no decision AgentKit can show, so it was refused.")))
@@ -1418,6 +2033,9 @@ extension AgentRuntime {
             scope: scope, requested: requested.isEmpty ? nil : Array(requested.prefix(64)), decisions: decisions, origin: origin(params))
         approvals[id] = approval
         interactions[id] = interaction
+        if try answerByPolicy(id, AgentPermissionRequests.codex(method: method, params: params, directory: launchDirectory ?? directory)) {
+            return
+        }
         if automaticallyAllows(approval), let allow = interaction.only(.allowOnce) {
             try writeCodexDecision(id, approval: approval, decision: allow.id)
             finishDecision(id, approval: approval, decision: allow, automatic: true)
@@ -1454,14 +2072,15 @@ extension AgentRuntime {
                 case "acceptWithExecpolicyAmendment":
                     let prefix = (body["execpolicy_amendment"] as? [String])?.joined(separator: " ") ?? ""
                     decision = .init(id: key, kind: .allowAlways, label: prefix.isEmpty ? "Always allow" : "Always allow “\(prefix.prefix(60))”",
-                                     consequence: "Runs it, and adds a rule so commands starting with it run without asking.")
+                                     consequence: "Runs it, and adds a rule to Codex's own settings so commands starting with it run without asking, in later conversations too.")
                 case "applyNetworkPolicyAmendment":
                     let amendment = body["network_policy_amendment"] as? [String: Any] ?? [:]
                     let host = amendment["host"] as? String ?? "this host"
                     let allow = amendment["action"] as? String == "allow"
                     decision = .init(id: key, kind: allow ? .allowAlways : .decline,
                                      label: (allow ? "Always allow " : "Always block ") + String(host.prefix(60)),
-                                     consequence: allow ? "Adds a rule allowing connections to \(host)." : "Adds a rule refusing connections to \(host).")
+                                     consequence: allow ? "Adds a rule to Codex's own settings allowing connections to \(host), in later conversations too."
+                                         : "Adds a rule refusing connections to \(host).")
                 default: decision = nil
                 }
             } else { decision = nil }
@@ -1470,6 +2089,49 @@ extension AgentRuntime {
             values[decision.id] = value
         }
         return (decisions, values)
+    }
+
+    /// The tool name AgentKit's own grants for Codex commands carry, matched as shell commands.
+    static let codexCommandTool = "Bash"
+    /// The grant `heldStandingDecisions` kept with a Codex request.
+    static func heldGrant(_ approval: [String: Any]) -> AgentApprovalGrant? {
+        guard let held = approval["heldGrant"] as? [String: Any], let rule = held["rule"] as? String else { return nil }
+        if held["exact"] as? Bool == true { return .command(rule, tool: codexCommandTool) }
+        return rule.hasSuffix(":*") ? .commandPrefix(String(rule.dropLast(2)), tool: codexCommandTool) : nil
+    }
+
+    /// The decision that stands for a standing approval AgentKit keeps rather than Codex.
+    static let heldStandingDecision = "agentkitConversation"
+
+    /// The decisions to offer while the host has a permission policy. Codex keeps a
+    /// standing approval itself, for the session or in its exec-policy rules for every
+    /// later session, and stops asking about what it covers, so the policy would never see
+    /// those calls. Instead a command is answered once and AgentKit keeps the grant, as for
+    /// Claude: an exact command, or the prefix Codex proposed when AgentKit's strict matcher
+    /// offers it, weighed after the policy. Other standing allows, such as for file changes,
+    /// more permissions or a network host, aren't offered. Without a policy Codex's own
+    /// choices stand, as the person sees them on the card.
+    private func heldStandingDecisions(method: String, params: [String: Any], decisions: [AgentApprovalDecision],
+                                       values: [String: Any]) -> ([AgentApprovalDecision], [String: Any], AgentApprovalGrant?) {
+        guard launch.permissionPolicy != nil else { return (decisions, values, nil) }
+        let standing = { (decision: AgentApprovalDecision) in decision.kind == .allowSession || decision.kind == .allowAlways }
+        guard decisions.contains(where: standing) else { return (decisions, values, nil) }
+        var kept = decisions.filter { !standing($0) }, values = values
+        for decision in decisions where standing(decision) { values[decision.id] = nil }
+        let request = AgentPermissionRequests.codex(method: method, params: params, directory: launchDirectory ?? directory)
+        guard request.kind == .command, let command = request.command, !command.isEmpty, command.utf8.count <= 4096,
+              let once = kept.firstIndex(where: { $0.kind == .allowOnce }) else { return (kept, values, nil) }
+        let proposed = (params["availableDecisions"] as? [Any] ?? []).lazy
+            .compactMap { (($0 as? [String: Any])?["acceptWithExecpolicyAmendment"] as? [String: Any])?["execpolicy_amendment"] as? [String] }
+            .compactMap { AgentApprovalGrant.commandPrefix($0.joined(separator: " "), tool: Self.codexCommandTool) }
+            .first { $0.covers(tool: Self.codexCommandTool, subject: command) }
+        let grant = proposed ?? .command(command, tool: Self.codexCommandTool)
+        guard grant.covers(tool: Self.codexCommandTool, subject: command) else { return (kept, values, nil) }
+        kept.insert(.init(id: Self.heldStandingDecision, kind: .allowSession, label: "Allow in this conversation",
+                          consequence: "Runs it, and allows \(grant.summary) without asking for the rest of this conversation; the app's policy is still asked first."),
+                    at: kept.index(after: once))
+        values[Self.heldStandingDecision] = values[kept[once].id]
+        return (kept, values, grant)
     }
 
     /// A permission grant reaches this turn or the whole session; declining grants nothing.
@@ -1503,14 +2165,15 @@ extension AgentRuntime {
         return AgentRequestOrigin(threadID: thread, agentID: thread, toolUseID: childThreads[thread])
     }
 
-    fileprivate func claudeInteraction(id: String, tool: String, origin: AgentRequestOrigin) -> AgentApprovalRequest {
+    fileprivate func claudeInteraction(id: String, tool: String, grant: AgentApprovalGrant?, origin: AgentRequestOrigin) -> AgentApprovalRequest {
         var decisions: [AgentApprovalDecision] = [.init(id: "allow", kind: .allowOnce, label: "Allow")]
-        if AgentApprovalScope.canAlwaysAllow(tool) {
+        if let grant {
             decisions.append(.init(id: "allowAlways", kind: .allowSession, label: "Always Allow",
-                                   consequence: "Lets \(tool) run without asking for the rest of this conversation."))
+                                   consequence: "Allows \(grant.summary) without asking for the rest of this conversation."))
         }
         decisions.append(.init(id: "deny", kind: .decline, label: "Deny"))
-        return AgentApprovalRequest(method: "can_use_tool", providerRequestID: .string(id), summary: tool, decisions: decisions, origin: origin)
+        return AgentApprovalRequest(method: "can_use_tool", providerRequestID: .string(id), summary: tool,
+                                    scope: grant.map { "Always Allow covers \($0.summary)" }, decisions: decisions, origin: origin)
     }
 
     /// An MCP server's elicitation: a form of primitive fields becomes the native question
@@ -1616,15 +2279,25 @@ extension AgentRuntime {
                 throw AgentRuntimeError(self.decided[id] != nil ? "This request was already answered." : "This request is no longer pending.")
             }
             if self.provider == .claude {
-                if decision == "allowAlways", let tool = approval["tool_name"] as? String {
-                    self.alwaysAllowedTools.insert(tool)
-                }
+                let proposal = decision == "allowAlways" ? Self.proposedGrant(approval) : nil
+                if decision == "allowAlways", proposal == nil { throw AgentRuntimeError("This request can only be allowed once.") }
                 try self.resolveClaude(id, approval: approval, allow: chosen.kind.allows)
+                self.finishDecision(id, approval: approval, decision: chosen, automatic: false)
+                if let proposal { try self.grant(proposal) }
+            } else if self.launch.permissionPolicy != nil, chosen.kind == .allowSession || chosen.kind == .allowAlways,
+                      decision != Self.heldStandingDecision {
+                // Offered before the host set its policy: answered once, and nothing is kept,
+                // so the policy sees the next call.
+                guard let once = interaction.only(.allowOnce) else {
+                    throw AgentRuntimeError("While the app's permission policy is on, Codex can only be allowed once here.")
+                }
+                try self.writeCodexDecision(id, approval: approval, decision: once.id)
+                self.finishDecision(id, approval: approval, decision: once, automatic: false)
             } else {
                 try self.writeCodexDecision(id, approval: approval, decision: decision)
+                self.finishDecision(id, approval: approval, decision: chosen, automatic: false)
+                if decision == Self.heldStandingDecision, let held = Self.heldGrant(approval) { try self.grant(held) }
             }
-            self.finishDecision(id, approval: approval, decision: chosen, automatic: false)
-            if self.provider == .claude, decision == "allowAlways" { try self.allowPendingAutomatically() }
         }
     }
 
@@ -1701,6 +2374,11 @@ extension AgentRuntime {
         }
         let values = approval["decisionValues"] as? [String: Any] ?? [:]
         guard let value = values[decision] else { throw AgentRuntimeError("Codex didn't offer that decision.") }
+        if value is NSNull {
+            // AgentKit's own Decline, for a request Codex offered no refusal for.
+            try write(["id": wireID, "error": ["code": -32000, "message": "The person declined this request."]])
+            return
+        }
         if approval["method"] as? String == "item/permissions/requestApproval" {
             let granted: Any = decision == "decline" ? [String: Any]() : approval["permissions"] ?? [String: Any]()
             try write(["id": wireID, "result": ["permissions": granted, "scope": decision == "session" ? "session" : "turn"]])
@@ -1710,7 +2388,8 @@ extension AgentRuntime {
     }
 
     /// Records a decision sent, on the card and in its history.
-    fileprivate func finishDecision(_ id: String, approval: [String: Any], decision: AgentApprovalDecision, automatic: Bool) {
+    fileprivate func finishDecision(_ id: String, approval: [String: Any], decision: AgentApprovalDecision, automatic: Bool,
+                                    text: String? = nil) {
         approvals.removeValue(forKey: id)
         decided[id] = decision.id
         if decided.count > 512 { decided = [id: decision.id] }
@@ -1721,7 +2400,7 @@ extension AgentRuntime {
         var interaction = interactions.removeValue(forKey: id)
         interaction?.chosen = decision.id
         interaction?.outcome = automatic ? .automatic : .decided
-        let text = automatic ? "Automatically approved" : Self.recorded(decision)
+        let text = text ?? (automatic ? "Automatically approved" : Self.recorded(decision))
         onEvent(.item(AgentChatItem(id: id, kind: .approval, text: text, interaction: interaction)))
         onEvent(.status(approvals.isEmpty && questions.isEmpty ? (busy ? .working : .idle) : .waiting))
     }

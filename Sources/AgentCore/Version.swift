@@ -1,58 +1,26 @@
+/// The sizes AgentKit bounds what it reads, keeps and sends by, so a misbehaving agent or
+/// transport can't make a backend or the conversation hold unbounded data.
 public enum AgentLimits {
-    /// The largest frame payload, unless a connection sets a smaller one.
+    /// The largest encoded message, such as a snapshot or reply, a transport carries; a
+    /// connection may set a smaller one.
     public static let maxFrame = 16 * 1024 * 1024
-    public static let maxCols: UInt16 = 4096
-    public static let maxRows: UInt16 = 1024
-    public static let maxLinkSpans = 1024
-    public static let maxLinkURI = 2048
-    /// The most an OSC 52 clipboard write carries.
-    public static let maxClipboardText = 1024 * 1024
-    /// The most one input write carries.
-    public static let maxInput = 1024 * 1024
+    /// The longest path, in UTF-8 bytes, that requests and provider settings accept.
     public static let maxPathBytes = 4096
-    public static let maxGraphicsBytes = 8 * 1024 * 1024
-    public static let maxGraphicsPlacements = 1024
-    public static let catalogPageSize = 128
-    public static let maxProjects = 4096
-    /// The most tabs a server keeps, across its projects.
-    public static let maxTabs = 1024
-    public static let maxPanesPerTab = 64
-    public static let maxHistoryPage = 500
-    public static let maxAttachHistory = 200
-    public static let maxSearchQuery = 256
-    public static let maxSearchScannedRows: UInt64 = 2000
-    public static let maxSessionReferences = 16_384
-    public static let activityHistoryLimit = 200
-    /// The most a terminal notification's title or text keeps, in bytes.
-    public static let maxNotificationText = 1024
+    /// The largest file AgentKit reads or writes for the conversation, such as one opened
+    /// from a tool call or saved from a code block.
     public static let maxFileBytes = 5 * 1024 * 1024
+    /// The most entries a folder may have for AgentKit to list it.
     public static let maxFileEntries = 16_384
+    /// The most UTF-8 bytes of paths a folder listing may hold; a larger folder is refused.
     public static let maxFilePathBytes = 2 * 1024 * 1024
+    /// The most changed paths a file change notice lists before it asks for a rescan instead.
     public static let maxFileChanges = 256
+    /// The most paths a file search returns, whatever limit the request asks for.
     public static let maxFileSearchResults = 100_000
     /// Content search matches kept per file.
     public static let maxMatchesPerFile = 200
-    public static let maxExecOutput = 4 * 1024 * 1024
-    public static let maxExecTimeoutMs: UInt32 = 300_000
-    public static let maxUploadChunk = 1024 * 1024
-    public static let maxUploadBytes: UInt64 = 100 * 1024 * 1024
-    public static let maxUploadName = 1024
+    /// The most environment variables a provider may set for its agent.
     public static let maxEnvironmentVariables = 128
+    /// The most bytes of names and values those variables may hold together.
     public static let maxEnvironmentBytes = 64 * 1024
-    public static let maxDevices = 64
-    /// The most tunnels one connection keeps open.
-    public static let maxTunnelsPerConnection = 256
-    /// The most one `stream` frame carries.
-    public static let maxStreamChunk = 64 * 1024
-    /// The bytes each direction of a tunnel may send before the reader grants credit.
-    public static let tunnelWindow: UInt32 = 512 * 1024
-    public static let maxTunnelHost = 255
-    /// The most input one simulator message carries.
-    public static let maxSimulatorInput = 1024
-    /// The most simulators a listing returns.
-    public static let maxSimulatorList = 1024
-    public static let maxDeviceName = 64
-    public static let maxPairingHosts = 8
-    public static let defaultRemotePort: UInt16 = 7419
-    public static let maxHistoryBudgetBytes: UInt64 = 64 * 1024 * 1024 * 1024
 }

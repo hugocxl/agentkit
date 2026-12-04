@@ -1,0 +1,37 @@
+{"agentkitRecording":1,"provider":"codex","wire":"codex-app-server"}
+// The host sets its permission policy while a conversation already runs (review 3 M1). Codex
+// in Full access started without one, so it asked about nothing. From its next turn Codex is
+// asked to request approval again, and the policy, read at each request, denies the network.
+{"host":"setAccess","mode":"fullAccess"}
+{"await":{"status":"idle"}}
+{"host":"send","text":"List the files"}
+{"d":"launch"}
+{"d":"out","json":{"id":1,"method":"initialize"}}
+{"d":"in","json":{"id":1,"result":{}}}
+{"d":"out","json":{"method":"initialized"}}
+{"d":"out","match":{"id":2,"method":"thread/start","params":{"approvalPolicy":"never","sandbox":"danger-full-access"}}}
+{"d":"in","json":{"id":2,"result":{"thread":{"id":"thread-late"}}}}
+{"d":"out","json":{"id":3,"method":"config/read"}}
+{"d":"in","json":{"id":3,"result":{"config":{"model":"gpt-5-codex"}}}}
+{"d":"out","json":{"id":4,"method":"model/list"}}
+{"d":"in","json":{"id":4,"result":{"data":[{"id":"gpt-5-codex","model":"gpt-5-codex","isDefault":true}]}}}
+{"d":"out","match":{"id":5,"method":"turn/start","params":{"approvalPolicy":"never"}}}
+{"d":"in","json":{"id":5,"result":{"turn":{"id":"turn-1"}}}}
+{"d":"in","json":{"method":"turn/started","params":{"turn":{"id":"turn-1"}}}}
+{"d":"in","json":{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg-1","text":"Two files."}}}}
+{"d":"in","json":{"method":"turn/completed","params":{"turn":{"id":"turn-1","status":"completed","error":null}}}}
+{"await":{"status":"idle","assistant":["Two files."]}}
+{"host":"policy","name":"offline"}
+{"host":"send","text":"Install the dependencies"}
+{"d":"out","json":{"id":6,"method":"config/read"}}
+{"d":"in","json":{"id":6,"result":{"config":{"model":"gpt-5-codex"}}}}
+{"d":"out","json":{"id":7,"method":"model/list"}}
+{"d":"in","json":{"id":7,"result":{"data":[{"id":"gpt-5-codex","model":"gpt-5-codex","isDefault":true}]}}}
+{"d":"out","match":{"id":8,"method":"turn/start","params":{"approvalPolicy":"untrusted"}}}
+{"d":"in","json":{"id":8,"result":{"turn":{"id":"turn-2"}}}}
+{"d":"in","json":{"method":"turn/started","params":{"turn":{"id":"turn-2"}}}}
+{"d":"in","json":{"id":"net","method":"item/commandExecution/requestApproval","params":{"itemId":"cmd-1","turnId":"turn-2","command":"npm install","networkApprovalContext":{"host":"registry.npmjs.org"},"availableDecisions":["accept","decline","cancel"]}}}
+{"d":"out","json":{"id":"net","result":{"decision":"decline"}}}
+{"d":"in","json":{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg-2","text":"The network is off limits here."}}}}
+{"d":"in","json":{"method":"turn/completed","params":{"turn":{"id":"turn-2","status":"completed","error":null}}}}
+{"expect":{"status":"idle","approvals":["The app's permission policy denied this: This app keeps agents offline (registry.npmjs.org)."],"assistant":["Two files.","The network is off limits here."]}}

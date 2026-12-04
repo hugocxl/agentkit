@@ -1,0 +1,107 @@
+{
+  "directory": "/tmp",
+  "hasSuccessfulTurn": true,
+  "snapshot": {
+    "accessMode": "fullAccess",
+    "items": [
+      {
+        "createdAt": 818077398.459376,
+        "id": "67585498-4056-48FB-BBCF-70FC7392EC25",
+        "isComplete": true,
+        "kind": "user",
+        "text": "List the files",
+        "updatedAt": 818077398.459376,
+        "workContext": {
+          "itemType": "user_message",
+          "runID": "native-turn:67585498-4056-48FB-BBCF-70FC7392EC25"
+        }
+      },
+      {
+        "createdAt": 818077398.459963,
+        "id": "assistant-1",
+        "isComplete": true,
+        "kind": "assistant",
+        "text": "Here are the files.",
+        "updatedAt": 818077398.459963,
+        "workContext": {
+          "itemType": "assistant_message",
+          "runID": "native-turn:67585498-4056-48FB-BBCF-70FC7392EC25"
+        }
+      },
+      {
+        "createdAt": 818077398.460019,
+        "id": "tool-1",
+        "isComplete": true,
+        "kind": "tool",
+        "text": "ls",
+        "tool": {
+          "category": "command",
+          "exitCode": 0,
+          "input": "ls",
+          "name": "Bash",
+          "output": "README.md\n",
+          "presentation": "command",
+          "status": "completed"
+        },
+        "updatedAt": 818077398.460019,
+        "workContext": {
+          "itemType": "command_execution",
+          "runID": "native-turn:67585498-4056-48FB-BBCF-70FC7392EC25"
+        }
+      },
+      {
+        "createdAt": 818077398.460479,
+        "id": "9B4F55EF-205C-4BD2-A09C-2403F47B258D",
+        "isComplete": true,
+        "kind": "user",
+        "text": "Now explain them",
+        "updatedAt": 818077398.460479,
+        "workContext": {
+          "itemType": "user_message",
+          "runID": "native-turn:9B4F55EF-205C-4BD2-A09C-2403F47B258D"
+        }
+      },
+      {
+        "id": "B0AEE18E-4BBB-4AF8-9575-F586C4A7339A",
+        "isComplete": true,
+        "kind": "notice",
+        "text": "Agent interrupted."
+      }
+    ],
+    "project": "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+    "provider": "claude",
+    "providerSession": "0f6a3c1e-claude-session",
+    "queuePaused": true,
+    "queuedPrompts": [
+      {
+        "attachments": [],
+        "id": "7d8e9f0a-1b2c-4d3e-8f4a-5b6c7d8e9f0a",
+        "revision": 0,
+        "state": "queued",
+        "text": "Then summarize"
+      }
+    ],
+    "revision": 10,
+    "session": "6b1f2a9e-3c4d-4e5f-8a7b-9c0d1e2f3a4b",
+    "status": "idle",
+    "turns": [
+      {
+        "completedAt": 818077398.46014,
+        "outcome": "completed",
+        "rewindable": true,
+        "startedAt": 818077398.459422,
+        "status": "idle",
+        "userItemID": "67585498-4056-48FB-BBCF-70FC7392EC25"
+      },
+      {
+        "completedAt": 818077398.462518,
+        "outcome": "interrupted",
+        "rewindable": false,
+        "startedAt": 818077398.460485,
+        "status": "idle",
+        "userItemID": "9B4F55EF-205C-4BD2-A09C-2403F47B258D"
+      }
+    ]
+  },
+  "turnForkPoints": {}
+}

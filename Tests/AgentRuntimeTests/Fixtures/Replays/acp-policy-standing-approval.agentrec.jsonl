@@ -1,0 +1,23 @@
+{"agentkitRecording":1,"provider":"opencode","wire":"acp"}
+// An ACP agent's “always allow” while the host has a permission policy (review 4 H2). The
+// agent would stop asking about matching calls, out of the policy's sight, so AgentKit
+// answers its one-time allow and keeps the grant itself: the same command then runs
+// unasked, after the policy, and a `git push` the policy denies is still denied.
+{"host":"send","text":"Check the status"}
+{"d":"launch"}
+{"d":"out","json":{"jsonrpc":"2.0","id":1,"method":"initialize"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}}
+{"d":"out","json":{"jsonrpc":"2.0","id":2,"method":"session/new"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-standing"}}}
+{"d":"out","json":{"jsonrpc":"2.0","id":3,"method":"session/prompt"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":"acp-standing","toolCall":{"toolCallId":"call-1","title":"git status","kind":"execute","rawInput":{"command":"git status"}},"options":[{"optionId":"once","name":"Allow","kind":"allow_once"},{"optionId":"always","name":"Always allow","kind":"allow_always"},{"optionId":"no","name":"Reject","kind":"reject_once"}]}}}
+{"await":{"approvalPending":true,"status":"waiting"}}
+{"host":"decideStanding"}
+{"d":"out","match":{"id":7,"result":{"outcome":{"outcome":"selected","optionId":"once"}}}}
+{"d":"in","json":{"jsonrpc":"2.0","id":8,"method":"session/request_permission","params":{"sessionId":"acp-standing","toolCall":{"toolCallId":"call-2","title":"git status","kind":"execute","rawInput":{"command":"git status"}},"options":[{"optionId":"once","name":"Allow","kind":"allow_once"},{"optionId":"always","name":"Always allow","kind":"allow_always"},{"optionId":"no","name":"Reject","kind":"reject_once"}]}}}
+{"d":"out","match":{"id":8,"result":{"outcome":{"outcome":"selected","optionId":"once"}}}}
+{"d":"in","json":{"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{"sessionId":"acp-standing","toolCall":{"toolCallId":"call-3","title":"git push","kind":"execute","rawInput":{"command":"git push --force"}},"options":[{"optionId":"once","name":"Allow","kind":"allow_once"},{"optionId":"always","name":"Always allow","kind":"allow_always"},{"optionId":"no","name":"Reject","kind":"reject_once"}]}}}
+{"d":"out","match":{"id":9,"result":{"outcome":{"outcome":"selected","optionId":"no"}}}}
+{"d":"in","json":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-standing","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Pushing isn't allowed."}}}}}
+{"d":"in","json":{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}}
+{"expect":{"status":"idle","approvals":["Approved for the session","Automatically approved","The app's permission policy denied this: No pushing."],"assistant":["Pushing isn't allowed."]}}

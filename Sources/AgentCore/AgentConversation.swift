@@ -37,8 +37,23 @@ public enum AgentConversationRequest: Codable, Hashable, Sendable {
     /// Records the file changes of the turn begun by user message `turn` again, from its
     /// original baseline, after recording them failed.
     case retryCheckpoint(session: SessionId, turn: String)
+    /// Stops one background task or agent, by `AgentSubagent.id`, leaving the conversation
+    /// and its other work running. Replies `snapshot`, with the agent marked
+    /// `stopRequested` until the provider says it ended. Providers that can't stop one
+    /// task answer `unsupported`.
+    case stopTask(session: SessionId, task: String)
+    /// The host showed the conversation as of `revision`: a finished or failed turn's
+    /// `AgentChatSnapshot.attention` from then or before ends. Requests and questions
+    /// still waiting for an answer keep theirs. Replies `snapshot`.
+    case markSeen(session: SessionId, revision: UInt64)
+    /// Sets the provider's own permission mode, such as Claude Code's Accept edits, beside
+    /// the access mode; nil returns to the provider's default. It applies from the next
+    /// message. Replies `snapshot`; a backend refuses a mode its provider lacks, or one the
+    /// host's permission policy rules out, with `unsupported` and the reason.
+    case setNativePermissionMode(session: SessionId, mode: AgentNativePermissionMode?)
 }
 
+/// The answer to an `AgentConversationRequest`, one case for each kind of request.
 public enum AgentConversationReply: Codable, Hashable, Sendable {
     case subagentSteps(AgentSubagentSteps)
     case revert(AgentRevertReply)
@@ -58,6 +73,7 @@ public struct AgentRewindReply: Codable, Hashable, Sendable {
     /// The files put back, or those changed since that stopped it.
     public var files: AgentRevertReply
 
+    /// A reply; `snapshot` is nil when conflicts stopped the rewind.
     public init(snapshot: AgentChatSnapshot?, files: AgentRevertReply = AgentRevertReply()) {
         self.snapshot = snapshot
         self.files = files
@@ -67,14 +83,19 @@ public struct AgentRewindReply: Codable, Hashable, Sendable {
 /// Archived items in conversation order: `items` start at archive position `start`, of
 /// `total` archived. Items dropped before the archive existed aren't in it.
 public struct AgentEarlierItems: Codable, Hashable, Sendable {
+    /// The archived items of this page, oldest first.
     public var items: [AgentChatItem]
+    /// The archive position of the first item in `items`.
     public var start: Int
+    /// How many items the archive holds.
     public var total: Int
 
+    /// One page of archived items.
     public init(items: [AgentChatItem], start: Int, total: Int) {
         self.items = items; self.start = start; self.total = total
     }
 
+    /// The most items one page holds.
     public static let maxItems = 100
     /// A page stops before this many bytes of items, whatever `limit` asked for.
     public static let maxBytes = 4 * 1024 * 1024
@@ -85,15 +106,19 @@ public struct AgentEarlierItems: Codable, Hashable, Sendable {
 
 /// A tool's whole output, up to `maximumBytes`.
 public struct AgentToolOutput: Codable, Hashable, Sendable {
+    /// The ID of the tool row the output belongs to.
     public var item: String
+    /// The output, cut to `maximumBytes` when it was longer.
     public var text: String
     /// The output was longer than the part kept.
     public var truncated: Bool
 
+    /// A tool's output for `item`.
     public init(item: String, text: String, truncated: Bool = false) {
         self.item = item; self.text = text; self.truncated = truncated
     }
 
+    /// The most output bytes kept and sent.
     public static let maximumBytes = 4 * 1024 * 1024
     /// The most `text` takes as JSON, half a frame, since escaping can multiply it.
     public static let maximumEncodedBytes = AgentLimits.maxFrame / 2
@@ -106,10 +131,12 @@ public struct AgentToolOutput: Codable, Hashable, Sendable {
 public struct AgentChatDelta: Codable, Hashable, Sendable {
     /// The conversation now; `items` holds only the changed ones.
     public var snapshot: AgentChatSnapshot
+    /// The revision of the snapshot the delta applies to.
     public var since: UInt64
     /// Every item now, in order.
     public var itemIDs: [String]
 
+    /// A delta from revision `since`, with `snapshot` holding only the items that changed.
     public init(snapshot: AgentChatSnapshot, since: UInt64, itemIDs: [String]) {
         self.snapshot = snapshot
         self.since = since
@@ -139,12 +166,15 @@ public struct AgentChatDelta: Codable, Hashable, Sendable {
 /// What a revert did. With `conflicts`, nothing changed: those files no longer match
 /// what the turn left, and reverting them needs `force`.
 public struct AgentRevertReply: Codable, Hashable, Sendable {
+    /// The files put back as they were.
     public var reverted: [String]
+    /// The files that changed again since the turn and so were left alone.
     public var conflicts: [String]
     /// Files already as they were before the turn, as after another client's revert; they
     /// needed no change. Nil from runtimes that predate it.
     public var unchanged: [String]?
 
+    /// A revert's result.
     public init(reverted: [String] = [], conflicts: [String] = [], unchanged: [String]? = nil) {
         self.reverted = reverted
         self.conflicts = conflicts
@@ -156,7 +186,9 @@ public struct AgentRevertReply: Codable, Hashable, Sendable {
 /// saves them with the conversation, bounded, so a finished agent's steps outlast its
 /// provider process and a server restart; earlier servers held them only in memory.
 public struct AgentSubagentSteps: Codable, Hashable, Sendable {
+    /// The ID of the tool call that started the agent.
     public var toolUseID: String
+    /// The steps in order, oldest first.
     public var items: [AgentChatItem]
     /// The steps' revision, as `AgentSubagent.stepsRevision` reports it.
     public var revision: UInt64?
@@ -170,6 +202,7 @@ public struct AgentSubagentSteps: Codable, Hashable, Sendable {
     /// that predates saving them, or gave way to newer agents'.
     public var unavailable: Bool?
 
+    /// A page of an agent's steps; the position fields are optional because earlier servers sent none.
     public init(toolUseID: String, items: [AgentChatItem], revision: UInt64? = nil, start: Int? = nil,
                 total: Int? = nil, omitted: Int? = nil, unavailable: Bool? = nil) {
         self.toolUseID = toolUseID
@@ -183,24 +216,29 @@ public struct AgentSubagentSteps: Codable, Hashable, Sendable {
 
     /// One reply's bounds.
     public static let maxItems = 200
+    /// The most bytes of items one reply holds.
     public static let maxBytes = 256 * 1024
     /// What the server keeps of one agent, newest first.
     public static let savedItems = 2000
+    /// The most bytes of steps the server keeps for one agent.
     public static let savedBytes = 4 * 1024 * 1024
     /// Agents a conversation keeps steps for, most recently changed first.
     public static let savedAgents = 64
 }
 
 extension AgentConversationRequest {
+    /// The conversation the request is about, whichever kind it is.
     public var session: SessionId {
         switch self {
         case .subagentSteps(let session, _), .revert(let session, _, _, _), .readSince(let session, _),
              .fork(let session, _, _, _), .toolOutput(let session, _), .earlier(let session, _, _),
              .subagentStepsPage(let session, _, _, _),
-             .rewind(let session, _, _, _, _, _), .retryCheckpoint(let session, _): session
+             .rewind(let session, _, _, _, _, _), .retryCheckpoint(let session, _),
+             .stopTask(let session, _), .markSeen(let session, _), .setNativePermissionMode(let session, _): session
         }
     }
 
+    /// Throws `.badRequest` when an ID, path list or limit is outside what a server accepts, so a transport can refuse a request before acting on it.
     public func validate() throws(ErrorCode) {
         switch self {
         case .subagentSteps(_, let toolUseID):
@@ -222,11 +260,17 @@ extension AgentConversationRequest {
             guard session != archive, !at.isEmpty, at.utf8.count <= 1024 else { throw .badRequest }
         case .retryCheckpoint(_, let turn):
             guard !turn.isEmpty, turn.utf8.count <= 1024 else { throw .badRequest }
+        case .stopTask(_, let task):
+            guard !task.isEmpty, task.utf8.count <= 1024 else { throw .badRequest }
+        case .markSeen: break
+        case .setNativePermissionMode(_, let mode):
+            guard (mode?.rawValue.utf8.count ?? 0) <= 64 else { throw .badRequest }
         }
     }
 }
 
 extension AgentConversationReply {
+    /// Throws `.badRequest` when a reply is outside what a client accepts, such as lists too long or encoded larger than a wire frame allows.
     public func validate() throws(ErrorCode) {
         switch self {
         case .subagentSteps(let steps):

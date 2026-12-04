@@ -1,0 +1,35 @@
+{"agentkitRecording":1,"provider":"codex","wire":"codex-app-server"}
+// A standing approval while the host has a permission policy (review 4 H2). Codex offers to
+// allow `git status` for the session, or to add an exec-policy rule for every `git` command,
+// which it would keep in its own settings, out of the policy's sight. AgentKit answers Codex
+// once and keeps the grant itself: the same command then runs unasked, after the policy, and
+// a `git push` the policy denies is still denied.
+{"host":"send","text":"Check the status"}
+{"d":"launch","argumentsInclude":["app-server"]}
+{"d":"out","json":{"id":1,"method":"initialize"}}
+{"d":"in","json":{"id":1,"result":{}}}
+{"d":"out","json":{"method":"initialized"}}
+{"d":"out","json":{"id":2,"method":"thread/start"}}
+{"d":"in","json":{"id":2,"result":{"thread":{"id":"thread-s"},"model":"gpt-5-codex"}}}
+{"d":"out","json":{"id":3,"method":"config/read"}}
+{"d":"in","json":{"id":3,"result":{"config":{"model":"gpt-5-codex"}}}}
+{"d":"out","json":{"id":4,"method":"model/list"}}
+{"d":"in","json":{"id":4,"result":{"data":[{"id":"gpt-5-codex","model":"gpt-5-codex","isDefault":true}]}}}
+{"d":"out","match":{"id":5,"method":"turn/start"}}
+{"d":"in","json":{"id":5,"result":{"turn":{"id":"turn-1"}}}}
+{"d":"in","json":{"method":"turn/started","params":{"turn":{"id":"turn-1"}}}}
+{"d":"in","json":{"id":"s1","method":"item/commandExecution/requestApproval","params":{"itemId":"cmd-1","turnId":"turn-1","command":"git status","availableDecisions":["accept","acceptForSession",{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git"]}},"decline","cancel"]}}}
+{"await":{"approvalPending":true}}
+{"host":"decideStanding"}
+{"d":"out","json":{"id":"s1","result":{"decision":"accept"}}}
+{"d":"in","json":{"id":"s2","method":"item/commandExecution/requestApproval","params":{"itemId":"cmd-2","turnId":"turn-1","command":"git status","availableDecisions":["accept","acceptForSession","decline","cancel"]}}}
+{"d":"out","json":{"id":"s2","result":{"decision":"accept"}}}
+{"d":"in","json":{"id":"s3","method":"item/commandExecution/requestApproval","params":{"itemId":"cmd-3","turnId":"turn-1","command":"git push --force","availableDecisions":["accept","acceptForSession","decline","cancel"]}}}
+{"d":"out","json":{"id":"s3","result":{"decision":"decline"}}}
+{"d":"in","json":{"id":"s4","method":"item/commandExecution/requestApproval","params":{"itemId":"cmd-4","turnId":"turn-1","command":"git log","availableDecisions":["accept","acceptForSession","decline","cancel"]}}}
+{"await":{"approvalPending":true}}
+{"host":"approve","allow":false}
+{"d":"out","json":{"id":"s4","result":{"decision":"decline"}}}
+{"d":"in","json":{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg-1","text":"Pushing isn't allowed here."}}}}
+{"d":"in","json":{"method":"turn/completed","params":{"turn":{"id":"turn-1","status":"completed","error":null}}}}
+{"expect":{"status":"idle","approvals":["Approved for the session","Automatically approved","The app's permission policy denied this: No pushing.","Declined"],"noticesInclude":["for the rest of this conversation"]}}

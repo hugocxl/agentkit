@@ -4,6 +4,7 @@ import Foundation
 /// deinitialized. Locks are per open file, so a second lock of the same path
 /// fails even in the same process.
 public final class FileLock: @unchecked Sendable {
+    /// Why a lock couldn't be taken.
     public enum Failure: Error, Equatable {
         /// Another owner holds the lock.
         case held

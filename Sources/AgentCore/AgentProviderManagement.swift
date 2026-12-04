@@ -21,14 +21,26 @@ public struct AgentProviderManagement: Sendable {
     /// The computer the backend runs its providers on, as settings word it, such as
     /// "Studio"; nil for this one. Only this computer's folders are searched for CLIs.
     public var computer: String?
+    /// Checks only the providers with these IDs now, as when one of them may have just been
+    /// signed in or installed elsewhere. Nil checks every provider instead.
+    public var checkProviders: (@Sendable (Set<String>) async throws -> AgentProvidersState)?
+    /// Tells each time the providers or what is known of them change: a save, a check that
+    /// ended, an install's progress, a sign-in noticed in a provider's folder, or an edit to
+    /// the providers made outside settings. Each call returns an independent stream; read
+    /// `state` for what changed. Settings and conversations follow it instead of asking
+    /// again on a timer; without it they read again only when they act or the app becomes active.
+    public var changes: (@Sendable () -> AsyncStream<Void>)?
 
+    /// Management over closures; `probe`, `models`, `computer`, `checkProviders` and `changes` are optional, and a backend without them loses the matching part of settings.
     public init(state: @escaping @Sendable () async throws -> AgentProvidersState,
                 check: @escaping @Sendable () async throws -> AgentProvidersState,
                 write: @escaping @Sendable (AgentProviderSettings) async throws -> AgentProvidersState,
                 maintain: @escaping @Sendable (String, AgentProviderMaintenance.Action) async throws -> AgentProvidersState,
                 probe: (@Sendable (AgentProviderConfig) async -> AgentProviderHealth?)? = nil,
                 models: (@Sendable (AgentProviderConfig, Bool) async throws -> [AgentModelDescriptor])? = nil,
-                computer: String? = nil) {
+                computer: String? = nil,
+                checkProviders: (@Sendable (Set<String>) async throws -> AgentProvidersState)? = nil,
+                changes: (@Sendable () -> AsyncStream<Void>)? = nil) {
         self.computer = computer
         self.state = state
         self.check = check
@@ -36,13 +48,18 @@ public struct AgentProviderManagement: Sendable {
         self.maintain = maintain
         self.probe = probe
         self.models = models
+        self.checkProviders = checkProviders
+        self.changes = changes
     }
 }
 
 /// Command lines as agent settings show and read them: launch arguments in one field.
 public enum AgentCommandLine {
+    /// A command line that can't be read, with the reason settings show.
     public struct Failure: Error, Equatable, LocalizedError {
+        /// The reason, written for the person.
         public let message: String
+        /// The same reason, for code that shows any `LocalizedError`.
         public var errorDescription: String? { message }
     }
 
@@ -101,22 +118,34 @@ public enum AgentCommandLine {
 /// it a separate account: a config folder of its own, or an API key for a kind that keeps
 /// one sign-in per computer, and an accent color of its own.
 public struct AgentProviderDraft: Equatable, Sendable {
+    /// The kind of agent being added.
     public var kind: AgentChatProvider
+    /// The name shown for it.
     public var label = ""
+    /// Its ID, which `isValidID(_:)` must accept and no other provider may use.
     public var id = ""
     /// Whether the ID was typed rather than derived from the label.
     public var idEdited = false
+    /// A `#RRGGBB` color marking it in the model menu.
     public var accentColor: String?
+    /// The CLI to run; empty runs the kind's own command.
     public var executable = ""
     /// The executable filled in from the CLI that was found; a newer find replaces it until it is edited.
     public var suggestedExecutable: String?
+    /// Where the CLI keeps its sign-in, settings and conversations; empty uses its own default.
     public var home = ""
+    /// A folder of this account's own for Codex's sign-in, sharing everything else with `home`.
     public var shadowHome = ""
+    /// The launch arguments as one line, split like a shell would; see `AgentCommandLine`.
     public var arguments = ""
+    /// Whether the account signs in with an API key instead of the CLI's own sign-in.
     public var useAPIKey = false
+    /// The environment variable that carries the key.
     public var apiKeyVariable = ""
+    /// The key, stored in the provider's environment.
     public var apiKey = ""
 
+    /// A draft for `kind`, filled in with what keeps it apart from the providers already in `settings`.
     public init(kind: AgentChatProvider, settings: AgentProviderSettings) {
         self.kind = kind
         reset(kind, settings: settings)
@@ -214,7 +243,7 @@ public struct AgentProviderDraft: Equatable, Sendable {
         let label = label.trimmingCharacters(in: .whitespacesAndNewlines)
         let others = siblings(settings)
         if let first = others.first, label.isEmpty {
-            return "Enter a label, such as Work or Personal, to tell it apart from “\(first.title)”."
+            return "Enter a name, such as Work or Personal, to tell it apart from “\(first.title)”."
         }
         let title = label.isEmpty ? kind.name : label
         if others.contains(where: { $0.title.caseInsensitiveCompare(title) == .orderedSame }) {
@@ -242,6 +271,7 @@ public struct AgentProviderDraft: Equatable, Sendable {
         return settings.providers.first { config.sharesSignIn(with: $0) }
     }
 
+    /// The provider the fields describe, trimmed, with empty fields left out.
     public var config: AgentProviderConfig {
         func trimmed(_ text: String) -> String? {
             let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -274,10 +304,16 @@ public struct AgentProviderDraft: Equatable, Sendable {
 
     /// What a check of the form found of the CLI and its sign-in, and whether that is a problem.
     public func status(health: AgentProviderHealth?, checking: Bool) -> (text: String, problem: Bool) {
-        let name = kind.name
+        let typed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = kind == .acp ? (typed.isEmpty ? "The agent" : typed) : kind.name
         guard let health else { return (checking ? "Checking \(name)…" : "", false) }
         guard health.installed else {
-            let install = health.installCommand.map { " Install it with `\($0)`, or add it now and install it from its page." } ?? ""
+            if kind == .acp {
+                let message = health.message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return (message.isEmpty ? "\(name)'s command wasn't found. Check the command below." : message, true)
+            }
+            let install = health.canInstall ? " You can add it now and install it from its settings."
+                : health.installCommand.map { " Install it with `\($0)`; you can add it now and install it later." } ?? ""
             return ("\(name) isn't installed.\(install)", true)
         }
         let version = health.version.map { "\(name) \($0)" } ?? name
@@ -291,15 +327,140 @@ public struct AgentProviderDraft: Equatable, Sendable {
         case .signedOut where useAPIKey:
             return ("\(version) · Signs in with the API key.", false)
         case .signedOut:
-            return ("\(version) · Not signed in here yet. Once it is added, sign in from its page.", false)
+            return ("\(version) · Not signed in here yet. You can sign in once it is added.", false)
         case .unknown:
             return ("\(version) · AgentKit can't tell whether it is signed in.", false)
         }
     }
 }
 
+/// One provider's state as settings show it: whether it can be used, in a word or two, a
+/// line that says why, and the one action that fixes it. Every provider row and page reads
+/// this, so Ready, Checking, Needs sign-in, Not installed and Error look and act the same
+/// everywhere.
+public struct AgentProviderStatusPresentation: Equatable, Sendable {
+    /// How usable the provider is, which settles the status symbol's color.
+    public enum Level: String, Sendable {
+        /// It can run conversations.
+        case ready
+        /// It runs, but something wants attention, such as an update.
+        case attention
+        /// It can't run until the action is taken.
+        case blocked
+        /// Its state isn't known yet, or it is busy installing or checking.
+        case pending
+        /// Turned off by the person.
+        case off
+    }
+
+    /// The one action that moves the provider on.
+    public enum Action: String, Sendable {
+        case signIn, install, update, checkAgain, turnOn
+
+        /// The button's title.
+        public var title: String {
+            switch self {
+            case .signIn: "Sign In…"
+            case .install: "Install"
+            case .update: "Update"
+            case .checkAgain: "Check Again"
+            case .turnOn: "Turn On"
+            }
+        }
+    }
+
+    public var level: Level
+    /// A word or two, such as "Ready" or "Needs sign-in".
+    public var title: String
+    /// One sentence that says why and what to do; empty when the title says it all.
+    public var detail: String
+    /// The action beside the status; nil when there is nothing to do here.
+    public var action: Action?
+    /// Whether something runs now, such as a check or an install, so a spinner shows.
+    public var isBusy: Bool
+
+    public init(level: Level, title: String, detail: String, action: Action? = nil, isBusy: Bool = false) {
+        self.level = level
+        self.title = title
+        self.detail = detail
+        self.action = action
+        self.isBusy = isBusy
+    }
+}
+
 /// How agent settings describe a provider and what its last check found.
 public enum AgentProviderSummary {
+    /// How the provider runs, in a line, such as "Runs `claude` from PATH with ~/.claude."
+    public static func runsWith(_ provider: AgentProviderConfig) -> String {
+        guard let command = provider.executable ?? provider.kind.spec.executable else { return "No command set." }
+        let from = provider.executable == nil ? " from PATH" : ""
+        let folder = provider.signInFolder.map { " with \($0)" } ?? ""
+        let arguments = provider.arguments.isEmpty ? "" : ", plus `\(AgentCommandLine.line(provider.arguments))`"
+        return "Runs `\(command)`\(from)\(folder)\(arguments)."
+    }
+
+    /// What removing `provider` deletes and what stays, as the confirmation says it.
+    public static func removalConsequence(_ provider: AgentProviderConfig) -> String {
+        let secrets = provider.environment.isEmpty ? "" : ", including its \(provider.environment.count == 1 ? "variable" : "\(provider.environment.count) variables")"
+        let folder = provider.signInFolder.map { " Its sign-in in \($0) stays on disk." } ?? ""
+        return "Its settings are deleted\(secrets).\(folder) Its conversations stay in history but can't continue until a provider with the ID “\(provider.id)” is added again."
+    }
+
+    /// The provider's state with its next action: `checking` while a check of every provider runs.
+    public static func presentation(_ provider: AgentProviderConfig, health: AgentProviderHealth?,
+                                    run: AgentProviderMaintenance? = nil, checking: Bool = false) -> AgentProviderStatusPresentation {
+        let name = provider.kind == .acp ? provider.title : provider.kind.name
+        guard provider.enabled else {
+            return .init(level: .off, title: "Off", detail: "Not offered in the model menu. Turn it on to use it again.", action: .turnOn)
+        }
+        if let run, run.isRunning {
+            return .init(level: .pending, title: run.action == .install ? "Installing…" : "Updating…", detail: "Running \(run.command)", isBusy: true)
+        }
+        guard let health else {
+            return .init(level: .pending, title: "Checking…", detail: "Looking for \(name) and its sign-in.", isBusy: true)
+        }
+        if checking {
+            return .init(level: .pending, title: "Checking…", detail: "Looking for \(name) and its sign-in.", isBusy: true)
+        }
+        if let run, run.status == .failed {
+            return .init(level: .blocked, title: run.action == .install ? "Install failed" : "Update failed",
+                         detail: run.message ?? "`\(run.command)` didn't finish.", action: health.installed ? .checkAgain : (health.canInstall ? .install : .checkAgain))
+        }
+        guard health.installed else {
+            let how = health.installCommand.map { health.canInstall ? "" : " Install it with `\($0)`, then check again." } ?? ""
+            let message = health.message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let found = !message.isEmpty ? message
+                : provider.executable == nil ? "\(name) wasn't found on this computer." : "`\(provider.executable ?? "")` wasn't found."
+            return .init(level: .blocked, title: "Not installed", detail: found + how, action: health.canInstall ? .install : .checkAgain)
+        }
+        if let advisory = health.versionAdvisory, advisory.status == .unsupported {
+            let minimum = advisory.minimumVersion.map { "\(name) \($0) or later" } ?? "a newer \(name)"
+            let how = advisory.canUpdate ? "" : advisory.updateCommand.map { " Update it with `\($0)`." } ?? ""
+            return .init(level: .blocked, title: "Update needed", detail: "Conversations need \(minimum).\(how)",
+                         action: advisory.canUpdate ? .update : .checkAgain)
+        }
+        if health.auth == .signedOut {
+            let how = health.signInCommand == nil ? " Sign in with \(name) in a terminal, then check again." : ""
+            let detail = (health.message?.isEmpty == false ? health.message ?? "" : "\(name) isn't signed in here.") + how
+            return .init(level: .blocked, title: "Needs sign-in", detail: detail, action: health.signInCommand == nil ? .checkAgain : .signIn)
+        }
+        if health.status == .error {
+            let message = health.message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return .init(level: .blocked, title: "Can't start", detail: message.isEmpty ? "\(name) didn't run. Check its command and variables." : message,
+                         action: .checkAgain)
+        }
+        let who = [health.email, health.account].compactMap { $0 }.joined(separator: " · ")
+        if let advisory = health.versionAdvisory, advisory.status == .behindLatest {
+            let latest = advisory.latestVersion.map { "\(name) \($0) is available" } ?? "An update is available"
+            return .init(level: .attention, title: "Update available", detail: who.isEmpty ? latest + "." : "\(who) · \(latest)",
+                         action: advisory.canUpdate ? .update : nil)
+        }
+        if health.auth == .unknown {
+            return .init(level: .ready, title: "Ready", detail: signIn(provider, health: health))
+        }
+        return .init(level: .ready, title: "Ready", detail: who.isEmpty ? "Signed in" : "Signed in as \(who)")
+    }
+
     /// A word beside a provider in the list when it needs attention.
     public static func badge(_ provider: AgentProviderConfig, health: AgentProviderHealth?, run: AgentProviderMaintenance?) -> String? {
         guard provider.enabled else { return nil }
@@ -390,6 +551,26 @@ public enum AgentProviderSummary {
             return health.installCommand.map { "Not installed. Install it with `\($0)`." } ?? "Not installed."
         }
         var parts = [health.version.map { "Version \($0)" } ?? "Version unknown"]
+        if let advisory = health.versionAdvisory {
+            switch advisory.status {
+            case .current: parts.append("Up to date")
+            case .behindLatest: parts.append(advisory.latestVersion.map { "\($0) is available" } ?? "An update is available")
+            case .unsupported: parts.append(advisory.minimumVersion.map { "AgentKit needs \($0) or later" } ?? "Too old for AgentKit")
+            case .unknown: break
+            }
+            if let installedBy = advisory.installedBy { parts.append("Installed with \(installedBy)") }
+            if !advisory.canUpdate, advisory.status != .current, let command = advisory.updateCommand {
+                parts.append("Update it with `\(command)`")
+            }
+        }
+        if let path = health.executablePath { parts.append(path) }
+        return parts.joined(separator: " · ")
+    }
+
+    /// What settings say beside a version shown on its own: whether it is current, how it
+    /// was installed and updates, and where it runs from.
+    public static func versionDetail(_ health: AgentProviderHealth) -> String {
+        var parts: [String] = []
         if let advisory = health.versionAdvisory {
             switch advisory.status {
             case .current: parts.append("Up to date")

@@ -1,7 +1,7 @@
 import AgentCore
 import Foundation
 
-/// What a saved provider conversation becomes in Tab.
+/// What a saved provider conversation becomes in a host.
 struct AgentHistoryTranscript: Sendable {
     var items: [AgentChatItem] = []
     var resolvedModel: String?

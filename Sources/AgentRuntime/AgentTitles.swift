@@ -7,7 +7,7 @@ import Foundation
 final class AgentTitles: @unchecked Sendable {
     /// The history a conversation's provider saves in, by provider ID and kind.
     private let history: @Sendable (String?, AgentChatProvider) -> AgentHistory
-    private let queue = DispatchQueue(label: "tab.agents.titles", qos: .utility)
+    private let queue = DispatchQueue(label: "agentkit.agents.titles", qos: .utility)
     private let lock = NSLock()
     private var titles: [String: String] = [:]
     private var statuses: [String: AgentChatStatus] = [:]
@@ -29,7 +29,8 @@ final class AgentTitles: @unchecked Sendable {
     /// lookup when the chat is new here or its turn just ended, as titles
     /// arrive after a first answer and change with a rename.
     func title(for snapshot: AgentChatSnapshot, directory: String) -> String? {
-        guard let session = snapshot.providerSession else { return nil }
+        // A title the provider reported is kept on the conversation itself, before it has a session too.
+        guard let session = snapshot.providerSession else { return snapshot.providerTitle }
         let key = "\(snapshot.providerID ?? snapshot.provider.rawValue):\(session)"
         let (title, lookUp) = lock.withLock { () -> (String?, Bool) in
             let previous = statuses.updateValue(snapshot.status, forKey: key)
@@ -43,7 +44,19 @@ final class AgentTitles: @unchecked Sendable {
                 look(key: key, id: id, provider: provider, session: session, directory: directory)
             }
         }
-        return title
+        return title ?? snapshot.providerTitle
+    }
+
+    /// Keeps the title a provider reported for `snapshot`'s session itself, such as an ACP
+    /// agent's `session_info_update`; nil forgets it.
+    func record(_ title: String?, for snapshot: AgentChatSnapshot) {
+        guard let session = snapshot.providerSession else { return }
+        let key = "\(snapshot.providerID ?? snapshot.provider.rawValue):\(session)"
+        let changed = lock.withLock {
+            if let title { return titles.updateValue(title, forKey: key) != title }
+            return titles.removeValue(forKey: key) != nil
+        }
+        if changed { onChange?() }
     }
 
     private func look(key: String, id: String?, provider: AgentChatProvider, session: String, directory: String) {

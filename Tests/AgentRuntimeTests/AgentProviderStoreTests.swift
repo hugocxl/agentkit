@@ -42,6 +42,27 @@ final class AgentProviderStoreTests: XCTestCase {
         XCTAssertThrowsError(try damaged.write(AgentProviderSettings(providers: [AgentProviderConfig(id: "has space", kind: .claude)])))
     }
 
+    func testAnIDSavedUnderTheOlderUnicodeRuleStillLoadsButNewIDsAreASCII() throws {
+        let url = try root().appendingPathComponent("agent-providers.json")
+        let saved = AgentProviderSettings(providers: [AgentProviderConfig(id: "claude-café", kind: .claude)])
+        try JSONEncoder().encode(saved).write(to: url)
+        let store = AgentProviderStore(url: url)
+        XCTAssertEqual(store.settings.providers.map(\.id), ["claude-café"], "A file an earlier build wrote keeps its providers")
+
+        XCTAssertFalse(AgentProviderConfig.isValidID("claude-café"))
+        XCTAssertTrue(AgentProviderConfig.isSavedID("claude-café"))
+        XCTAssertThrowsError(try AgentProviderConfig(id: "claude-café", kind: .claude).validate(), "New input meets the ASCII rule")
+        XCTAssertFalse(AgentProviderConfig.isSavedID("../claude"), "The tolerant rule still refuses path characters")
+
+        var edited = store.settings
+        edited.healthCheckInterval = 600
+        XCTAssertNoThrow(try store.write(edited), "Editing other settings keeps the saved provider")
+        edited.providers.append(AgentProviderConfig(id: "codex-é", kind: .codex))
+        XCTAssertThrowsError(try store.write(edited), "A provider added now needs an ASCII ID")
+        edited.providers[1].id = "codex-e"
+        XCTAssertNoThrow(try store.write(edited))
+    }
+
     func testChecksReadVersionAndSignInAndForgetThemWhenTheCLIChanges() async throws {
         let directory = try root()
         let claude = try fakeCLI(in: directory, version: "2.1.400",

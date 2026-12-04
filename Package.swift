@@ -18,7 +18,7 @@ let package = Package(
         .target(name: "AgentRuntime", dependencies: ["AgentCore"], swiftSettings: swift5),
         .target(name: "AgentUI", dependencies: ["AgentCore", .product(name: "Icons", package: "icons")], resources: [.copy("Resources/TabIcons")], swiftSettings: swift5),
         .testTarget(name: "AgentCoreTests", dependencies: ["AgentCore"], swiftSettings: swift5),
-        .testTarget(name: "AgentRuntimeTests", dependencies: ["AgentRuntime", "AgentCore"], swiftSettings: swift5),
+        .testTarget(name: "AgentRuntimeTests", dependencies: ["AgentRuntime", "AgentCore"], resources: [.copy("Fixtures")], swiftSettings: swift5),
         .testTarget(name: "AgentUITests", dependencies: ["AgentUI", "AgentCore", "AgentRuntime"], swiftSettings: swift5),
     ]
 )

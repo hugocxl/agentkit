@@ -1,0 +1,28 @@
+{"agentkitRecording":1,"provider":"claude"}
+// Claude's own modes while the host has a permission policy (review 3 M3). Auto would let
+// Claude's reviewer run commands the policy never sees, so it is refused with a notice.
+// Accept edits stays the person's choice, but AgentKit applies it, not Claude: Claude keeps
+// asking, the policy is asked first, and edits inside the project then run unasked while an
+// edit outside it, and the command the policy denies, don't.
+{"host":"nativeMode","mode":"auto"}
+{"host":"send","text":"Tidy up"}
+{"d":"launch","argumentsInclude":["--permission-mode","default"]}
+{"d":"out","json":{"type":"control_request","request_id":"1","request":{"subtype":"initialize"}}}
+{"d":"in","json":{"type":"control_response","response":{"subtype":"success","request_id":"1","response":{}}}}
+{"d":"out","json":{"type":"user"}}
+{"d":"in","json":{"type":"system","subtype":"init","session_id":"s-modes"}}
+{"d":"in","json":{"type":"result","subtype":"success","is_error":false,"result":"Tidied."}}
+{"await":{"status":"idle","nativeMode":null,"noticesInclude":["isn't available while the app's permission policy is on"]}}
+{"host":"nativeMode","mode":"acceptEdits"}
+{"host":"send","text":"Fix the README"}
+{"d":"out","json":{"type":"user"}}
+{"d":"in","line":"{\"type\":\"control_request\",\"request_id\":\"perm-in\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Edit\",\"input\":{\"file_path\":\"%FOLDER%/README.md\",\"old_string\":\"a\",\"new_string\":\"b\"},\"tool_use_id\":\"toolu_in\"}}"}
+{"d":"out","json":{"type":"control_response","response":{"subtype":"success","request_id":"perm-in","response":{"behavior":"allow"}}}}
+{"d":"in","json":{"type":"control_request","request_id":"perm-out","request":{"subtype":"can_use_tool","tool_name":"Edit","input":{"file_path":"/etc/hosts","old_string":"a","new_string":"b"},"tool_use_id":"toolu_out"}}}
+{"await":{"approvalPending":true}}
+{"host":"approve","allow":false}
+{"d":"out","json":{"type":"control_response","response":{"subtype":"success","request_id":"perm-out","response":{"behavior":"deny"}}}}
+{"d":"in","json":{"type":"control_request","request_id":"perm-rm","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm -rf build"},"tool_use_id":"toolu_rm"}}}
+{"d":"out","match":{"type":"control_response","response":{"request_id":"perm-rm","response":{"behavior":"deny","message":"The app's permission policy denied this: Nothing is removed here."}}}}
+{"d":"in","json":{"type":"result","subtype":"success","is_error":false,"result":"Fixed."}}
+{"expect":{"status":"idle","nativeMode":"acceptEdits","approvals":["Automatically approved","Declined","The app's permission policy denied this: Nothing is removed here."]}}

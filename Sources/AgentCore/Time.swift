@@ -1,5 +1,6 @@
 import Foundation
 
+/// Times as the interface says them, relative to now.
 public enum RelativeTime {
     /// Seconds since the Unix epoch, or 0 when the clock is set before it.
     public static func unixNow() -> UInt64 {

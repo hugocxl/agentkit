@@ -25,11 +25,40 @@ internal final class AcpSessionUpdates {
     /// superseded by AgentKit's authoritative application tool items.
     var applicationToolNames: Set<String> = []
     private var ignoredToolCalls: Set<String> = []
+    /// Tool calls a turn that ended already settled, so a late update for one, as agents send
+    /// after a cancelled prompt answers, doesn't look like new work.
+    private var endedToolCalls: Set<String> = []
+    /// Item IDs of tool calls that reuse a `toolCallId` an ended turn settled, by that ID, as
+    /// agents that number their calls per prompt do: each gets an item of its own, so its
+    /// updates aren't taken for the earlier call's and the earlier card stays as it was.
+    private var reusedToolCalls: [String: String] = [:]
+    /// Plans reported with `plan_update`, by `planId`, which outlive the turn that made them.
+    private var plans: [String: AgentChatItem] = [:]
+    /// Compactions by ID, which later updates and summary chunks patch in place.
+    private var compactions: [String: AgentChatItem] = [:]
 
     init(onEvent: @escaping @Sendable (AgentRuntimeEvent) -> Void) { self.onEvent = onEvent }
 
     /// Whether a tool that outlives its prompt still runs, so the turn stays open after it.
     var holdsTurn: Bool { !outliving.isEmpty }
+
+    /// Whether a tool call of this turn, or one carried from an earlier turn, still runs.
+    var runsTools: Bool {
+        !outliving.isEmpty || items.values.contains { $0.tool?.status == .running && !$0.isComplete }
+    }
+
+    /// Whether an update arriving between turns is for a tool call an ended turn already
+    /// settled, rather than for new work or a tool that outlived its prompt.
+    func isLateUpdate(_ update: [String: Any]) -> Bool {
+        guard update["sessionUpdate"] as? String == "tool_call_update",
+              let callID = update["toolCallId"] as? String else { return false }
+        return endedToolCalls.contains(itemID(forToolCall: callID))
+    }
+
+    /// The transcript item of the tool call the agent names `callID` now.
+    func itemID(forToolCall callID: String) -> String {
+        reusedToolCalls[callID] ?? "acp-tool:" + callID
+    }
 
     /// Separates surrounding assistant text or thought chunks around an application tool call.
     func breakOpenChunks() {
@@ -74,8 +103,25 @@ internal final class AcpSessionUpdates {
             openThought = nil
             toolCall(update)
         case "plan":
-            guard let item = plan(update["entries"] as? [[String: Any]] ?? []) else { return kind }
+            let entries = update["entries"] as? [[String: Any]] ?? []
+            guard !entries.isEmpty else { return kind }
+            remember(plan(id: "turn-plan:" + turnID, entries: entries))
+        case "plan_update":
+            guard let content = update["plan"] as? [String: Any], let item = identifiedPlan(content) else { return kind }
+            if plans[item.id] == nil, plans.count >= 64, let oldest = plans.values.min(by: { ($0.createdAt ?? .distantPast) < ($1.createdAt ?? .distantPast) }) {
+                plans.removeValue(forKey: oldest.id)
+            }
+            plans[item.id] = item
             remember(item)
+        case "plan_removed":
+            // A removal for a plan this runtime never saw is ignored, as the protocol asks.
+            guard let planID = update["planId"] as? String, var item = plans.removeValue(forKey: Self.planItemID(planID)) else { return kind }
+            item.isComplete = true
+            item.updatedAt = Date()
+            item.workContext?.planStatus = "superseded"
+            item.workContext?.sourceStatus = "completed"
+            if items[item.id] != nil { items[item.id] = item }
+            onEvent(.item(item))
         case "available_commands_update":
             let rows = update["availableCommands"] as? [[String: Any]] ?? []
             onEvent(.commandDescriptors(Self.commands(rows)))
@@ -83,22 +129,20 @@ internal final class AcpSessionUpdates {
             guard let used = agentTokenCount(update["used"]) else { return kind }
             onEvent(.contextUsage(AgentContextUsage(usedTokens: used, contextWindow: agentContextWindow(update["size"]))))
         case "notice":
-            let title = (update["title"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-            let description = (update["description"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-            guard let text = [title, description].compactMap({ $0 }).joined(separator: ": ").nonEmpty else { return kind }
-            onEvent(.item(AgentChatItem(kind: .notice, text: String(text.prefix(4000)))))
+            notice(update)
         case "compaction_update":
-            let id = "acp-compaction:" + ((update["compactionId"] as? String) ?? turnID)
-            let status = update["status"] as? String
-            let done = status == "completed" || status == "failed"
-            let text = status == "failed" ? "Context compaction failed" : done ? "Context compacted" : "Compacting context"
-            let item = AgentChatItem(id: id, kind: .tool, text: text, isComplete: done,
-                createdAt: items[id]?.createdAt ?? Date(), updatedAt: Date(),
-                workContext: .init(providerTurnID: turnID, itemType: "compaction", sourceStatus: done ? (status ?? "completed") : "running"))
+            compaction(update)
+        case "compaction_summary_chunk":
+            guard let compactionID = update["compactionId"] as? String, let text = Self.text(update["content"]) else { return kind }
+            let id = "acp-compaction:" + compactionID
+            var item = items[id] ?? compactions[id] ?? Self.compactionItem(id: id, status: "in_progress", turnID: turnID)
+            item.detail = String(((item.detail ?? "") + text).suffix(Self.toolTextLimit))
+            item.updatedAt = Date()
+            compactions[id] = item
             remember(item)
         default:
             // user_message_chunk is the agent's echo of a prompt the transcript already holds;
-            // mode and option changes are the runtime's; titles and the rest aren't shown.
+            // mode, option and session-info changes are the runtime's; the rest aren't shown.
             break
         }
         return kind
@@ -109,8 +153,15 @@ internal final class AcpSessionUpdates {
         for id in order where outliving.contains(id) && !interrupted && !failed {
             if let item = items[id] { carried[id] = item }
         }
-        if interrupted || failed { outliving.removeAll() }
+        if interrupted || failed {
+            outliving.removeAll()
+            // Tools carried from earlier turns stop with this one.
+            for id in carried.keys { endedToolCalls.insert(id) }
+            carried.removeAll()
+        }
         if carried.count > 64 { carried.removeAll() }
+        if endedToolCalls.count > 512 { endedToolCalls.removeAll(); reusedToolCalls.removeAll() }
+        for id in order where id.hasPrefix("acp-tool:") && carried[id] == nil { endedToolCalls.insert(id) }
         for id in order {
             guard var item = items[id], !item.isComplete else { continue }
             item.isComplete = true
@@ -170,7 +221,13 @@ internal final class AcpSessionUpdates {
                 return
             }
         }
-        let id = "acp-tool:" + callID
+        if update["sessionUpdate"] as? String == "tool_call", endedToolCalls.contains(itemID(forToolCall: callID)) {
+            // A new call under an ID an ended turn used: an item of this turn's own.
+            reusedToolCalls[callID] = "acp-tool:\(turnID):\(callID)"
+        }
+        let id = itemID(forToolCall: callID)
+        // Its turn already settled it; a late update would bring it back as new work.
+        if update["sessionUpdate"] as? String == "tool_call_update", endedToolCalls.contains(id) { return }
         let previous = items[id] ?? carried[id]
         let kind = (update["kind"] as? String) ?? previous?.tool?.name.flatMap { Self.kinds[$0] }
         let title = (update["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? previous?.text ?? kind ?? "Tool"
@@ -201,30 +258,17 @@ internal final class AcpSessionUpdates {
                 return Self.text(block["content"])
             }
             if !texts.isEmpty { activity.output = Self.boundOutput(texts.joined(separator: "\n")) }
-            let diffs = content.compactMap { block -> AgentToolActivity.FileChange? in
-                guard block["type"] as? String == "diff", let path = block["path"] as? String else { return nil }
-                let old = block["oldText"] as? String
-                let new = block["newText"] as? String ?? ""
-                return .init(path: path, diff: Self.diff(old: old, new: new), kind: old == nil ? "add" : "update")
-            }
-            if !diffs.isEmpty {
-                activity.fileChanges = Array(diffs.prefix(64))
-                activity.filePaths = diffs.map(\.path)
-                activity.presentation = .fileChange
-                activity.category = .edit
-                activity.fileChangeDetails = .init(fileName: diffs[0].path, diff: diffs[0].diff,
-                    operations: diffs.map { .init(operation: $0.kind ?? "update", path: $0.path) })
-            }
         }
-        if activity.fileChanges?.isEmpty ?? true,
-           let raw = update["rawInput"] as? [String: Any],
-           let change = Self.antigravityEditChange(raw: raw, locations: paths) {
-            activity.fileChanges = [change]
-            activity.filePaths = [change.path]
+        // An ACP diff wins; Antigravity's input previews the edit only until one arrives.
+        let diffs = Self.diffChanges(update)
+        let changes = !diffs.isEmpty ? diffs : activity.fileChanges?.isEmpty ?? true ? Self.previewChanges(update) : []
+        if !changes.isEmpty {
+            activity.fileChanges = Array(changes.prefix(64))
+            activity.filePaths = changes.map(\.path)
             activity.presentation = .fileChange
             activity.category = .edit
-            activity.fileChangeDetails = .init(fileName: change.path, diff: change.diff,
-                operations: [.init(operation: change.kind ?? "update", path: change.path)])
+            activity.fileChangeDetails = .init(fileName: changes[0].path, diff: changes[0].diff,
+                operations: changes.map { .init(operation: $0.kind ?? "update", path: $0.path) })
         }
         if let raw = update["rawOutput"] as? [String: Any] {
             let metadata = raw["metadata"] as? [String: Any]
@@ -259,19 +303,91 @@ internal final class AcpSessionUpdates {
         remember(item)
     }
 
-    private func plan(_ entries: [[String: Any]]) -> AgentChatItem? {
-        guard !entries.isEmpty else { return nil }
+    /// A checklist: the legacy `plan` update's entries, or an `items` plan's.
+    private func plan(id: String, entries: [[String: Any]]) -> AgentChatItem {
         let steps = entries.prefix(64).enumerated().map { index, entry -> [String: String] in
             let text = (entry["content"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let status = entry["status"] as? String
-            return ["id": "step-\(index + 1)", "text": text.isEmpty ? "Step \(index + 1)" : String(text.prefix(2000)),
-                    "status": status == "in_progress" ? "running" : status == "completed" ? "completed" : "pending"]
+            var step = ["id": "step-\(index + 1)", "text": text.isEmpty ? "Step \(index + 1)" : String(text.prefix(2000)),
+                        "status": status == "in_progress" ? "running" : status == "completed" ? "completed" : "pending"]
+            if let priority = entry["priority"] as? String, ["high", "medium", "low"].contains(priority) { step["priority"] = priority }
+            return step
         }
-        let done = steps.allSatisfy { $0["status"] == "completed" }
-        return AgentChatItem(id: "turn-plan:" + turnID, kind: .tool, text: "Updated plan",
+        let done = !steps.isEmpty && steps.allSatisfy { $0["status"] == "completed" }
+        return AgentChatItem(id: id, kind: .tool, text: "Updated plan",
                              detail: agentRuntimeJSON(["steps": steps]), isComplete: done,
+                             createdAt: items[id]?.createdAt ?? plans[id]?.createdAt ?? Date(), updatedAt: Date(),
                              workContext: .init(providerTurnID: turnID, itemType: "todo_list",
-                                                sourceStatus: done ? "completed" : "running", planStatus: "active"))
+                                                sourceStatus: done ? "completed" : "running", planStatus: done ? "completed" : "active"))
+    }
+
+    /// The transcript item of a plan the agent identifies by `planId`.
+    static func planItemID(_ planID: String) -> String { "acp-plan:" + planID }
+
+    /// A `plan_update`'s plan, which replaces the whole plan with its ID: a checklist, or a
+    /// Markdown document shown as a proposed plan.
+    private func identifiedPlan(_ content: [String: Any]) -> AgentChatItem? {
+        guard let planID = content["planId"] as? String, !planID.isEmpty, planID.utf8.count <= 512 else { return nil }
+        let id = Self.planItemID(planID)
+        switch content["type"] as? String {
+        case "items":
+            return plan(id: id, entries: content["entries"] as? [[String: Any]] ?? [])
+        case "markdown":
+            let markdown = (content["content"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !markdown.isEmpty else { return nil }
+            return AgentChatItem(id: id, kind: .tool, text: "Proposed plan", detail: String(markdown.prefix(64_000)), isComplete: true,
+                                 createdAt: items[id]?.createdAt ?? plans[id]?.createdAt ?? Date(), updatedAt: Date(),
+                                 workContext: .init(providerTurnID: turnID, itemType: "proposed_plan",
+                                                    sourceStatus: "completed", planStatus: "active"))
+        default:
+            return nil
+        }
+    }
+
+    /// A live notice, with its severity: an `error` shows as an error card, others as notices
+    /// that keep the severity in `sourceStatus`. A notice never fails or stops the turn.
+    private func notice(_ update: [String: Any]) {
+        let title = (update["title"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let description = (update["description"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        guard let text = [title, description].compactMap({ $0 }).joined(separator: ": ").nonEmpty else { return }
+        let severity = (update["severity"] as? String).map { String($0.prefix(64)) }
+        let context = severity == "error" ? AgentChatWorkContext(itemType: "error", sourceStatus: "error")
+            : AgentChatWorkContext(sourceStatus: severity)
+        onEvent(.item(AgentChatItem(kind: .notice, text: String(text.prefix(4000)), workContext: context)))
+    }
+
+    /// A `compaction_update`, which creates the compaction or patches it in place.
+    private func compaction(_ update: [String: Any]) {
+        guard let compactionID = update["compactionId"] as? String, !compactionID.isEmpty else { return }
+        let id = "acp-compaction:" + compactionID
+        let status = (update["status"] as? String).map { String($0.prefix(64)) } ?? "in_progress"
+        var item = Self.compactionItem(id: id, status: status, turnID: turnID)
+        let previous = items[id] ?? compactions[id]
+        item.createdAt = previous?.createdAt ?? item.createdAt
+        item.detail = previous?.detail
+        // `summary` patches: omitted keeps it, null or empty clears it, blocks replace it.
+        if update.keys.contains("summary") {
+            item.detail = Self.text(update["summary"]).map { String($0.suffix(Self.toolTextLimit)) }
+        }
+        if status == "failed", let error = update["error"] as? String, !error.isEmpty {
+            item.detail = String(error.prefix(Self.toolTextLimit))
+        }
+        if compactions[id] == nil, compactions.count >= 32 { compactions.removeAll() }
+        compactions[id] = item
+        remember(item)
+    }
+
+    private static func compactionItem(id: String, status: String, turnID: String) -> AgentChatItem {
+        let done = ["completed", "failed", "cancelled"].contains(status)
+        let text = switch status {
+        case "failed": "Context compaction failed"
+        case "cancelled": "Context compaction cancelled"
+        case "completed": "Context compacted"
+        case "in_progress": "Compacting context"
+        default: "Context compaction"
+        }
+        return AgentChatItem(id: id, kind: .tool, text: text, isComplete: done, createdAt: Date(), updatedAt: Date(),
+            workContext: .init(providerTurnID: turnID, itemType: "compaction", sourceStatus: status == "in_progress" ? "running" : status))
     }
 
     // MARK: Shapes
@@ -342,6 +458,37 @@ internal final class AcpSessionUpdates {
 
 extension AcpSessionUpdates {
     private static let toolTextLimit = 8_000
+
+    /// The edits a tool call's `diff` content blocks make.
+    static func diffChanges(_ toolCall: [String: Any]) -> [AgentToolActivity.FileChange] {
+        (toolCall["content"] as? [[String: Any]] ?? []).compactMap { block in
+            guard block["type"] as? String == "diff", let path = block["path"] as? String, !path.isEmpty else { return nil }
+            let old = block["oldText"] as? String
+            let new = block["newText"] as? String ?? ""
+            return .init(path: path, diff: diff(old: old, new: new), kind: old == nil ? "add" : "update")
+        }
+    }
+
+    /// The edit Antigravity's tool input describes, before an ACP `diff` arrives.
+    static func previewChanges(_ toolCall: [String: Any]) -> [AgentToolActivity.FileChange] {
+        guard let raw = toolCall["rawInput"] as? [String: Any] else { return [] }
+        let paths = (toolCall["locations"] as? [[String: Any]] ?? []).compactMap { $0["path"] as? String }
+        return antigravityEditChange(raw: raw, locations: paths).map { [$0] } ?? []
+    }
+
+    /// The edits a permission request's tool call would make, bounded for an approval card:
+    /// its diffs, else the edit its input previews.
+    static func approvalFileChanges(_ toolCall: [String: Any]) -> [AgentToolActivity.FileChange]? {
+        let diffs = diffChanges(toolCall)
+        let changes = (diffs.isEmpty ? previewChanges(toolCall) : diffs).prefix(AgentApprovalRequest.maxFileChanges).map { change in
+            var change = change
+            if let diff = change.diff, diff.utf8.count > 64 * 1024 {
+                change.diff = String(decoding: diff.utf8.prefix(64 * 1024), as: UTF8.self) + "\n" + AgentToolActivity.diffTruncationMarker
+            }
+            return change
+        }
+        return changes.isEmpty ? nil : Array(changes)
+    }
 
     /// Keeps the head of a command line, where the program and its target are.
     static func boundCommandLine(_ text: String) -> String {

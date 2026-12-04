@@ -4,10 +4,14 @@ import Foundation
 /// resolved locally; the server checks it again before use.
 public struct ServerPath: RawRepresentable, Hashable, Comparable, Codable, Sendable,
     CustomStringConvertible, ExpressibleByStringLiteral {
+    /// The path as the server spells it.
     public var rawValue: String
 
+    /// A path, unchecked.
     public init(rawValue: String) { self.rawValue = rawValue }
+    /// A path, unchecked.
     public init(_ value: String) { self.rawValue = value }
+    /// A path written as a literal, unchecked.
     public init(stringLiteral value: String) { self.rawValue = value }
 
     /// An absolute path, validated by `validateAbsolute()`.
@@ -16,10 +20,14 @@ public struct ServerPath: RawRepresentable, Hashable, Comparable, Codable, Senda
         try validateAbsolute()
     }
 
+    /// The path as the server spells it.
     public var description: String { rawValue }
+    /// Orders paths by their text.
     public static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
 
+    /// Whether it starts with `/`.
     public var isAbsolute: Bool { rawValue.hasPrefix("/") }
+    /// Its length in UTF-8 bytes, the unit `AgentLimits.maxPathBytes` counts.
     public var byteCount: Int { rawValue.utf8.count }
     /// Whether the path contains a byte that cannot appear in a filesystem name.
     public var containsNul: Bool { rawValue.utf8.contains(0) }
@@ -29,6 +37,7 @@ public struct ServerPath: RawRepresentable, Hashable, Comparable, Codable, Senda
         rawValue.split(separator: "/", omittingEmptySubsequences: true).last.map(String.init) ?? rawValue
     }
 
+    /// The path with `component` added after a `/`.
     public func appending(_ component: String) -> ServerPath {
         if rawValue.hasSuffix("/") { return ServerPath(rawValue + component) }
         return ServerPath(rawValue + "/" + component)

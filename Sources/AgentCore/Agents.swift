@@ -9,6 +9,7 @@ public enum RemoteImagePolicy: String, Codable, Sendable, CaseIterable {
     /// Only the link shows; nothing is fetched, including link icons.
     case never
 
+    /// The choice's name in settings.
     public var title: String {
         switch self {
         case .always: return "Always"
@@ -24,13 +25,17 @@ public enum RemoteImagePolicy: String, Codable, Sendable, CaseIterable {
     }
 }
 
+/// The person's agent settings a host keeps.
 public struct AgentSettings: Codable, Equatable, Sendable {
+    /// Whether images named by a web address load.
     public var remoteImages: RemoteImagePolicy
 
+    /// Settings with the defaults, unless given.
     public init(remoteImages: RemoteImagePolicy = .clickToLoad) {
         self.remoteImages = remoteImages
     }
 
+    /// Reads settings; a missing or unknown value takes its default.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         remoteImages = try container.value(.remoteImages, AgentSettings().remoteImages)

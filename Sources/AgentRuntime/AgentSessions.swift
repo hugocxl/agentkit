@@ -18,6 +18,8 @@ protocol AgentSessionRuntime: Sendable {
     func setAlwaysAllowed(_ tools: Set<String>) async throws
     func setPlan(_ enabled: Bool) async throws
     func setAccess(_ mode: AgentAccessMode) async throws
+    /// The provider's own permission mode, nil for its default; runtimes without one ignore it.
+    func setNativePermissionMode(_ mode: AgentNativePermissionMode?) async throws
     func interrupt() async throws
     func stop()
     /// Stops, then waits until the provider process has exited, for a host about to exit.
@@ -43,6 +45,17 @@ protocol AgentSessionRuntime: Sendable {
     func steer(text: String, attachments: [StagedAgentAttachment], delivery: AgentDelivery) async throws
     /// Answers a request with one of the decisions its `AgentApprovalRequest` offered.
     func decide(request: String, decision: String, answers: [String: [String]]?) async throws
+    /// The conversation's standing approvals, each as narrow as its tool allows.
+    func setApprovalGrants(_ grants: [AgentApprovalGrant]) async throws
+    /// Stops one background task or agent, keeping the conversation and its other work.
+    func stopTask(_ id: String) async throws
+    /// The host set or changed its permission policy: a turn running in a mode that asks
+    /// about nothing, which the policy can't reach, says so or, where the provider takes a
+    /// new mode mid-turn, asks again from its next tool call. See `AgentWorkspace.permissionPolicy`.
+    func permissionPolicyChanged()
+    /// Whether a process the provider started, such as a dev server or one of its MCP
+    /// servers, still runs in its process group beside it: retiring it would end them.
+    var runsOtherProcesses: Bool { get }
 }
 
 /// A follow-up's hand-over to its provider, which Stop can cancel until the provider takes it.
@@ -71,9 +84,12 @@ final class AgentDelivery: @unchecked Sendable {
 
 /// What a conversation's provider process starts with beyond its arguments.
 struct AgentLaunch: Sendable, Equatable {
-    /// Added to the provider's environment, such as `TAB_AGENT_ID`.
+    /// Added to the provider's environment, such as the host's own agent identity.
     var environment: [String: String] = [:]
-    /// Searched first on `PATH`, so the agent finds this Tab's `tab`.
+    /// Added under the provider's configuration, which wins over them: what the host passes
+    /// on from its own environment, such as the billing credentials it opted to inherit.
+    var inheritedEnvironment: [String: String] = [:]
+    /// Searched first on `PATH`, so the agent finds the host's own command line tools.
     var path: String?
     /// The provider conversation to fork rather than resume, until the provider
     /// names the new one.
@@ -84,6 +100,31 @@ struct AgentLaunch: Sendable, Equatable {
     var instructions: String?
     /// The CLI, home folder, arguments and variables for the chosen provider.
     var provider: AgentProviderConfig?
+    /// How long an ACP agent may stay silent during a prompt; the defaults when nil.
+    var stallLimits: AgentStallLimits?
+    /// The conversation, which names its recordings.
+    var session: String?
+    /// Where the provider's traffic is recorded, when the host asked for it.
+    var recording: AgentSessionRecording?
+    /// Notes the provider's process group until it ends, for a crashed host's next launch.
+    var ledger: AgentProcessLedger?
+    /// Where the host's rules are read, at each use: a policy the host sets or changes after
+    /// the provider started applies to its next approval, and to the provider's own prompting
+    /// modes from its next turn.
+    var policySource: AgentPolicySource?
+    /// The host's rules now, asked before any tool approval; nil when it has none.
+    var permissionPolicy: AgentPermissionPolicy? {
+        get { policySource?.current() }
+        set { policySource = newValue.map { policy in AgentPolicySource { policy } } }
+    }
+}
+
+/// Reads the host's permission policy as it is now. One source is shared by every launch it
+/// was given to, so a launch compares equal to another only with the same source.
+final class AgentPolicySource: Sendable, Equatable {
+    let current: @Sendable () -> AgentPermissionPolicy?
+    init(_ current: @escaping @Sendable () -> AgentPermissionPolicy?) { self.current = current }
+    static func == (lhs: AgentPolicySource, rhs: AgentPolicySource) -> Bool { lhs === rhs }
 }
 
 extension AgentSessions {
@@ -100,6 +141,8 @@ extension AgentSessions {
 }
 
 extension AgentSessionRuntime {
+    var runsOtherProcesses: Bool { providerProcesses().contains { AgentProcessGroup.hasOtherMembers(leader: $0) } }
+
     func answer(request: String, answers: [String: [String]], cancelled: Bool) async throws {
         throw AgentRuntimeError("This runtime does not support question forms.")
     }
@@ -139,6 +182,19 @@ extension AgentSessionRuntime {
 
     func setAlwaysAllowed(_ tools: Set<String>) async throws {}
 
+    func setNativePermissionMode(_ mode: AgentNativePermissionMode?) async throws {}
+
+    func permissionPolicyChanged() {}
+
+    /// Runtimes without scoped grants take the whole-tool ones only.
+    func setApprovalGrants(_ grants: [AgentApprovalGrant]) async throws {
+        try await setAlwaysAllowed(Set(grants.filter { $0.rule == nil }.map(\.tool)))
+    }
+
+    func stopTask(_ id: String) async throws {
+        throw ServiceError(.unsupported, "This agent can't stop one background task. Stop the response instead.")
+    }
+
     func decide(request: String, decision: String, answers: [String: [String]]?) async throws {
         throw AgentRuntimeError("This agent can't answer with the provider's own decisions.")
     }
@@ -157,7 +213,21 @@ final class AgentSessions: @unchecked Sendable {
         /// When the conversation was closed or archived; nil while it is open.
         var closedAt: Date?
         var inbox = AgentPromptInbox()
+        /// Why the latest save of the queue failed; cleared once one succeeds. A prompt is
+        /// never delivered meanwhile, as its delivery couldn't be recorded first.
         var inboxError: String?
+        /// Why the queue's ledger must not be written: it couldn't be read, nor moved aside,
+        /// so a save would replace it. Queue changes are refused; Stop still stops.
+        var inboxBlocked: String?
+        /// Numbers the queue's saves, so a failure a later save supersedes changes nothing.
+        var inboxSaves: UInt64 = 0
+        /// The latest of them known to be on disk.
+        var inboxSaved: UInt64 = 0
+        /// The revision last handed to the writer, so a periodic save skips a conversation
+        /// that hasn't changed since; nil when the next one must write.
+        var savedRevision: UInt64?
+        /// Why the latest save of the conversation failed; cleared once one succeeds.
+        var saveError: String?
         var deliveryCancelled = false
         var deliveryID: String?
         var snapshot: AgentChatSnapshot
@@ -186,6 +256,11 @@ final class AgentSessions: @unchecked Sendable {
         /// A turn's attachments by user item until they are written to disk, so previews
         /// of a message that was just sent never miss.
         var stagingAttachments: [String: [AgentChatAttachment]] = [:]
+        /// Tools' whole outputs by item until the writer has put them on disk, so "Show full
+        /// output" right after a tool finishes never misses the file nor waits behind a save.
+        var pendingOutputs: [String: (write: UUID, text: String)] = [:]
+        /// `pendingOutputs`' items, oldest first, to drop past `pendingOutputLimit`.
+        var pendingOutputOrder: [String] = []
         var deferredEvents: [AgentRuntimeEvent] = []
         var deferredEventBytes = 0
         var deferredEventOverflow = false
@@ -208,8 +283,13 @@ final class AgentSessions: @unchecked Sendable {
         /// Where each turn began in the provider's conversation, by its user item, so a
         /// fork can start from before it.
         var turnForkPoints: [String: ForkPoint] = [:]
-        /// Tools the user allowed for the rest of this conversation. Choosing Ask clears them.
+        /// Tools the user allowed whole for the rest of this conversation, as saved before
+        /// grants were scoped; only tools that can be granted whole are kept. Choosing Ask clears them.
         var alwaysAllowedTools: Set<String> = []
+        /// Scoped standing approvals granted while the host runs; never saved. Choosing Ask clears them.
+        var approvalGrants: [AgentApprovalGrant] = []
+        /// The saved provider session was missing, and its message was sent again in a new one.
+        var recoveredMissingSession = false
         /// The revision at which each item last changed, for incremental reads, and the
         /// items as of the last revision to find what changed. Memory only: after a restart
         /// every item counts as changed at the loaded revision.
@@ -284,7 +364,7 @@ final class AgentSessions: @unchecked Sendable {
         }
     }
 
-    private let queue = DispatchQueue(label: "tab.agents.sessions", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "agentkit.agents.sessions", qos: .userInitiated)
     /// Writes records and removes files, in the order asked. Internal so tests can hold it.
     let writer: DispatchQueue
     /// Closed once the store is released to its next owner: nothing is written after.
@@ -307,12 +387,43 @@ final class AgentSessions: @unchecked Sendable {
     private let projectDirectory: @Sendable (ProjectId) throws -> String
     private let submissionTimeout: TimeInterval
     private let interruptTimeout: TimeInterval
-    /// Reports a chat's state with the folder it runs in.
-    var activityChanged: @Sendable (AgentChatSnapshot, String) -> Void = { _, _ in }
-    var changed: @Sendable (SessionId, UInt64) -> Void
-    var checkDirectory: @Sendable (String) throws -> Void = { _ in }
+    /// Reports a chat's state with the folder it runs in. The host's callbacks may be set
+    /// from any thread at any time; the queues that call them read them under a lock.
+    var activityChanged: @Sendable (AgentChatSnapshot, String) -> Void {
+        get { activityHandler.value }
+        set { activityHandler.value = newValue }
+    }
+    var changed: @Sendable (SessionId, UInt64) -> Void {
+        get { changedHandler.value }
+        set { changedHandler.value = newValue }
+    }
+    var checkDirectory: @Sendable (String) throws -> Void {
+        get { directoryCheck.value }
+        set { directoryCheck.value = newValue }
+    }
+    private let activityHandler = AgentLocked<@Sendable (AgentChatSnapshot, String) -> Void>({ _, _ in })
+    private let changedHandler: AgentLocked<@Sendable (SessionId, UInt64) -> Void>
+    private let directoryCheck = AgentLocked<@Sendable (String) throws -> Void>({ _ in })
+    private let deletedHandler = AgentLocked<@Sendable (SessionId) -> Void>({ _ in })
+    private let activeWorkHandler = AgentLocked<@Sendable (Bool) -> Void>({ _ in })
+    /// Saves already asked for of each conversation, so the writer skips superseded ones.
+    private let saves = AgentSaveSequence()
+    /// How often a conversation that changed is saved while its agent works. Its status
+    /// changes are saved at once, so a crash loses at most this much of what the agent
+    /// streamed.
+    static let workingSaveInterval: TimeInterval = 2
+    /// How often a conversation that changed is saved otherwise.
+    static let idleSaveInterval: TimeInterval = 0.5
+    /// Unreadable conversation records moved aside as this store opened, by conversation:
+    /// a conversation made again under the ID is told where the old record went.
+    private var setAsideRecords: [SessionId: URL] = [:]
+    /// Unreadable conversation records that couldn't be moved aside: nothing may replace them.
+    private var unreadable: [SessionId: String] = [:]
     /// Host-supplied launch context; fork identity remains owned by the session store.
     var applicationToolSignature: String?
+    /// The runtime factory and application tool signature of a conversation the host gave
+    /// tools of its own, in place of `factory` and `applicationToolSignature`; nil for the rest.
+    var conversationTools: @Sendable (SessionId) -> (factory: Factory, signature: String?)? = { _ in nil }
     var capturesCheckpoints = true
     var defaultAccess: AgentAccessMode = .fullAccess
     var launchContext: @Sendable (SessionId, ProjectId) -> AgentLaunch = { _, _ in AgentLaunch() }
@@ -331,7 +442,10 @@ final class AgentSessions: @unchecked Sendable {
     /// permanently deleted; see `AgentDeletionCleanup`.
     private let deletionCleanups: [AgentDeletionCleanup]
     /// Told, on the callbacks queue, once a conversation and everything kept only for it are gone.
-    var conversationDeleted: @Sendable (SessionId) -> Void = { _ in }
+    var conversationDeleted: @Sendable (SessionId) -> Void {
+        get { deletedHandler.value }
+        set { deletedHandler.value = newValue }
+    }
     /// Conversations a history import is being made into.
     private var importing: Set<SessionId> = []
     /// One folder's identity however its path is spelled, as through a symbolic link, so
@@ -372,7 +486,13 @@ final class AgentSessions: @unchecked Sendable {
     let restartResumeStagger: TimeInterval
     /// Told, on the callbacks queue, when whether any conversation is working changes; a host
     /// can keep the Mac awake meanwhile.
-    var activeWorkChanged: @Sendable (Bool) -> Void = { _ in }
+    var activeWorkChanged: @Sendable (Bool) -> Void {
+        get { activeWorkHandler.value }
+        set { activeWorkHandler.value = newValue }
+    }
+    /// Told, on the callbacks queue, the title a provider gave a conversation's session itself,
+    /// or nil when it cleared it.
+    var providerTitleChanged: @Sendable (AgentChatSnapshot, String?) -> Void = { _, _ in }
     private var hasActiveWork = false
 
     init(root: URL, projectDirectory: @escaping @Sendable (ProjectId) throws -> String,
@@ -384,7 +504,7 @@ final class AgentSessions: @unchecked Sendable {
          retention: AgentConversationRetention = .keepClosed,
          now: @escaping @Sendable () -> Date = { Date() },
          deletionCleanups: [AgentDeletionCleanup] = [],
-         writer: DispatchQueue = DispatchQueue(label: "tab.agents.persistence", qos: .utility),
+         writer: DispatchQueue = DispatchQueue(label: "agentkit.agents.persistence", qos: .utility),
          checkpoints: AgentCheckpointStore = AgentCheckpointStore(),
          factory: @escaping Factory = { provider, directory, resume, callback -> any AgentSessionRuntime in
              provider.spec.wire == .acp
@@ -400,7 +520,7 @@ final class AgentSessions: @unchecked Sendable {
         self.interruptTimeout = interruptTimeout
         self.idleRuntimeTimeout = idleRuntimeTimeout
         self.restartResumeStagger = restartResumeStagger
-        self.changed = changed
+        self.changedHandler = AgentLocked(changed)
         self.retention = retention
         self.now = now
         self.deletionCleanups = deletionCleanups
@@ -413,13 +533,15 @@ final class AgentSessions: @unchecked Sendable {
         resumeRemovals()
         let now = now()
         for file in files where file.pathExtension == "json" {
+            // Conversation records are named by their ID; other stores keep files here too.
+            guard let named = SessionId(string: file.deletingPathExtension().lastPathComponent) else { continue }
             do {
                 guard (try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) <= AgentLimits.maxFrame else {
-                    continue
+                    throw AgentRuntimeError("The record is larger than a conversation can be.")
                 }
-                let saved = try JSONDecoder().decode(Saved.self, from: Data(contentsOf: file))
+                let (saved, repairs) = try Self.savedRecords.decode(Saved.self, from: Data(contentsOf: file))
                 guard file.deletingPathExtension().lastPathComponent == saved.snapshot.session.description else {
-                    continue
+                    throw AgentRuntimeError("The record belongs to conversation \(saved.snapshot.session).")
                 }
                 // A record from before close times were kept takes its last change as its close
                 // time, which the earlier implicit rule measured; it is saved below.
@@ -432,6 +554,9 @@ final class AgentSessions: @unchecked Sendable {
                 }
                 let entry = Entry(saved.snapshot, directory: saved.directory)
                 entry.closedAt = closedAt
+                // A record this build can't keep a copy of isn't opened: saving it would lose
+                // what the newer build wrote.
+                if !repairs.isEmpty, !keepOriginal(of: entry, file: file, repairs: repairs, at: now) { continue }
                 // Agents ran in a provider process that ended with the previous server.
                 let running = entry.snapshot.subagents?.filter { $0.status == .running }.count ?? 0
                 if running > 0 {
@@ -439,19 +564,7 @@ final class AgentSessions: @unchecked Sendable {
                         text: AgentRuntime.stoppedAgents(running, because: "the server restarted")))
                 }
                 entry.snapshot.subagents = nil
-                do {
-                    entry.inbox = try AgentPromptInbox.load(root.appendingPathComponent("inbox/" + entry.snapshot.session.description + ".json"))
-                    if !entry.inbox.records.isEmpty || entry.inbox.paused {
-                        entry.snapshot.queuedPrompts = entry.inbox.visible
-                        entry.snapshot.queuePaused = entry.inbox.paused
-                    } else if entry.snapshot.queuedPrompts?.isEmpty == false {
-                        throw AgentRuntimeError("The queue acceptance ledger is missing. Pending prompts have not been replayed.")
-                    }
-                } catch {
-                    entry.inboxError = error.localizedDescription
-                    entry.snapshot.queuePaused = true
-                    entry.snapshot.items.append(AgentChatItem(kind: .notice, text: "Queue recovery failed: " + error.localizedDescription))
-                }
+                loadQueue(entry, at: now)
                 entry.hasSuccessfulTurn = saved.hasSuccessfulTurn ?? entry.hasSuccessfulTurn
                 entry.archived = saved.archived == true
                 entry.forkSource = saved.forkSource
@@ -459,7 +572,13 @@ final class AgentSessions: @unchecked Sendable {
                 entry.lastProviderMessage = saved.lastProviderMessage
                 entry.handoffFrom = saved.handoffFrom
                 entry.turnForkPoints = saved.turnForkPoints ?? [:]
-                entry.alwaysAllowedTools = Set(saved.alwaysAllowedTools ?? [])
+                // Whole-tool grants of commands, edits and fetches allowed far more than the
+                // request approved, so they end here; see `AgentApprovalScope.keepsWholeToolGrant`.
+                let saidAlways = Set(saved.alwaysAllowedTools ?? [])
+                entry.alwaysAllowedTools = saidAlways.filter(AgentApprovalScope.keepsWholeToolGrant)
+                if let dropped = Self.droppedGrantsNotice(saidAlways.subtracting(entry.alwaysAllowedTools)) {
+                    entry.snapshot.items.append(dropped)
+                }
                 entry.resumeAfterRestart = saved.resumeAfterRestart == true && !entry.archived
                     && entry.snapshot.status == .failed
                 // Snapshots saved before tool bodies were stored once still carry both copies.
@@ -491,7 +610,7 @@ final class AgentSessions: @unchecked Sendable {
                 persist(entry)
                 armRetries(entry)
             } catch {
-                AgentLog.error("agent snapshot unavailable: \(file.lastPathComponent): \(error)")
+                setAside(file, of: named, because: error, at: now)
             }
         }
         writer.async {
@@ -540,6 +659,28 @@ final class AgentSessions: @unchecked Sendable {
     func publishActivity() {
         queue.sync { for entry in entries.values { notifyActivity(entry.snapshot, entry.directory) } }
         drainCallbacks()
+    }
+
+    /// Reports every conversation's activity again, after what is already queued, without
+    /// waiting: a callback just set learns the state it missed.
+    /// Tells every running provider the host's permission policy changed; see
+    /// `AgentSessionRuntime.permissionPolicyChanged()`.
+    func permissionPolicyChanged() {
+        queue.async { [self] in for entry in entries.values { entry.runtime?.permissionPolicyChanged() } }
+    }
+
+    func republishActivity() {
+        queue.async { [self] in for entry in entries.values { notifyActivity(entry.snapshot, entry.directory) } }
+    }
+
+    /// Reports the revision of every conversation that isn't closed again, after what is
+    /// already queued, without waiting: a callback just set learns of changes it missed.
+    func republishRevisions() {
+        queue.async { [self] in
+            for entry in entries.values where entry.snapshot.status != .closed && !entry.resetting {
+                notifyChanged(entry.snapshot.session, entry.snapshot.revision)
+            }
+        }
     }
 
     private func notifyChanged(_ session: SessionId, _ revision: UInt64) {
@@ -672,8 +813,11 @@ final class AgentSessions: @unchecked Sendable {
         let directory = root.appendingPathComponent("attachments", isDirectory: true)
             .appendingPathComponent(request.session.description, isDirectory: true)
             .appendingPathComponent(AgentToolImages.directoryName(item: request.item), isDirectory: true)
+        let writer = writer
         return try await runBlocking {
-            AgentAttachmentReply(attachment: try AgentAttachments.retrieve(descriptor, root: directory))
+            // A turn that failed before its attachments were written no longer holds them.
+            writer.sync {}
+            return AgentAttachmentReply(attachment: try AgentAttachments.retrieve(descriptor, root: directory))
         }
     }
 
@@ -691,18 +835,25 @@ final class AgentSessions: @unchecked Sendable {
                                              restoreFiles: restoreFiles, force: force))
         case .retryCheckpoint(let session, let turn):
             return .snapshot(try await retryCheckpoint(session: session, turn: turn))
+        case .stopTask(let session, let task):
+            return .snapshot(try await stopTask(session: session, task: task))
+        case .markSeen(let session, let revision):
+            return .snapshot(try markSeen(session: session, revision: revision))
+        case .setNativePermissionMode(let session, let mode):
+            return .snapshot(try await setNativePermissionMode(mode, session: session))
         case .toolOutput(let session, let item):
-            let lookup: (known: Bool, tool: AgentToolActivity?) = queue.sync {
-                guard let entry = entries[session] else { return (false, nil) }
-                return (true, entry.snapshot.items.first { $0.id == item }?.tool)
+            let lookup: (known: Bool, tool: AgentToolActivity?, pending: String?) = queue.sync {
+                guard let entry = entries[session] else { return (false, nil, nil) }
+                return (true, entry.snapshot.items.first { $0.id == item }?.tool, entry.pendingOutputs[item]?.text)
             }
             guard lookup.known else { throw ServiceError.unknownSession(session) }
             guard let tool = lookup.tool, let total = tool.fullOutputBytes else {
                 throw ServiceError(.badRequest, "This tool's whole output isn't kept.")
             }
             let file = outputFile(session: session, item: item), command = tool.presentsCommand == true
+            let pending = lookup.pending
             return .toolOutput(try await runBlocking {
-                let data = try Data(contentsOf: file)
+                let data = try pending.map { Data($0.utf8) } ?? Data(contentsOf: file)
                 // Bound it again: earlier versions kept outputs cut inside a character, and larger.
                 let kept = AgentReplyBounds.bounded(AgentReplyBounds.wholeCharacters(data), maximumBytes: AgentToolOutput.maximumBytes,
                                                     maximumEncodedBytes: AgentToolOutput.maximumEncodedBytes, keepingEnd: command)
@@ -1169,9 +1320,11 @@ final class AgentSessions: @unchecked Sendable {
                 return
             }
             guard !stopping else { throw ServiceError(.badRequest, "The server is stopping") }
+            try refuseUnreadable(id)
             let directory = try projectDirectory(project)
             try checkDirectory(directory)
             let entry = Entry(AgentChatSnapshot(session: id, project: project, provider: provider, accessMode: defaultAccess), directory: directory)
+            if let notice = setAsideNotice(id) { entry.snapshot.items.append(notice) }
             entries[id] = entry
             touch(entry)
             persist(entry)
@@ -1253,7 +1406,7 @@ final class AgentSessions: @unchecked Sendable {
                 pending.stopped = true
                 pending.delivery?.cancel()
             }
-            try mutateInbox(entry) { $0.paused = true }
+            pauseQueueForStop(entry)
             if !entry.submitting, entry.snapshot.status != .working, entry.snapshot.status != .waiting {
                 // Nothing is running, as when Stop races a turn that just finished:
                 // the stop only holds the queue.
@@ -1274,7 +1427,7 @@ final class AgentSessions: @unchecked Sendable {
         if case .setAccess(_, let mode) = request {
             entry.snapshot.accessMode = mode
             // Ask means asking for everything, including tools allowed earlier.
-            if mode == .ask { entry.alwaysAllowedTools.removeAll() }
+            if mode == .ask { entry.alwaysAllowedTools.removeAll(); entry.approvalGrants.removeAll() }
             touch(entry)
             persist(entry)
             if let runtime = entry.runtime {
@@ -1406,9 +1559,11 @@ final class AgentSessions: @unchecked Sendable {
             if !config.enabled, entry.snapshot.providerSession == nil || switching {
                 throw ServiceError(.badRequest, "\(config.title) is disabled. Enable it or choose another provider.")
             }
+            // A running Claude changes model and effort in place, or restarts by itself when its
+            // CLI can't; only a provider change replaces the runtime here.
             let restart = switching
-                || (provider == .claude && (model != entry.snapshot.model || effort != entry.snapshot.reasoningEffort))
-            if restart, !switching {
+            let reselecting = provider == .claude && (model != entry.snapshot.model || effort != entry.snapshot.reasoningEffort)
+            if reselecting, !switching {
                 guard !entry.hasSuccessfulTurn || entry.snapshot.providerSession != nil else {
                     throw ServiceError(.badRequest, "The provider has not supplied a session ID to resume this conversation")
                 }
@@ -1428,8 +1583,7 @@ final class AgentSessions: @unchecked Sendable {
                 throw ServiceError(.badRequest, error.localizedDescription)
             }
             if restart, entry.runtime != nil {
-                retireRuntime(entry, reason: switching ? "the provider changed"
-                    : "the model or reasoning effort changed, which restarts Claude")
+                retireRuntime(entry, reason: "the provider changed")
             }
             if switching || model != entry.snapshot.model {
                 entry.snapshot.contextUsage = nil
@@ -1552,18 +1706,17 @@ final class AgentSessions: @unchecked Sendable {
             }
             entry.approving.insert(request)
         }
-        var alwaysTool: String?
         if case .approve(_, let request, _, let always, _) = request {
             guard !entry.submitting, entry.snapshot.status == .waiting,
                   !entry.approving.contains(request),
                   let item = entry.snapshot.items.first(where: { $0.id == request && $0.kind == .approval && !$0.isComplete && $0.questionnaire == nil }) else {
                 throw ServiceError(.badRequest, "This approval is no longer pending")
             }
+            // The runtime decides how far the grant reaches and reports it as it is made.
             if always == true {
                 guard entry.snapshot.provider == .claude, AgentApprovalScope.canAlwaysAllow(item.text) else {
                     throw ServiceError(.badRequest, "This request can only be allowed once.")
                 }
-                alwaysTool = item.text
             }
         }
         if entry.runtime == nil {
@@ -1573,7 +1726,8 @@ final class AgentSessions: @unchecked Sendable {
             }
             let generation = entry.generation
             let initialLaunch = launchContext(id, entry.snapshot.project)
-            if let catalog = applicationToolSignature {
+            let ownTools = conversationTools(id)
+            if let catalog = ownTools.map({ $0.signature }) ?? applicationToolSignature {
                 let signature = SHA256.hash(data: Data((catalog + "\n" + (initialLaunch.instructions ?? "")).utf8))
                     .map { String(format: "%02x", $0) }.joined()
                 if entry.snapshot.applicationToolSignature != signature {
@@ -1586,7 +1740,7 @@ final class AgentSessions: @unchecked Sendable {
                     entry.snapshot.applicationToolSignature = signature
                 }
             }
-            entry.runtime = factory(entry.snapshot.provider, entry.directory, entry.snapshot.providerSession) {
+            entry.runtime = (ownTools?.factory ?? factory)(entry.snapshot.provider, entry.directory, entry.snapshot.providerSession) {
                 [weak self] event in
                 self?.queue.async { [weak self] in self?.receive(event, session: id, generation: generation) }
             }
@@ -1595,8 +1749,16 @@ final class AgentSessions: @unchecked Sendable {
                 launch.forkSource = entry.forkSource
                 launch.forkPoint = entry.forkPoint
                 launch.provider = providers(entry.snapshot.providerID, entry.snapshot.provider)
+                launch.session = id.description
                 runtime.prepare(launch)
                 configureAccess(entry, runtime: runtime, mode: entry.snapshot.accessMode ?? .standard)
+                // A cold start, with MCP servers connecting, can take seconds before the provider
+                // says anything: the conversation says it is starting until it does. A usage
+                // warning already showing is worth more than this and stays.
+                if entry.snapshot.activity == nil || entry.snapshot.activity?.kind == .retrying {
+                    entry.snapshot.activity = AgentChatActivity(kind: .starting)
+                    touch(entry)
+                }
             }
         }
         guard let runtime = entry.runtime else { throw ServiceError(.badRequest, "Agent unavailable") }
@@ -1614,26 +1776,38 @@ final class AgentSessions: @unchecked Sendable {
         let turnAttachments = turnAttachmentFiles
         if let files = turnAttachments, !files.attachments.isEmpty { entry.stagingAttachments[files.item] = files.attachments }
         if case .send = request { entry.pendingSubmission = pending }
-        queue.asyncAfter(deadline: .now() + submissionTimeout) { [self] in
-            guard !pending.finished else { return }
-            pending.finished = true
-            pending.task?.cancel()
-            if entry.pendingSubmission === pending { entry.pendingSubmission = nil }
-            if entry.generation == generation, !stopping, entry.snapshot.status != .closed {
-                receive(.failure("Agent submission timed out. The agent was stopped; send a message to retry."),
-                        session: id, generation: generation)
+        // Bounds the provider taking the request: its process starting and accepting it. Any
+        // thread may arm it; it fires on `queue`.
+        let armSubmissionTimeout = { [self] in
+            queue.asyncAfter(deadline: .now() + submissionTimeout) { [self] in
+                guard !pending.finished else { return }
+                pending.finished = true
+                pending.task?.cancel()
+                if entry.pendingSubmission === pending { entry.pendingSubmission = nil }
+                if entry.generation == generation, !stopping, entry.snapshot.status != .closed {
+                    receive(.failure("Agent submission timed out. The agent was stopped; send a message to retry."),
+                            session: id, generation: generation)
+                }
+                continuation.resume(returning: entry.snapshot)
             }
-            continuation.resume(returning: entry.snapshot)
         }
+        // A message's timeout starts once its checkpoint baseline is taken: in a large
+        // repository that can take long, bounded by Git's own time limits, and isn't the provider's.
+        if case .send = request {} else { armSubmissionTimeout() }
         let planMode = entry.snapshot.planMode == true
         pending.task = Task { [self] in
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else {
+                // Whoever cancelled it before it began may leave the reply to the timeout.
+                if case .send = request { armSubmissionTimeout() }
+                return
+            }
             let failure: Error?
             do {
                 switch request {
                 case .send(_, let text, _, _, _, _, _):
                     try await accessTask?.value
                     _ = await baseline?.value()
+                    armSubmissionTimeout()
                     try Task.checkCancellation()
                     try await runtime.setPlan(planMode)
                     var staged: [StagedAgentAttachment] = []
@@ -1707,14 +1881,7 @@ final class AgentSessions: @unchecked Sendable {
                             }
                             touch(entry)
                         }
-                    } else if case .decide(_, let approval, "allowAlways", _) = request, entry.snapshot.provider == .claude,
-                              let tool = entry.snapshot.items.first(where: { $0.id == approval })?.interaction?.summary,
-                              AgentApprovalScope.canAlwaysAllow(tool) {
-                        // Kept with the conversation, as an Always Allow answered the plain way is.
-                        entry.alwaysAllowedTools.insert(tool)
-                        touch(entry)
                     } else if case .approve(_, let approval, _, _, _) = request {
-                        if let alwaysTool { entry.alwaysAllowedTools.insert(alwaysTool) }
                         if let index = entry.snapshot.items.firstIndex(where: { $0.id == approval }) {
                             entry.snapshot.items[index].isComplete = true
                         }
@@ -1783,6 +1950,10 @@ final class AgentSessions: @unchecked Sendable {
             }
             return
         }
+        // The provider answered: it is no longer starting. An activity of its own replaces it.
+        if entry.snapshot.activity?.kind == .starting {
+            if case .activity = event {} else { entry.snapshot.activity = nil }
+        }
         switch event {
         case .toolItem: return
         case .status(.closed) where entry.interrupting != nil:
@@ -1820,14 +1991,16 @@ final class AgentSessions: @unchecked Sendable {
                                                          text: text, isComplete: false), entry: entry))
             }
         case .status(let status):
-            if status == .idle, entry.interrupting == nil,
-               entry.snapshot.status == .working || entry.snapshot.status == .waiting {
-                entry.hasSuccessfulTurn = true
-            }
+            let ended = status == .idle && entry.interrupting == nil
+                && (entry.snapshot.status == .working || entry.snapshot.status == .waiting)
+            if ended { entry.hasSuccessfulTurn = true }
             entry.snapshot.status = status
-            let outcome: AgentChatTurn.Outcome? = status == .idle ? (entry.interrupting == nil ? .completed : .interrupted)
+            // A turn the provider reported failed ends failed, though its runtime goes on.
+            let failedTurn = entry.snapshot.turns?.last.map { $0.completedAt == nil && $0.failure != nil } == true
+            let outcome: AgentChatTurn.Outcome? = status == .idle ? (entry.interrupting == nil ? (failedTurn ? .failed : .completed) : .interrupted)
                 : status == .failed ? .failed : status == .closed ? .cancelled : nil
             updateTurn(entry, status: status, outcome: outcome)
+            updateAttention(entry, endedTurn: ended, failed: failedTurn)
             if status == .idle, entry.interrupting != nil {
                 entry.interrupting = nil
                 entry.snapshot.items.append(AgentChatItem(kind: .notice, text: "Agent interrupted."))
@@ -1851,9 +2024,12 @@ final class AgentSessions: @unchecked Sendable {
             entry.forkPoint = nil
             entry.lastProviderMessage = nil
             entry.handoffFrom = nil
+            entry.recoveredMissingSession = false
         case .providerMessage(let id):
             guard id.utf8.count <= 4096 else { return }
             entry.lastProviderMessage = id
+            // Saved with the next change, though the transcript didn't change for it.
+            entry.savedRevision = nil
             return
         case .contextUsage(let usage):
             guard usage.usedTokens >= 0, usage.contextWindow.map({ $0 > 0 }) ?? true,
@@ -1865,6 +2041,10 @@ final class AgentSessions: @unchecked Sendable {
                 let steps = agent.toolUseID.flatMap { entry.subagentSteps[$0] }
                 agent.steps = steps?.total
                 agent.stepsRevision = steps?.revision
+                // A stop asked for holds until the provider says the agent ended.
+                if agent.status == .running, agent.stopRequested == nil {
+                    agent.stopRequested = entry.snapshot.subagents?.first { $0.id == agent.id }?.stopRequested
+                }
                 return agent
             }
             guard entry.snapshot.subagents != listed else { return }
@@ -1911,6 +2091,18 @@ final class AgentSessions: @unchecked Sendable {
         case .planMode(let enabled):
             entry.snapshot.planMode = enabled
             persist(entry)
+        case .nativePermissionMode(let mode):
+            // The provider refused the mode asked for, and runs in its default.
+            entry.snapshot.nativePermissionMode = mode
+            persist(entry)
+        case .sessionTitle(let title):
+            let snapshot = entry.snapshot, changed = providerTitleChanged
+            callbacks.async { changed(snapshot, title) }
+            // Kept with the conversation, so it shows in its views and survives a relaunch,
+            // even when it comes before the provider names its session.
+            guard entry.snapshot.providerTitle != title else { return }
+            entry.snapshot.providerTitle = title
+            persist(entry)
         case .commandDescriptors(let descriptors):
             entry.snapshot.commandDescriptors = Array(descriptors.filter(\.isValid).prefix(256))
         case .commands(let commands):
@@ -1923,18 +2115,36 @@ final class AgentSessions: @unchecked Sendable {
                   entry.snapshot.resolvedModel != model else { return }
             entry.snapshot.resolvedModel = model
         case .failure(let message):
-            let limited = entry.snapshot.activity?.kind == .rateLimited ? entry.snapshot.activity : nil
-            entry.snapshot.status = .failed
-            updateTurn(entry, status: .failed, outcome: .failed)
-            if let limited {
-                recordRateLimit(entry, limited, message: message)
-                // The turn keeps the limit; the live activity ends with it.
-                entry.snapshot.activity = nil
+            // AgentKit's own failures, such as a timed-out submission, already read as sentences.
+            let kind = AgentFailureClassifier.kind(of: message)
+            let recovery = AgentFailureClassifier.failure(kind, provider: entry.snapshot.provider.name, detail: nil).recovery
+            endRuntime(entry, failing: AgentTurnFailure(kind: kind, message: message, recovery: recovery), text: message)
+        case .runtimeFailed(let failure):
+            if failure.kind == .sessionNotFound, recoverMissingSession(entry, failure) { break }
+            endRuntime(entry, failing: failure, text: failure.message)
+        case .turnFailed(let failure):
+            // The turn ends failed when the runtime reports its status; the runtime, its process
+            // and its background agents carry on. A failure the next prompt would meet holds
+            // the queue at once; any other does when it repeats, as an error every turn meets
+            // would otherwise fail every queued prompt in turn.
+            recordFailure(entry, failure, text: failure.message)
+            let lastTwo = (entry.snapshot.turns ?? []).suffix(2)
+            let repeated = lastTwo.count == 2 && lastTwo.allSatisfy { $0.failure != nil }
+            if failure.holdsQueue || repeated {
+                do {
+                    let wasPaused = entry.inbox.paused
+                    try mutateInbox(entry) { $0.paused = true }
+                    // The failed prompt itself may still show as delivering; the notice is for
+                    // prompts left waiting.
+                    if !failure.holdsQueue, !wasPaused, entry.inbox.visible.contains(where: { $0.state == .queued }) {
+                        entry.snapshot.items.append(observedItem(AgentChatItem(kind: .notice,
+                            text: "The queue is paused because messages failed twice in a row. Resume it once the problem is solved."), entry: entry))
+                    }
+                } catch { entry.inboxError = error.localizedDescription }
             }
-            entry.snapshot.items.append(observedItem(AgentChatItem(kind: .notice, text: message,
-                workContext: .init(itemType: "error", sourceStatus: "failed")), entry: entry))
-            retireRuntime(entry, reason: "the turn failed")
-            Self.finishItems(&entry.snapshot.items)
+        case .approvalGrant(let grant):
+            if !entry.approvalGrants.contains(grant) { entry.approvalGrants.append(grant) }
+            return
         }
         touch(entry)
         if entry.snapshot.status == .idle || entry.snapshot.status == .failed || entry.snapshot.status == .closed {
@@ -1965,6 +2175,7 @@ final class AgentSessions: @unchecked Sendable {
             return entry.snapshot
         }
         guard !stopping else { throw ServiceError(.badRequest, "The server is stopping") }
+        try refuseUnreadable(id)
         let folder = try projectDirectory(project)
         // A fork in its source's project keeps working where the source does.
         let directory = project == source.snapshot.project ? source.directory : folder
@@ -1975,6 +2186,14 @@ final class AgentSessions: @unchecked Sendable {
         snapshot.revision = 0
         snapshot.status = .idle
         snapshot.turns = nil
+        // The source's queue, running agents and live activity stay its own: the fork has no
+        // ledger for those prompts nor a provider running those agents.
+        snapshot.queuedPrompts = nil
+        snapshot.queuePaused = nil
+        snapshot.subagents = nil
+        snapshot.activity = nil
+        // Items the source moved to its archive of earlier items aren't the fork's to page back to.
+        snapshot.omittedItems = nil
         snapshot.items = snapshot.items.filter { $0.kind != .approval || $0.isComplete }
         Self.finishItems(&snapshot.items)
         let entry = Entry(snapshot, directory: directory)
@@ -2014,6 +2233,7 @@ final class AgentSessions: @unchecked Sendable {
         guard first || point != nil else {
             throw ServiceError(.badRequest, "This message predates fork points. Fork from the latest message instead.")
         }
+        try refuseUnreadable(id)
         let folder = try projectDirectory(project)
         let directory = project == source.snapshot.project ? source.directory : folder
         try checkDirectory(directory)
@@ -2026,6 +2246,7 @@ final class AgentSessions: @unchecked Sendable {
         snapshot.subagents = nil
         snapshot.queuedPrompts = nil
         snapshot.queuePaused = nil
+        snapshot.activity = nil
         snapshot.omittedItems = nil
         snapshot.contextUsage = nil
         snapshot.providerSession = point?.session
@@ -2133,6 +2354,7 @@ final class AgentSessions: @unchecked Sendable {
     /// `request.session` is free to take it.
     private func importTarget(_ request: AgentHistoryImport) throws -> AgentChatSnapshot? {
         guard !stopping else { throw ServiceError(.badRequest, "The server is stopping") }
+        try refuseUnreadable(request.session)
         if let existing = entries.values.first(where: {
             $0.snapshot.status != .closed && $0.snapshot.provider == request.provider
                 && $0.snapshot.providerSession == request.providerSession
@@ -2292,6 +2514,15 @@ final class AgentSessions: @unchecked Sendable {
         }
     }
 
+    /// The most a conversation keeps in memory of tools' whole outputs waiting for, or
+    /// failing, their writes: past it the oldest are dropped, and read as missing.
+    static let pendingOutputLimit = 32 * 1024 * 1024
+
+    /// The bytes of `session`'s outputs kept in memory, for tests.
+    func pendingOutputBytes(_ session: SessionId) -> Int {
+        queue.sync { entries[session]?.pendingOutputs.values.reduce(0) { $0 + $1.text.utf8.count } ?? 0 }
+    }
+
     /// The transcript keeps 16 KiB of a tool's output; a finished tool with more keeps the
     /// rest on disk, written by the persistence queue, so "Show full output" can read it.
     private func keepFullOutput(_ item: inout AgentChatItem, entry: Entry) {
@@ -2304,14 +2535,37 @@ final class AgentSessions: @unchecked Sendable {
         let command = item.tool?.presentsCommand == true
         item.tool?.fullOutputBytes = output.utf8.count
         let file = outputFile(session: entry.snapshot.session, item: item.id)
-        write {
-            // A command's end matters most; any other tool's start.
-            let bytes = Data(AgentReplyBounds.bounded(output, maximumBytes: AgentToolOutput.maximumBytes,
-                maximumEncodedBytes: AgentToolOutput.maximumEncodedBytes, keepingEnd: command).text.utf8)
+        let id = item.id, token = UUID()
+        // A command's end matters most; any other tool's start. Bounded once, here, so the
+        // copy kept in memory is no larger than the file.
+        let kept = AgentReplyBounds.bounded(output, maximumBytes: AgentToolOutput.maximumBytes,
+            maximumEncodedBytes: AgentToolOutput.maximumEncodedBytes, keepingEnd: command).text
+        entry.pendingOutputs[id] = (token, kept)
+        entry.pendingOutputOrder.removeAll { $0 == id }
+        entry.pendingOutputOrder.append(id)
+        // A failed write keeps its copy, so many of them could pile up: past the limit the
+        // oldest go, and "Show full output" says they weren't kept.
+        var total = entry.pendingOutputs.values.reduce(0) { $0 + $1.text.utf8.count }
+        while total > Self.pendingOutputLimit, entry.pendingOutputOrder.count > 1 {
+            let oldest = entry.pendingOutputOrder.removeFirst()
+            total -= entry.pendingOutputs.removeValue(forKey: oldest)?.text.utf8.count ?? 0
+        }
+        write { [weak self] in
+            let bytes = Data(kept.utf8)
             do {
                 try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try bytes.write(to: file, options: .atomic)
-            } catch { AgentLog.error("tool output not kept: \(error)") }
+            } catch {
+                // The conversation keeps serving its copy in memory instead.
+                return AgentLog.error("tool output not kept: \(error)")
+            }
+            // Only this write's copy: a later one for the same item is still on its way.
+            self?.queue.async {
+                if entry.pendingOutputs[id]?.write == token {
+                    entry.pendingOutputs[id] = nil
+                    entry.pendingOutputOrder.removeAll { $0 == id }
+                }
+            }
         }
     }
 
@@ -2391,6 +2645,8 @@ final class AgentSessions: @unchecked Sendable {
         entry.generation = UUID()
         let runtime = entry.runtime
         entry.runtime = nil
+        // A runtime ended before it answered never finished starting.
+        if entry.snapshot.activity?.kind == .starting { entry.snapshot.activity = nil }
         entry.submitting = false
         entry.steering = false
         entry.approving.removeAll()
@@ -2439,6 +2695,7 @@ final class AgentSessions: @unchecked Sendable {
         case .commands(let commands): return commands.reduce(0) { $0 + $1.utf8.count }
         case .subagentSteps(_, let items): return items.reduce(128) { $0 + $1.transcriptByteCount }
         case .textDelta(_, let text), .failure(let text), .providerSession(let text), .resolvedModel(let text): return text.utf8.count
+        case .turnFailed(let failure), .runtimeFailed(let failure): return failure.transcriptByteCount
         default: return 128
         }
     }
@@ -2454,15 +2711,193 @@ final class AgentSessions: @unchecked Sendable {
     private func configureAccess(_ entry: Entry, runtime: any AgentSessionRuntime,
                                  mode: AgentAccessMode) -> Task<Void, Error> {
         let previous = entry.accessTask
-        let tools = entry.alwaysAllowedTools
+        let grants = entry.alwaysAllowedTools.sorted().map { AgentApprovalGrant(tool: $0) } + entry.approvalGrants
+        let native = entry.snapshot.nativePermissionMode
         let task = Task {
             // Preserve accepted mode-change order even when concurrent request Tasks start out of order.
             _ = try? await previous?.value
-            try await runtime.setAlwaysAllowed(tools)
+            try await runtime.setApprovalGrants(grants)
             try await runtime.setAccess(mode)
+            try await runtime.setNativePermissionMode(native)
         }
         entry.accessTask = task
         return task
+    }
+
+    /// Keeps `mode` as conversation `id`'s native permission mode, for its provider's next message.
+    func setNativePermissionMode(_ mode: AgentNativePermissionMode?, session id: SessionId) async throws -> AgentChatSnapshot {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<AgentChatSnapshot, Error>) in
+            queue.async { [self] in
+                do {
+                    guard let entry = entries[id], entry.snapshot.status != .closed else { throw ServiceError.unknownSession(id) }
+                    if let mode, !AgentNativePermissionMode.available(for: entry.snapshot.provider).contains(mode) {
+                        throw ServiceError(.unsupported, "\(entry.snapshot.provider.name) has no \(mode.title) mode.")
+                    }
+                    entry.snapshot.nativePermissionMode = mode
+                    touch(entry)
+                    persist(entry)
+                    if let runtime = entry.runtime {
+                        _ = configureAccess(entry, runtime: runtime, mode: entry.snapshot.accessMode ?? .standard)
+                    }
+                    continuation.resume(returning: entry.snapshot)
+                } catch { continuation.resume(throwing: error) }
+            }
+        }
+    }
+
+    // MARK: Failures, grants and attention
+
+    /// Records `failure` on the running turn and adds its notice: the person-facing `text`,
+    /// with the diagnostic behind it. A usage limit also keeps its retry on the turn.
+    private func recordFailure(_ entry: Entry, _ failure: AgentTurnFailure, text: String) {
+        let activity = entry.snapshot.activity?.kind == .rateLimited ? entry.snapshot.activity : nil
+        let limited = activity ?? (failure.kind == .usageLimit ? AgentChatActivity(kind: .rateLimited, message: failure.message) : nil)
+        if let index = entry.snapshot.turns?.indices.last, entry.snapshot.turns?[index].completedAt == nil {
+            entry.snapshot.turns?[index].failure = failure
+        }
+        if let limited {
+            recordRateLimit(entry, limited, message: text)
+            // The turn keeps the limit; the live activity ends with it.
+            entry.snapshot.activity = nil
+        }
+        entry.snapshot.items.append(observedItem(AgentChatItem(kind: .notice, text: text, detail: failure.detail,
+            workContext: .init(itemType: "error", sourceStatus: "failed"), failure: failure), entry: entry))
+    }
+
+    /// The runtime failed and stopped: the turn ends failed, and the next message starts a new one.
+    private func endRuntime(_ entry: Entry, failing failure: AgentTurnFailure, text: String) {
+        recordFailure(entry, failure, text: text)
+        entry.snapshot.status = .failed
+        updateTurn(entry, status: .failed, outcome: .failed)
+        retireRuntime(entry, reason: "the agent stopped")
+        Self.finishItems(&entry.snapshot.items)
+        updateAttention(entry, endedTurn: true, failed: true)
+    }
+
+    /// The provider no longer has the session this conversation resumes, as when its history
+    /// was cleaned up or its config folder changed: Claude's “No conversation found”, ACP's
+    /// `resource_not_found`, or a Codex thread it can't find. Rather than failing every later
+    /// message, the conversation carries on in a new provider session that reads the
+    /// transcript so far, as `AgentHandoff` writes it. The message that found the session
+    /// missing is sent again there, once, when nothing else happened in its turn. Returns
+    /// false when it already recovered once without the provider naming a session since.
+    private func recoverMissingSession(_ entry: Entry, _ failure: AgentTurnFailure) -> Bool {
+        guard !entry.recoveredMissingSession else { return false }
+        entry.recoveredMissingSession = true
+        let title = providers(entry.snapshot.providerID, entry.snapshot.provider).title
+        retireRuntime(entry, reason: "the agent stopped")
+        entry.snapshot.providerSession = nil
+        entry.forkSource = nil
+        entry.forkPoint = nil
+        entry.lastProviderMessage = nil
+        entry.turnForkPoints.removeAll()
+        for index in (entry.snapshot.turns ?? []).indices { entry.snapshot.turns?[index].rewindable = false }
+        entry.handoffFrom = entry.handoffFrom ?? "an earlier \(title) session"
+        AgentLog.logger.info("agent_session_missing provider=\(title, privacy: .public)")
+        // The message that found the session missing, when its turn did nothing else, with
+        // where it stood and its turn, to put back should sending it again fail.
+        var resend: AgentChatItem?, removed: (index: Int, turn: AgentChatTurn?)?
+        if let turn = entry.snapshot.turns?.last, turn.completedAt == nil,
+           let index = entry.snapshot.items.lastIndex(where: { $0.id == turn.userItemID }),
+           entry.snapshot.items[index].kind == .user, !entry.snapshot.items[index].isAutomaticTurn,
+           (entry.snapshot.items[index].attachments ?? []).isEmpty,
+           !entry.snapshot.items[(index + 1)...].contains(where: { $0.kind == .assistant || $0.kind == .tool || $0.kind == .approval }) {
+            resend = entry.snapshot.items[index]
+            entry.snapshot.items.remove(at: index)
+            removed = (index, entry.snapshot.turns?.removeLast())
+        }
+        entry.snapshot.items.append(observedItem(AgentChatItem(kind: .notice, text: resend == nil
+            ? "\(title) couldn't reopen its earlier session. Send your message again to continue in a new session that includes the earlier messages."
+            : "\(title) couldn't reopen its earlier session, so this conversation continues in a new one that includes the earlier messages.",
+            detail: failure.detail, workContext: .init(itemType: "session_recovered")), entry: entry))
+        Self.finishItems(&entry.snapshot.items)
+        entry.snapshot.status = .idle
+        guard let resend else {
+            updateTurn(entry, status: .idle, outcome: .failed)
+            return true
+        }
+        let request = AgentChatRequest.send(session: entry.snapshot.session, text: resend.text, model: entry.snapshot.model,
+                                            reasoningEffort: entry.snapshot.reasoningEffort, provider: entry.snapshot.provider,
+                                            attachments: nil, providerID: entry.snapshot.providerID)
+        do { try begin(request, continuation: Reply { _ in }, deliveryID: entry.deliveryID) } catch {
+            // The person's message stays in the conversation, where it was, for them to send.
+            if let removed {
+                entry.snapshot.items.insert(resend, at: min(removed.index, entry.snapshot.items.count))
+                if let turn = removed.turn {
+                    entry.snapshot.turns = (entry.snapshot.turns ?? []) + [turn]
+                    updateTurn(entry, status: .idle, outcome: .failed)
+                }
+            }
+            entry.snapshot.items.append(observedItem(AgentChatItem(kind: .notice,
+                text: "The message wasn't sent again: \(error.localizedDescription) Send it again to continue."), entry: entry))
+        }
+        return true
+    }
+
+    /// Ends whole-tool grants an older conversation saved for tools that can't be granted
+    /// whole any more, saying so once in the transcript.
+    static func droppedGrantsNotice(_ tools: Set<String>) -> AgentChatItem? {
+        guard !tools.isEmpty else { return nil }
+        let names = tools.sorted().prefix(8).joined(separator: ", ")
+        return AgentChatItem(kind: .notice, text: "Always Allow for \(names) no longer applies: it now covers one command, "
+            + "file or site at a time, so the agent asks again the next time.")
+    }
+
+    /// Keeps `snapshot.attention` in step with the conversation: a request or question
+    /// waiting for the person, or a turn that finished or failed since the host marked it
+    /// seen. New work ends what came before; a stop the user asked for wants nothing.
+    private func updateAttention(_ entry: Entry, endedTurn: Bool, failed: Bool) {
+        let snapshot = entry.snapshot
+        var next = snapshot.attention
+        let pending = snapshot.items.filter { $0.kind == .approval && !$0.isComplete }
+        switch snapshot.status {
+        case .waiting where !pending.isEmpty:
+            let reason: AgentAttention.Reason = pending.contains { $0.questionnaire != nil } ? .needsInput : .needsApproval
+            if next?.reason != reason { next = AgentAttention(reason: reason, since: now(), revision: snapshot.revision) }
+        case .working, .waiting:
+            next = nil
+        case .idle, .failed:
+            if next?.waitsForAnswer == true { next = nil }
+            if endedTurn { next = AgentAttention(reason: failed ? .failed : .finished, since: now(), revision: snapshot.revision) }
+        default:
+            next = nil
+        }
+        if next != snapshot.attention { entry.snapshot.attention = next }
+    }
+
+    /// The host showed the conversation as of `revision`; see `AgentConversationRequest.markSeen`.
+    private func markSeen(session: SessionId, revision: UInt64) throws -> AgentChatSnapshot {
+        try queue.sync {
+            guard let entry = entries[session] else { throw ServiceError.unknownSession(session) }
+            if let attention = entry.snapshot.attention, !attention.waitsForAnswer, attention.revision <= revision {
+                entry.snapshot.attention = nil
+                touch(entry)
+                persist(entry)
+            }
+            return entry.snapshot
+        }
+    }
+
+    /// Stops one background task or agent of the conversation, marking it until the provider
+    /// reports it ended.
+    private func stopTask(session: SessionId, task: String) async throws -> AgentChatSnapshot {
+        let runtime: any AgentSessionRuntime = try queue.sync {
+            guard let entry = entries[session] else { throw ServiceError.unknownSession(session) }
+            guard entry.snapshot.subagents?.contains(where: { $0.id == task && $0.status == .running }) == true else {
+                throw ServiceError(.badRequest, "That task isn't running.")
+            }
+            guard let runtime = entry.runtime else { throw ServiceError(.badRequest, "The agent isn't running.") }
+            return runtime
+        }
+        try await runtime.stopTask(task)
+        return try queue.sync {
+            guard let entry = entries[session] else { throw ServiceError.unknownSession(session) }
+            if let index = entry.snapshot.subagents?.firstIndex(where: { $0.id == task && $0.status == .running }) {
+                entry.snapshot.subagents?[index].stopRequested = true
+                touch(entry)
+            }
+            return entry.snapshot
+        }
     }
 
     private func settleSubmission(_ entry: Entry) {
@@ -2823,9 +3258,11 @@ final class AgentSessions: @unchecked Sendable {
         }
         if !entry.checkpointing {
             entry.checkpointing = true
-            queue.asyncAfter(deadline: .now() + 0.5) { [self] in
+            let working = entry.snapshot.status == .working || entry.snapshot.status == .waiting
+            queue.asyncAfter(deadline: .now() + (working ? Self.workingSaveInterval : Self.idleSaveInterval)) { [self] in
                 entry.checkpointing = false
-                guard !stopping else { return }
+                // A save asked for since already holds every change, unless that save failed.
+                guard !stopping, entry.savedRevision != entry.snapshot.revision else { return }
                 persist(entry)
             }
         }
@@ -3243,7 +3680,7 @@ final class AgentSessions: @unchecked Sendable {
             where record.pathExtension == "json" {
             let size = (try? record.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
             guard size <= AgentLimits.maxFrame,
-                  let data = try? Data(contentsOf: record), let saved = try? JSONDecoder().decode(Saved.self, from: data),
+                  let data = try? Data(contentsOf: record), let saved = try? Self.savedRecords.decode(Saved.self, from: data).value,
                   record.deletingPathExtension().lastPathComponent == saved.snapshot.session.description else {
                 AgentLog.error("unreadable record of a deleted conversation kept: \(record.lastPathComponent)")
                 continue
@@ -3524,14 +3961,38 @@ final class AgentSessions: @unchecked Sendable {
                           archived: entry.archived ? true : nil,
                           closedAt: entry.snapshot.status == .closed ? entry.closedAt : nil,
                           resumeAfterRestart: entry.resumeAfterRestart ? true : nil)
-        let file = root.appendingPathComponent(entry.snapshot.session.description + ".json")
+        let session = entry.snapshot.session
+        let file = root.appendingPathComponent(session.description + ".json")
+        // An unreadable record kept in place under this ID is never written over.
+        guard unreadable[session] == nil else { return }
+        entry.savedRevision = entry.snapshot.revision
+        let sequence = saves.next(session)
         write {
+            // A save asked for later writes this one's changes too, in its own turn.
+            guard self.saves.isLatest(sequence, of: session) else { return }
             do {
                 try JSONEncoder().encode(saved).write(to: file, options: .atomic)
-                self.cleanupCheckpoints(saved)
-                self.cleanupOutputs(saved)
-            } catch { AgentLog.error("agent checkpoint failed: \(error)") }
+            } catch {
+                AgentLog.error("agent conversation save failed: \(session): \(error)")
+                return self.queue.async { self.saveFailed(entry, error) }
+            }
+            self.queue.async { entry.saveError = nil }
+            self.cleanupCheckpoints(saved)
+            self.cleanupOutputs(saved)
         }
+    }
+
+    /// Records that `entry` couldn't be saved: the next periodic save tries again, and the
+    /// conversation says so once until a save succeeds, as it may lose what it shows if the
+    /// app quits meanwhile.
+    private func saveFailed(_ entry: Entry, _ error: Error) {
+        entry.savedRevision = nil
+        guard entry.saveError == nil else { return }
+        entry.saveError = error.localizedDescription
+        entry.snapshot.items.append(AgentChatItem(kind: .notice, text: "This conversation couldn't be saved: \(error.localizedDescription) "
+            + "It is saved again as it changes; until then, what it shows may be lost if the app quits.",
+            workContext: .init(itemType: "error", sourceStatus: "failed")))
+        touch(entry)
     }
 }
 
@@ -3624,30 +4085,162 @@ struct AgentDeliveryNotStarted: LocalizedError {
 }
 
 extension AgentSessions {
+    /// Where a conversation's queue ledger is kept.
+    private func inboxFile(_ session: SessionId) -> URL {
+        root.appendingPathComponent("inbox/" + session.description + ".json")
+    }
+
+    /// Changes `entry`'s queue and saves it: the ledger first, then the conversation, so a
+    /// crash between them never leaves the conversation naming prompts the ledger lacks. A
+    /// failed save pauses the queue and is reported once; the next save that succeeds
+    /// clears it. Refused only while the ledger on disk must not be replaced.
     private func mutateInbox(_ entry: Entry, _ change: (inout AgentPromptInbox) throws -> Void) throws {
-        if let error = entry.inboxError { throw AgentRuntimeError("Queue storage is unavailable: " + error) }
+        if let blocked = entry.inboxBlocked { throw AgentRuntimeError("Queue storage is unavailable: " + blocked) }
         var next = entry.inbox
         try change(&next)
         entry.inbox = next
         entry.snapshot.queuedPrompts = next.visible
         entry.snapshot.queuePaused = next.paused
-        touch(entry)
-        persist(entry)
-        let file = root.appendingPathComponent("inbox/" + entry.snapshot.session.description + ".json")
+        let file = inboxFile(entry.snapshot.session)
         let savedInbox = next
+        entry.inboxSaves &+= 1
+        let sequence = entry.inboxSaves
         write { [self] in
-            do { try savedInbox.save(file) }
-            catch {
+            do {
+                try savedInbox.save(file)
+                queue.async {
+                    entry.inboxSaved = max(entry.inboxSaved, sequence)
+                    entry.inboxError = nil
+                }
+            } catch {
                 let message = "Queue could not be saved: " + error.localizedDescription
+                AgentLog.error("agent queue save failed: \(entry.snapshot.session): \(error)")
                 queue.async { [self] in
+                    // A later save holds the whole queue, and reports its own outcome.
+                    guard entry.inboxSaves == sequence else { return }
+                    let reported = entry.inboxError != nil
                     entry.inboxError = message
                     entry.inbox.paused = true
                     entry.snapshot.queuePaused = true
-                    entry.snapshot.items.append(AgentChatItem(kind: .notice, text: message))
+                    if !reported { entry.snapshot.items.append(AgentChatItem(kind: .notice, text: message)) }
                     touch(entry)
                 }
             }
         }
+        touch(entry)
+        persist(entry)
+    }
+
+    /// Holds `entry`'s queue for a stop: saved when it can be, else only in memory, as a
+    /// stop must never depend on the queue's storage.
+    private func pauseQueueForStop(_ entry: Entry) {
+        do { try mutateInbox(entry) { $0.paused = true } } catch {
+            entry.inbox.paused = true
+            entry.snapshot.queuePaused = true
+            touch(entry)
+        }
+    }
+
+    /// Reads `entry`'s queue ledger as the store opens, healing what a previous run left
+    /// inconsistent rather than leaving the queue, and Stop with it, unusable:
+    /// - prompts the conversation names but no ledger holds, as forks once copied, can't be
+    ///   delivered; they are removed with a notice quoting them, so they can be sent again;
+    /// - a ledger that can't be read moves aside, kept, and the queue starts empty; only when
+    ///   it can't be moved are queue changes refused, so it is never replaced.
+    private func loadQueue(_ entry: Entry, at now: Date) {
+        let session = entry.snapshot.session, file = inboxFile(session)
+        let folder = root.appendingPathComponent(AgentQuarantine.folder, isDirectory: true)
+        do {
+            let (inbox, repairs) = try AgentPromptInbox.read(file)
+            if !repairs.isEmpty {
+                AgentLog.error("agent queue partly unreadable: \(session): left out \(repairs.joined(separator: ", "))")
+                do {
+                    let kept = try AgentQuarantine.copyAside(file, into: folder, name: session.description + ".inbox", at: now)
+                    entry.snapshot.items.append(AgentChatItem(kind: .notice, text: "Part of the queue was saved by a newer version and couldn't be read."
+                        + " The original was kept at \(kept.path)."))
+                } catch {
+                    // Changing the queue would save over what the newer version wrote, with no copy kept.
+                    entry.inboxBlocked = "Part of it was saved by a newer version, and a copy couldn't be kept: " + error.localizedDescription
+                    entry.snapshot.queuePaused = true
+                    entry.snapshot.items.append(AgentChatItem(kind: .notice, text: "Part of the queue was saved by a newer version and couldn't be read,"
+                        + " and a copy of it couldn't be kept (\(error.localizedDescription)), so the queue can't change until this version can keep one."))
+                }
+            }
+            entry.inbox = inbox
+        } catch {
+            AgentLog.error("agent queue unreadable: \(session): \(error)")
+            do {
+                let kept = try AgentQuarantine.moveAside(file, into: folder, name: session.description + ".inbox", at: now)
+                entry.snapshot.items.append(AgentChatItem(kind: .notice,
+                    text: "The queue couldn't be read, so it starts empty. Its prompts were kept at \(kept.path)."))
+            } catch let moving {
+                entry.inboxBlocked = error.localizedDescription
+                entry.snapshot.queuePaused = true
+                entry.snapshot.items.append(AgentChatItem(kind: .notice, text: "Queue recovery failed: " + error.localizedDescription
+                    + " It couldn't be moved aside (\(moving.localizedDescription)), so the queue can't change until it is."))
+                return
+            }
+        }
+        if !entry.inbox.records.isEmpty || entry.inbox.paused {
+            entry.snapshot.queuedPrompts = entry.inbox.visible
+            entry.snapshot.queuePaused = entry.inbox.paused
+        } else if let orphans = entry.snapshot.queuedPrompts, !orphans.isEmpty {
+            entry.snapshot.queuedPrompts = nil
+            entry.snapshot.queuePaused = nil
+            let quoted = orphans.map { "\u{201C}" + String($0.text.prefix(200)) + "\u{201D}" }.joined(separator: ", ")
+            entry.snapshot.items.append(AgentChatItem(kind: .notice, text: (orphans.count == 1
+                ? "A queued prompt wasn't in the queue's record, so it was removed without being sent: "
+                : "\(orphans.count) queued prompts weren't in the queue's record, so they were removed without being sent: ") + quoted + "."))
+        }
+    }
+
+    /// Keeps the record `entry` was read from, as it was, before what this build couldn't
+    /// read of it is saved over, and says so in the conversation.
+    ///
+    /// When no copy can be kept, as on a full disk, it returns false and the record is left
+    /// as it is, unopened, so nothing this build saves can replace what the newer one wrote.
+    private func keepOriginal(of entry: Entry, file: URL, repairs: [String], at now: Date) -> Bool {
+        let session = entry.snapshot.session
+        AgentLog.error("agent conversation partly unreadable: \(session): left out \(repairs.joined(separator: ", "))")
+        do {
+            let kept = try AgentQuarantine.copyAside(file, into: root.appendingPathComponent(AgentQuarantine.folder, isDirectory: true),
+                                                     name: session.description, at: now)
+            entry.snapshot.items.append(AgentChatItem(kind: .notice, text: "Part of this conversation was saved by a newer version and couldn't be read."
+                + " The original was kept at \(kept.path)."))
+            return true
+        } catch {
+            AgentLog.error("agent conversation left unopened: \(session): no copy could be kept: \(error)")
+            unreadable[session] = "The saved conversation \(session) was saved by a newer version, and a copy of it couldn't be kept "
+                + "(\(error.localizedDescription)), so it stays unopened at \(file.path) rather than lose what that version saved. "
+                + "Open it in the newer version, or free space and try again."
+            return false
+        }
+    }
+
+    /// Moves a conversation record that couldn't be read out of the way, kept, so the
+    /// conversation can start again under its ID without replacing it. One that can't be
+    /// moved stays, and nothing may then be saved under its ID.
+    private func setAside(_ file: URL, of session: SessionId, because error: Error, at now: Date) {
+        AgentLog.error("agent conversation unreadable: \(file.lastPathComponent): \(error)")
+        do {
+            setAsideRecords[session] = try AgentQuarantine.moveAside(file, into: root.appendingPathComponent(AgentQuarantine.folder, isDirectory: true),
+                                                              name: session.description, at: now)
+        } catch let moving {
+            AgentLog.error("unreadable agent conversation kept in place: \(file.lastPathComponent): \(moving)")
+            unreadable[session] = "The saved conversation \(session) couldn't be read and is kept at \(file.path). Move it away to reuse its ID."
+        }
+    }
+
+    /// Refuses to make conversation `id` while an unreadable record holds its place.
+    private func refuseUnreadable(_ id: SessionId) throws {
+        if let message = unreadable[id] { throw ServiceError(.badRequest, message) }
+    }
+
+    /// The notice a conversation made under `id` opens with, once, when an unreadable record
+    /// of it was moved aside.
+    private func setAsideNotice(_ id: SessionId) -> AgentChatItem? {
+        guard let kept = setAsideRecords.removeValue(forKey: id) else { return nil }
+        return AgentChatItem(kind: .notice, text: "An earlier record of this conversation couldn't be read, so it starts anew. The record was kept at \(kept.path).")
     }
 
     private func handleInbox(_ request: AgentChatRequest, entry: Entry) throws -> Bool {
@@ -3744,6 +4337,7 @@ extension AgentSessions {
             inbox.records[index].display?.error = nil
             inbox.records[index].display?.revision += 1
         }
+        let marked = entry.inboxSaves
         let attemptID = UUID().uuidString
         entry.deliveryID = attemptID
         entry.deliveryCancelled = false
@@ -3785,7 +4379,7 @@ extension AgentSessions {
         writer.async { [self] in
             queue.async { [self] in
                 do {
-                    if let error = entry.inboxError { throw AgentRuntimeError(error) }
+                    guard entry.inboxSaved >= marked else { throw AgentRuntimeError(entry.inboxError ?? "Queue could not be saved.") }
                     guard !stopping, entry.snapshot.status != .closed, entry.deliveryID == attemptID, !entry.deliveryCancelled else {
                         throw AgentDeliveryNotStarted()
                     }
@@ -4101,6 +4695,8 @@ extension AgentSessions {
             entry.idleRetireTimer?.cancel()
             entry.idleRetireTimer = nil
             guard !self.stopping, self.entries[session] === entry, entry.generation == generation, self.retirable(entry) else { return }
+            // Checked again after another spell, so it retires once that work ends.
+            if self.keepsWork(entry) { return self.scheduleIdleRetire(entry) }
             self.retireRuntime(entry)
         }
         entry.idleRetireTimer = timer
@@ -4121,6 +4717,12 @@ extension AgentSessions {
               entry.snapshot.subagents?.contains(where: { $0.status == .running }) != true else { return false }
         return true
     }
+
+    /// Whether `entry`'s idle provider keeps processes it started running, such as a dev
+    /// server the person asked for. Retiring the provider ends its whole process group, so it
+    /// stays until they end; the cost is an idle CLI's memory. Agents that keep MCP servers
+    /// as children are kept too, as they can't be told apart from such work cheaply.
+    private func keepsWork(_ entry: Entry) -> Bool { entry.runtime?.runsOtherProcesses == true }
 
     /// Tells the host when whether any conversation works, or runs agents, changes.
     private func updateActiveWork() {

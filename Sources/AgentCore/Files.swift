@@ -3,12 +3,15 @@ import Foundation
 /// A file operation inside a server project. Paths are relative to the
 /// project folder, or to `root` when given; the empty path is the folder itself.
 public struct FilesRequest: Hashable, Codable, Sendable {
+    /// The project whose folder the paths are relative to.
     public var project: ProjectId
-    /// An absolute folder that stands in for the project's, such as a Home
-    /// terminal's folder. Servers without `Feature.fileRoots` ignore it.
+    /// An absolute folder that stands in for the project's, such as one the host opened
+    /// outside any project. Servers that predate it ignore it.
     public var root: ServerPath?
+    /// What to do with the files.
     public var action: FilesAction
 
+    /// A request to perform `action` in `project`, or in `root` when given.
     public init(project: ProjectId, root: ServerPath? = nil, action: FilesAction) {
         self.project = project
         self.root = root
@@ -16,7 +19,9 @@ public struct FilesRequest: Hashable, Codable, Sendable {
     }
 }
 
+/// What a `FilesRequest` asks of a project's files.
 public enum FilesAction: Hashable, Codable, Sendable {
+    /// Lists a folder's entries.
     case list(ServerPath)
     /// Reads a UTF-8 text file.
     case read(ServerPath)
@@ -24,22 +29,30 @@ public enum FilesAction: Hashable, Codable, Sendable {
     case readBytes(ServerPath)
     /// A bounded chunk for conversation media; `readBytes` keeps its existing limit.
     case readRange(path: ServerPath, offset: UInt64, length: UInt32, expectedRevision: String?)
+    /// Writes UTF-8 text, replacing the file; `createParents` makes missing folders first.
     case write(path: ServerPath, content: String, createParents: Bool = false)
+    /// Writes bytes, replacing the file.
     case writeBytes(path: ServerPath, bytes: Data)
+    /// Describes one file without reading it.
     case stat(ServerPath)
+    /// Makes a folder.
     case mkdir(ServerPath)
     /// Renames within the same folder; `name` is one path component.
     case rename(path: ServerPath, name: ServerPath)
+    /// Moves files and folders into another folder, keeping their names.
     case move(paths: [ServerPath], into: ServerPath)
+    /// Deletes files and folders.
     case delete([ServerPath])
     /// Replaces this connection's file watch with the project's folder.
     case watch
+    /// Ends this connection's file watch.
     case unwatch
     /// Every file in the project (`rg --files`, else `git ls-files`), for Go to File.
     case searchFiles(limit: UInt32)
     /// Find in Files with `rg`.
     case searchContent(ContentSearchQuery)
 
+    /// Reads an action by its `type` tag; an unknown tag throws, as a newer client's action can't be performed.
     public init(from decoder: Decoder) throws {
         let c = try TaggedDecoding(decoder)
         switch c.type {
@@ -62,6 +75,7 @@ public enum FilesAction: Hashable, Codable, Sendable {
         }
     }
 
+    /// Writes the action with its `type` tag.
     public func encode(to encoder: Encoder) throws {
         switch self {
         case .list(let path):
@@ -117,13 +131,18 @@ public enum FilesAction: Hashable, Codable, Sendable {
     }
 }
 
+/// One file or folder in a listing.
 public struct FileEntry: Hashable, Codable, Sendable {
+    /// The entry's own name, one path component.
     public var name: ServerPath
+    /// Its path, relative to the listed root.
     public var path: ServerPath
+    /// Whether it is a folder.
     public var isDirectory: Bool
     /// Ignored by Git.
     public var isIgnored: Bool
 
+    /// An entry; `isIgnored` defaults to false, as from servers that don't report it.
     public init(name: ServerPath, path: ServerPath, isDirectory: Bool, isIgnored: Bool = false) {
         self.name = name
         self.path = path
@@ -132,14 +151,20 @@ public struct FileEntry: Hashable, Codable, Sendable {
     }
 }
 
+/// What is known about one file without reading it.
 public struct FileInfo: Hashable, Codable, Sendable {
+    /// The file's own name, one path component.
     public var name: ServerPath
+    /// Its path, relative to the project's folder or the request's root.
     public var path: ServerPath
+    /// Whether it is a folder.
     public var isDirectory: Bool
+    /// Its size in bytes; a folder's is what the file system reports.
     public var size: UInt64
     /// Last modification, in seconds since 1970. Older servers omit it.
     public var modifiedAt: Double?
 
+    /// What is known about the file at `path`.
     public init(name: ServerPath, path: ServerPath, isDirectory: Bool, size: UInt64, modifiedAt: Double? = nil) {
         self.name = name
         self.path = path
@@ -149,12 +174,16 @@ public struct FileInfo: Hashable, Codable, Sendable {
     }
 }
 
+/// A text file's content, as read.
 public struct FileContent: Hashable, Codable, Sendable {
+    /// The file that was read.
     public var path: ServerPath
+    /// Its text, decoded as UTF-8.
     public var content: String
     /// Bytes on disk.
     public var size: UInt64
 
+    /// The content of the text file at `path`.
     public init(path: ServerPath, content: String, size: UInt64) {
         self.path = path
         self.content = content
@@ -162,10 +191,14 @@ public struct FileContent: Hashable, Codable, Sendable {
     }
 }
 
+/// A file's bytes, as read.
 public struct FileBytes: Hashable, Codable, Sendable {
+    /// The file that was read.
     public var path: ServerPath
+    /// Its bytes, unchanged.
     public var bytes: Data
 
+    /// The bytes of the file at `path`.
     public init(path: ServerPath, bytes: Data) {
         self.path = path
         self.bytes = bytes
@@ -174,27 +207,38 @@ public struct FileBytes: Hashable, Codable, Sendable {
 
 /// Bytes from one observed file revision, suitable for bounded media streaming.
 public struct FileByteRange: Hashable, Codable, Sendable {
+    /// The largest chunk a `readRange` answers with, whatever length it asked for.
     public static let maximumChunkBytes = 256 * 1024
+    /// The file the chunk comes from.
     public var path: ServerPath
+    /// Where the chunk starts, in bytes from the start of the file.
     public var offset: UInt64
+    /// The whole file's size, so a reader knows when it has everything.
     public var totalSize: UInt64
+    /// Identifies the version of the file read; a later chunk asks for the same one so a file changed in between isn't stitched together.
     public var revision: String
+    /// The chunk's bytes.
     public var bytes: Data
 
+    /// A chunk of `path` from `offset`, of the file version `revision`.
     public init(path: ServerPath, offset: UInt64, totalSize: UInt64, revision: String, bytes: Data) {
         self.path = path; self.offset = offset; self.totalSize = totalSize
         self.revision = revision; self.bytes = bytes
     }
 }
 
+/// A search of a project's files' contents.
 public struct ContentSearchQuery: Hashable, Codable, Sendable {
+    /// The text, or pattern when `regex` is set, to find.
     public var query: String
+    /// Whether letter case must match.
     public var caseSensitive: Bool
     /// The query is a regular expression rather than literal text.
     public var regex: Bool
     /// Matches kept per file.
     public var maxMatchesPerFile: UInt32
 
+    /// A search for `query`, keeping at most `maxMatchesPerFile` matches in each file.
     public init(query: String, caseSensitive: Bool = false, regex: Bool = false,
                 maxMatchesPerFile: UInt32 = UInt32(AgentLimits.maxMatchesPerFile)) {
         self.query = query
@@ -206,16 +250,19 @@ public struct ContentSearchQuery: Hashable, Codable, Sendable {
 
 /// The project's files, relative to its folder.
 public struct FileList: Hashable, Codable, Sendable {
+    /// The files' paths, relative to the project's folder.
     public var paths: [String]
     /// More files exist than the limit allowed.
     public var truncated: Bool
 
+    /// A list of `paths`, cut short when `truncated`.
     public init(paths: [String], truncated: Bool = false) {
         self.paths = paths
         self.truncated = truncated
     }
 }
 
+/// One line a content search matched.
 public struct ContentMatch: Hashable, Codable, Sendable {
     /// One-based line.
     public var line: UInt32
@@ -226,6 +273,7 @@ public struct ContentMatch: Hashable, Codable, Sendable {
     /// Character ranges of the matches within `preview`, end exclusive.
     public var ranges: [MatchRange]
 
+    /// A match on `line` at `column`, with its line as `preview`.
     public init(line: UInt32, column: UInt32, preview: String, ranges: [MatchRange] = []) {
         self.line = line
         self.column = column
@@ -234,49 +282,72 @@ public struct ContentMatch: Hashable, Codable, Sendable {
     }
 }
 
+/// Where in a line a match is.
 public struct MatchRange: Hashable, Codable, Sendable {
+    /// The first character of the match, counted from zero.
     public var start: UInt32
+    /// The character after the match.
     public var end: UInt32
 
+    /// The characters from `start` up to, not including, `end`.
     public init(start: UInt32, end: UInt32) {
         self.start = start
         self.end = end
     }
 }
 
+/// A file's matches in a content search.
 public struct FileMatches: Hashable, Codable, Sendable {
+    /// The file, relative to the project's folder.
     public var path: String
+    /// The lines that matched in it, in order.
     public var matches: [ContentMatch]
 
+    /// The `matches` found in the file at `path`.
     public init(path: String, matches: [ContentMatch]) {
         self.path = path
         self.matches = matches
     }
 }
 
+/// What a content search found, and whether it stopped short.
 public struct ContentSearchResult: Hashable, Codable, Sendable {
+    /// The files with matches, each with its own.
     public var files: [FileMatches]
     /// Some matches were left out to stay within limits.
     public var truncated: Bool
 
+    /// What a search found, cut short when `truncated`.
     public init(files: [FileMatches], truncated: Bool = false) {
         self.files = files
         self.truncated = truncated
     }
 }
 
+/// The answer to a `FilesRequest`.
 public enum FilesReply: Hashable, Codable, Sendable {
+    /// A folder's entries, answering `list`.
     case entries([FileEntry])
+    /// A text file's content, answering `read`.
     case content(FileContent)
+    /// A file's bytes, answering `readBytes`.
     case bytes(FileBytes)
+    /// A chunk of a file, answering `readRange`.
     case byteRange(FileByteRange)
+    /// A file's details, answering `stat`.
     case info(FileInfo)
+    /// Where a created or renamed file now is.
     case path(ServerPath)
+    /// Where moved files now are.
     case paths([ServerPath])
+    /// The action was performed and has nothing to report.
     case done
+    /// The project's files, answering `searchFiles`.
     case fileList(FileList)
+    /// The matches, answering `searchContent`.
     case searchResults(ContentSearchResult)
 
+    /// Reads a reply by its `type` tag; an unknown tag throws.
     public init(from decoder: Decoder) throws {
         let c = try TaggedDecoding(decoder)
         switch c.type {
@@ -294,6 +365,7 @@ public enum FilesReply: Hashable, Codable, Sendable {
         }
     }
 
+    /// Writes the reply with its `type` tag.
     public func encode(to encoder: Encoder) throws {
         switch self {
         case .entries(let entries):
@@ -330,6 +402,7 @@ public enum FilesReply: Hashable, Codable, Sendable {
 
 /// Paths that changed in a watched project, relative to its folder.
 public struct FileChanges: Hashable, Codable, Sendable {
+    /// The changed paths, empty when `rescan` is set.
     public var paths: [ServerPath]
     /// Too much changed to list; read everything again.
     public var rescan: Bool
@@ -337,6 +410,7 @@ public struct FileChanges: Hashable, Codable, Sendable {
     /// `nil` for the project's folder.
     public var root: ServerPath?
 
+    /// Changes to `paths`, or a request to read everything again when `rescan`.
     public init(paths: [ServerPath] = [], rescan: Bool = false, root: ServerPath? = nil) {
         self.paths = paths
         self.rescan = rescan

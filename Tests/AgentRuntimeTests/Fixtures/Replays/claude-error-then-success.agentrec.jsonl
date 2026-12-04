@@ -1,0 +1,25 @@
+{"agentkitRecording":1,"provider":"claude"}
+// Three turns fail one after another, each the way Claude reports it in its result, and the
+// process stays up through them: overloaded, signed out, and a conversation past the
+// context window. A fourth turn on the same process succeeds.
+{"host":"send","text":"First"}
+{"d":"launch"}
+{"d":"out","json":{"type":"control_request","request_id":"1","request":{"subtype":"initialize"}}}
+{"d":"in","json":{"type":"control_response","response":{"subtype":"success","request_id":"1","response":{}}}}
+{"d":"out","json":{"type":"user"}}
+{"d":"in","json":{"type":"system","subtype":"init","session_id":"s-errors"}}
+{"d":"in","json":{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["API Error: 529 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}"]}}
+{"await":{"status":"idle","failures":["overloaded"]}}
+{"host":"send","text":"Second"}
+{"d":"out","json":{"type":"user"}}
+{"d":"in","json":{"type":"result","subtype":"success","is_error":true,"result":"Invalid API key · Please run /login"}}
+{"await":{"failures":["overloaded","authenticationRequired"]}}
+{"host":"send","text":"Third"}
+{"d":"out","json":{"type":"user"}}
+{"d":"in","json":{"type":"result","subtype":"success","is_error":true,"result":"Prompt is too long"}}
+{"await":{"failures":["overloaded","authenticationRequired","contextTooLong"]}}
+{"host":"send","text":"Fourth"}
+{"d":"out","json":{"type":"user"}}
+{"d":"in","json":{"type":"assistant","message":{"id":"msg_ok","content":[{"type":"text","text":"Back on track."}]},"parent_tool_use_id":null}}
+{"d":"in","json":{"type":"result","subtype":"success","is_error":false,"result":"Back on track."}}
+{"expect":{"status":"idle","user":["First","Second","Third","Fourth"],"assistant":["Back on track."],"failures":["overloaded","authenticationRequired","contextTooLong"],"launches":1,"providerSession":"s-errors"}}

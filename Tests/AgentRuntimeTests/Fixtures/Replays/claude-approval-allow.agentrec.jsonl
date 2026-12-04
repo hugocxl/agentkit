@@ -1,0 +1,17 @@
+{"agentkitRecording":1,"provider":"claude"}
+// A command needs approval; the person allows it; the tool's result and the answer follow.
+{"host":"send","text":"List the files"}
+{"d":"launch"}
+{"d":"out","json":{"type":"control_request","request_id":"1","request":{"subtype":"initialize"}}}
+{"d":"in","json":{"type":"control_response","response":{"subtype":"success","request_id":"1","response":{}}}}
+{"d":"out","json":{"type":"user"}}
+{"d":"in","json":{"type":"system","subtype":"init","session_id":"s-approve"}}
+{"d":"in","json":{"type":"assistant","message":{"id":"msg_a","content":[{"type":"tool_use","id":"toolu_ls","name":"Bash","input":{"command":"ls"}}]},"parent_tool_use_id":null}}
+{"d":"in","json":{"type":"control_request","request_id":"perm-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},"tool_use_id":"toolu_ls"}}}
+{"await":{"status":"waiting","approvalPending":true}}
+{"host":"approve","allow":true}
+{"d":"out","json":{"type":"control_response","response":{"subtype":"success","request_id":"perm-1","response":{"behavior":"allow"}}}}
+{"d":"in","json":{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_ls","content":"README.md\nSources","is_error":false}]},"parent_tool_use_id":null}}
+{"d":"in","json":{"type":"assistant","message":{"id":"msg_b","content":[{"type":"text","text":"Two entries."}]},"parent_tool_use_id":null}}
+{"d":"in","json":{"type":"result","subtype":"success","is_error":false,"result":"Two entries."}}
+{"expect":{"status":"idle","assistant":["Two entries."],"approvals":["Approved"],"tools":["Bash:done"],"approvalPending":false}}

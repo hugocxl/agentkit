@@ -20,9 +20,11 @@ public enum AgentChatProvider: String, Codable, Hashable, Sendable, CaseIterable
     /// The kinds every backend knows, including those that predate the others.
     public static let original: [AgentChatProvider] = [.claude, .codex]
 
+    /// The name a person sees for the kind of agent, from its `spec`.
     public var name: String { spec.name }
 }
 
+/// Where a conversation is: idle, working on a turn, waiting on the person, failed, or closed.
 public enum AgentChatStatus: String, Codable, Hashable, Sendable {
     case idle, working, waiting, failed, closed
 }
@@ -31,6 +33,7 @@ public enum AgentChatStatus: String, Codable, Hashable, Sendable {
 public enum AgentAccessMode: String, Codable, Hashable, Sendable, CaseIterable {
     case standard, ask, fullAccess
 
+    /// The label in the access menu.
     public var title: String {
         switch self {
         case .standard: "Auto"
@@ -51,10 +54,11 @@ public enum AgentAccessMode: String, Codable, Hashable, Sendable, CaseIterable {
     /// Whether this lets a conversation do more without asking than `other` does.
     public func exceeds(_ other: AgentAccessMode) -> Bool { rank > other.rank }
 
+    /// The help text of the menu item; it says what the mode means for each provider.
     public var tooltip: String {
         switch self {
         case .standard:
-            "Automatically allow Read, Glob, Grep, WebSearch and WebFetch permission requests. Other permission requests still ask. Codex uses workspace-write on the next turn; active turns keep their existing sandbox and prompting policy."
+            "Automatically allow Read, Glob, Grep and WebSearch permission requests. Other permission requests, including WebFetch, still ask. Codex uses workspace-write on the next turn; active turns keep their existing sandbox and prompting policy."
         case .ask:
             "Ask for every tool permission request received from the provider. Codex uses a read-only sandbox on the next turn; active turns keep their existing policy. Providers may run tools that do not request permission."
         case .fullAccess:
@@ -65,25 +69,36 @@ public enum AgentAccessMode: String, Codable, Hashable, Sendable, CaseIterable {
 
 /// Optional reasoning control; nil lets the installed provider use its defaults.
 public struct AgentReasoningEffort: RawRepresentable, Codable, Hashable, Sendable {
+    /// The provider's own level name; levels a newer provider adds round-trip.
     public var rawValue: String
+    /// Accepts any string so a level this build doesn't know survives; `validate()` bounds it.
     public init(rawValue: String) { self.rawValue = rawValue }
+    /// The least reasoning, for the quickest answers.
     public static let low = Self(rawValue: "low")
+    /// Moderate reasoning.
     public static let medium = Self(rawValue: "medium")
+    /// More reasoning, slower.
     public static let high = Self(rawValue: "high")
+    /// The step above `high`, where a provider has one.
     public static let xhigh = Self(rawValue: "xhigh")
+    /// The highest standard level.
     public static let max = Self(rawValue: "max")
+    /// The highest level, for providers that offer one.
     public static let ultra = Self(rawValue: "ultra")
 
+    /// Reads any string, so levels from newer backends round-trip.
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
         rawValue = try container.decode(String.self)
     }
 
+    /// Writes the raw string.
     public func encode(to encoder: Encoder) throws {
         var container = encoder.singleValueContainer()
         try container.encode(rawValue)
     }
 
+    /// Throws `.badRequest` unless the level is 1 to 64 bytes without control characters. It checks wire safety only, not whether the provider has the level.
     public func validate() throws(ErrorCode) {
         guard !rawValue.isEmpty, rawValue.utf8.count <= 64,
               rawValue.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else {
@@ -91,6 +106,7 @@ public struct AgentReasoningEffort: RawRepresentable, Codable, Hashable, Sendabl
         }
     }
 
+    /// What a menu calls it: `xhigh` reads "Extra high", the rest are capitalized.
     public var title: String { self == .xhigh ? "Extra high" : rawValue.capitalized }
 
     /// Installed provider capabilities are authoritative; only wire safety is checked here.
@@ -102,33 +118,54 @@ public struct AgentReasoningEffort: RawRepresentable, Codable, Hashable, Sendabl
 
 /// A stable transcript row; streaming updates retain its identity.
 public struct AgentChatItem: Codable, Hashable, Sendable, Identifiable {
+    /// What a row is: the person's message, the agent's reply, a tool call, an approval card or a notice.
     public enum Kind: String, Codable, Hashable, Sendable {
         case user, assistant, tool, approval, notice
     }
 
+    /// Stable across streaming updates, so a client updates the row in place.
     public var id: String
+    /// What the row is.
     public var kind: Kind
+    /// The row's text; for a reply, the Markdown the agent has written so far.
     public var text: String
+    /// More for a disclosure, such as a tool's output or a failure's diagnostic.
     public var detail: String?
+    /// False while the row still streams or, for an approval, waits for an answer.
     public var isComplete: Bool
+    /// The questions the agent asks the person, when the row is one.
     public var questionnaire: AgentQuestionnaire?
+    /// What a tool row did, in the structured form its card draws.
     public var tool: AgentToolActivity?
+    /// Files and images sent with a user message, as descriptors rather than bytes.
     public var attachments: [AgentChatAttachmentDescriptor]?
     /// First/last server observation. Absent on older persisted transcripts.
     public var createdAt: Date?
+    /// When the row last changed, as the server saw it.
     public var updatedAt: Date?
+    /// Where the row sits in the agent's work; its `itemType` also marks rows the runtime wrote.
     public var workContext: AgentChatWorkContext?
     /// An approval's provider request: its offered decisions, origin and outcome. Absent on
     /// approvals from backends that predate it, which answer with plain Allow and Deny.
     public var interaction: AgentApprovalRequest?
+    /// On an error notice: what failed, typed, with its person-facing message (also the
+    /// item's `text`), diagnostic and recovery. Absent from notices that predate it.
+    public var failure: AgentTurnFailure?
+    /// On a pending Claude approval: exactly what Always Allow grants, such as one command
+    /// or one file, for the button and its help to name. Nil where only Allow once is
+    /// possible, and on approvals from backends that predate scoped grants.
+    public var grant: AgentApprovalGrant?
 
+    /// A row; only `kind` and `text` are required.
     public init(id: String = UUID().uuidString, kind: Kind, text: String,
                 detail: String? = nil, isComplete: Bool = true, tool: AgentToolActivity? = nil,
                 attachments: [AgentChatAttachmentDescriptor]? = nil, createdAt: Date? = nil,
                 updatedAt: Date? = nil, workContext: AgentChatWorkContext? = nil, questionnaire: AgentQuestionnaire? = nil,
-                interaction: AgentApprovalRequest? = nil) {
+                interaction: AgentApprovalRequest? = nil, failure: AgentTurnFailure? = nil, grant: AgentApprovalGrant? = nil) {
         self.questionnaire = questionnaire
         self.interaction = interaction
+        self.failure = failure
+        self.grant = grant
         self.id = id
         self.kind = kind
         self.text = text
@@ -146,6 +183,7 @@ extension AgentChatItem {
     /// why; nobody typed it. Builds that predate it show it as a user message.
     public static let providerTurnType = "provider_turn"
 
+    /// Whether the row opens a turn the provider began on its own.
     public var isProviderTurn: Bool { kind == .user && workContext?.itemType == Self.providerTurnType }
 
     /// `workContext.itemType` of the user-kind row that opens the turn carrying on work the
@@ -153,6 +191,7 @@ extension AgentChatItem {
     /// nobody typed it. Builds that predate it show it as a user message.
     public static let restartResumeType = "restart_resume"
 
+    /// Whether the row opens work carried on after the runtime restarted.
     public var isRestartResume: Bool { kind == .user && workContext?.itemType == Self.restartResumeType }
 
     /// A user-kind row that opens a turn nobody typed: one the provider began, or work
@@ -163,10 +202,15 @@ extension AgentChatItem {
 /// Something holding up the provider that the transcript doesn't show, such as a retry
 /// after an error or a rate limit. Clients that don't know a kind ignore it.
 public struct AgentChatActivity: Codable, Hashable, Sendable {
+    /// What holds the provider up. A kind this build doesn't know round-trips, and clients ignore it.
     public struct Kind: RawRepresentable, Codable, Hashable, Sendable {
+        /// The wire string.
         public var rawValue: String
+        /// Accepts any string so unknown kinds survive.
         public init(rawValue: String) { self.rawValue = rawValue }
+        /// Reads the wire string.
         public init(from decoder: Decoder) throws { rawValue = try decoder.singleValueContainer().decode(String.self) }
+        /// Writes the wire string.
         public func encode(to encoder: Encoder) throws {
             var container = encoder.singleValueContainer()
             try container.encode(rawValue)
@@ -177,54 +221,92 @@ public struct AgentChatActivity: Codable, Hashable, Sendable {
         public static let rateLimited = Kind(rawValue: "rateLimited")
         /// Close to the usage limit; work continues.
         public static let rateLimitWarning = Kind(rawValue: "rateLimitWarning")
+        /// The provider's process is starting, with its MCP servers, and hasn't answered
+        /// yet; a cold start can take seconds. It ends with the provider's first event.
+        public static let starting = Kind(rawValue: "starting")
     }
 
+    /// What holds the provider up.
     public var kind: Kind
+    /// Which retry this is, when the provider says.
     public var attempt: Int?
+    /// For a rate limit, when the provider can work again.
     public var resumesAt: Date?
     /// What the provider said, one line.
     public var message: String?
+    /// The most attempts the provider makes before it gives up, when it says.
+    public var maxAttempts: Int?
 
-    public init(kind: Kind, attempt: Int? = nil, resumesAt: Date? = nil, message: String? = nil) {
+    /// An activity; only `kind` is required.
+    public init(kind: Kind, attempt: Int? = nil, resumesAt: Date? = nil, message: String? = nil, maxAttempts: Int? = nil) {
         self.kind = kind; self.attempt = attempt; self.resumesAt = resumesAt; self.message = message
+        self.maxAttempts = maxAttempts
     }
 }
 
 /// Server-owned conversation state, including its transcript.
 public struct AgentChatSnapshot: Codable, Hashable, Sendable {
+    /// The conversation's ID, chosen by the client that creates it.
     public var session: SessionId
+    /// The project the conversation belongs to.
     public var project: ProjectId
+    /// The kind of agent that runs it.
     public var provider: AgentChatProvider
     /// The backend's `AgentProviderConfig` the conversation runs, when not `provider`'s built-in one.
     public var providerID: String?
+    /// The provider's own ID for the conversation, which resuming needs. Nil before the first turn, and after a session the provider lost was replaced.
     public var providerSession: String?
     /// Catalog/instruction signature used by the provider thread.
     public var applicationToolSignature: String?
+    /// The model the person chose; nil for the provider's default.
     public var model: String?
-    /// Actual provider model, independent of the user's optional model override.
+    /// The names of the commands the provider reported for this conversation; see
+    /// `commandDescriptors` for the same with descriptions and argument hints.
     public var commands: [String]?
+    /// The provider's commands with descriptions and argument hints, for the composer's menu.
     public var commandDescriptors: [AgentCommandDescriptor]?
     /// Last successful in-place reset, also used to fence client caches.
     public var resetID: SessionId?
+    /// The model the provider actually runs, whatever `model` asked for.
     public var resolvedModel: String?
+    /// How much of the model's context window the conversation uses.
     public var contextUsage: AgentContextUsage?
     /// Agents the provider's agent started that are still running, oldest first.
     public var subagents: [AgentSubagent]?
+    /// The effort the person chose for the next message; nil for the provider's default.
     public var reasoningEffort: AgentReasoningEffort?
+    /// Prompts waiting for the running turn to end, in order.
     public var queuedPrompts: [AgentQueuedPrompt]?
+    /// True while the queue waits for the person, as after a failure that would repeat.
     public var queuePaused: Bool?
+    /// Whether the agent plans without making changes until the person approves.
     public var planMode: Bool?
+    /// How approvals are answered; see `AgentAccessMode`. A record without one reads as Auto.
     public var accessMode: AgentAccessMode?
+    /// One entry per prompt, with its timing, outcome and any typed failure.
     public var turns: [AgentChatTurn]?
+    /// Where the conversation is now.
     public var status: AgentChatStatus
+    /// Increases with every change, so a client can tell which snapshot is newer.
     public var revision: UInt64
+    /// The transcript, oldest first, without the `omittedItems` removed from its start.
     public var items: [AgentChatItem]
     /// Items the server removed from the start of the transcript to keep it within its
     /// bounds, over the conversation's life. Absent from servers that predate it.
     public var omittedItems: Int?
     /// What holds the provider up now, if anything the transcript doesn't show.
     public var activity: AgentChatActivity?
+    /// Why the conversation wants the person's attention, if it does; see `AgentAttention`.
+    /// Absent from servers that predate it.
+    public var attention: AgentAttention?
+    /// The title the provider gave its conversation, such as an ACP agent's
+    /// `session_info_update`; nil until it gives one, and from servers that predate it.
+    public var providerTitle: String?
+    /// The provider's own permission mode, such as Claude Code's `acceptEdits`, beside
+    /// `accessMode`; nil for the provider's default, and from servers that predate it.
+    public var nativePermissionMode: AgentNativePermissionMode?
 
+    /// A snapshot; the rest start empty.
     public init(session: SessionId, project: ProjectId, provider: AgentChatProvider,
                 providerSession: String? = nil, model: String? = nil,
                 reasoningEffort: AgentReasoningEffort? = nil,
@@ -249,9 +331,10 @@ public struct AgentChatSnapshot: Codable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case applicationToolSignature, commandDescriptors, resetID, session, project, provider, providerID, providerSession, model, commands, resolvedModel, contextUsage, subagents, reasoningEffort, accessMode, planMode, queuedPrompts, queuePaused, turns, status, revision, items, omittedItems, activity
+        case applicationToolSignature, commandDescriptors, resetID, session, project, provider, providerID, providerSession, model, commands, resolvedModel, contextUsage, subagents, reasoningEffort, accessMode, planMode, queuedPrompts, queuePaused, turns, status, revision, items, omittedItems, activity, attention, providerTitle, nativePermissionMode
     }
 
+    /// Optional fields that are missing, and newer optional ones that fail to decode, stay nil, so snapshots from older and newer builds load.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         queuedPrompts = try c.decodeIfPresent([AgentQueuedPrompt].self, forKey: .queuedPrompts)
@@ -278,10 +361,14 @@ public struct AgentChatSnapshot: Codable, Hashable, Sendable {
         items = try c.decode([AgentChatItem].self, forKey: .items)
         omittedItems = try c.decodeIfPresent(Int.self, forKey: .omittedItems)
         activity = try? c.decodeIfPresent(AgentChatActivity.self, forKey: .activity)
+        attention = try? c.decodeIfPresent(AgentAttention.self, forKey: .attention)
+        providerTitle = try? c.decodeIfPresent(String.self, forKey: .providerTitle)
+        nativePermissionMode = try? c.decodeIfPresent(AgentNativePermissionMode.self, forKey: .nativePermissionMode)
     }
 }
 
-/// Agent requests are separate from terminal sessions and PTY input.
+/// What a client asks of a conversation: creating, reading, sending, answering approvals
+/// and the rest. Each names its session, and a backend answers with the snapshot after it.
 public enum AgentChatRequest: Codable, Hashable, Sendable {
     /// Idempotent: a pane chooses and persists its session ID before connecting.
     /// Provider seeds new conversations only; reconnect returns the server's selected provider.

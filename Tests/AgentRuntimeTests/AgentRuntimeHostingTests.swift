@@ -173,7 +173,10 @@ final class AgentRuntimeHostingTests: XCTestCase {
         let service = try AgentRuntimeService(storageDirectory: storage, home: root, hostOwnsStore: true, projectDirectory: { _ in root })
         defer { service.shutdown() }
         let restored = try await service.handle(.read(session: session))
-        XCTAssertEqual(restored.items, saved.items)
+        // Opening it saves it again, which fails in the read-only folder and says so with a
+        // notice; the read may come before or after that save, so only what was kept counts.
+        XCTAssertEqual(restored.items.filter { $0.kind != .notice }, saved.items)
+        XCTAssertTrue(restored.items.filter { $0.kind == .notice }.allSatisfy { $0.text.hasPrefix("This conversation couldn't be saved") })
         XCTAssertTrue(messages.values.contains { $0.contains("without exclusive ownership") }, "\(messages.values)")
     }
 

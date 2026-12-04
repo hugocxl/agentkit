@@ -1,6 +1,7 @@
 import Foundation
 
 extension AgentChatRequest {
+    /// Throws `.badRequest` when a request carries values outside the limits a server accepts, so a transport can refuse it before acting.
     public func validate() throws(ErrorCode) {
         switch self {
         case .submit(_, let prompt): try prompt.validate()
@@ -63,6 +64,7 @@ extension AgentChatRequest {
 }
 
 extension AgentChatSnapshot {
+    /// Throws `.badRequest` when a snapshot's fields are outside the limits a client accepts.
     public func validate() throws(ErrorCode) {
         try reasoningEffort?.validate()
         if let commandDescriptors {
@@ -131,6 +133,8 @@ extension AgentChatItem {
             + (attachments ?? []).reduce(0) { $0 + $1.transcriptByteCount }
             + (questionnaire?.transcriptByteCount ?? 0)
             + (interaction?.transcriptByteCount ?? 0)
+            + (failure?.transcriptByteCount ?? 0)
+            + (grant.map { 32 + $0.tool.utf8.count + ($0.rule?.utf8.count ?? 0) } ?? 0)
             + (createdAt == nil ? 0 : 48) + (updatedAt == nil ? 0 : 48)
             + (workContext.map { context in
                 400 + [context.runID, context.providerTurnID, context.itemType, context.sourceStatus, context.toolNonExecutionKind, context.requestKind, context.planStatus]

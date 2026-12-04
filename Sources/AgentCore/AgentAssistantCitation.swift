@@ -3,19 +3,32 @@ import Foundation
 /// A quotation anchored to rendered assistant text. Positions and limits use UTF-16,
 /// matching the conversation selection contract rather than Markdown source offsets.
 public struct AgentAssistantCitation: Codable, Equatable, Sendable {
+    /// The longest quotation, and comment, a citation carries, in UTF-16 units.
     public static let maximumTextLength = 8_000
+    /// How much text around the quotation `prefix` and `suffix` keep, so it can be found again after edits.
     public static let contextLength = 32
+    /// The format's version; only 1 is read.
     public let version: Int
+    /// The project the quoted message belongs to, as the conversation names it.
     public var environmentId: String
+    /// The conversation the quoted message belongs to.
     public var threadId: String
+    /// The assistant message quoted.
     public var messageId: String
+    /// The quoted text, as rendered.
     public var text: String
+    /// Where the quotation starts in the rendered message, in UTF-16 units.
     public var start: Int
+    /// Where it ends, exclusive.
     public var end: Int
+    /// The rendered text just before the quotation.
     public var prefix: String
+    /// The rendered text just after it.
     public var suffix: String
+    /// What the person wrote about the quotation, if anything.
     public var comment: String?
 
+    /// A version 1 citation of `text`, from `start` to `end` of message `messageId`.
     public init(environmentId: String, threadId: String, messageId: String, text: String,
                 start: Int, end: Int, prefix: String, suffix: String, comment: String? = nil) {
         version = 1
@@ -23,6 +36,7 @@ public struct AgentAssistantCitation: Codable, Equatable, Sendable {
         self.text = text; self.start = start; self.end = end; self.prefix = prefix; self.suffix = suffix; self.comment = comment
     }
 
+    /// Whether every field is within the format's limits; `parse(_:)` returns only valid citations.
     public var isValid: Bool {
         version == 1 && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         text.utf16.count <= Self.maximumTextLength && start >= 0 && end > start &&
@@ -39,8 +53,10 @@ public struct AgentAssistantCitation: Codable, Equatable, Sendable {
         if let comment { fields.append(("comment", comment)) }
         return "tab-citation://v1/" + path + "?" + fields.map { Self.encodeQuery($0.0) + "=" + Self.encodeQuery($0.1) }.joined(separator: "&")
     }
+    /// A Markdown link to the citation, as the composer inserts it.
     public var markdown: String { "[Assistant quote](" + href + ")" }
 
+    /// Reads a citation link, `tab-citation://v1/…` or the older `t3-citation://v1/…`; nil when it is malformed or over the limits.
     public static func parse(_ href: String) -> Self? {
         guard href.hasPrefix("t3-citation://v1/") || href.hasPrefix("tab-citation://v1/"), href.utf16.count <= 160_000,
               let parts = URLComponents(string: href), ["t3-citation", "tab-citation"].contains(parts.scheme ?? ""), parts.host == "v1",
@@ -65,6 +81,7 @@ public struct AgentAssistantCitation: Codable, Equatable, Sendable {
         return result.isValid ? result : nil
     }
 
+    /// Replaces citation links in `prompt` with numbered references and appends the quoted text, so a provider reads the quotations rather than opaque links.
     public static func expandForProvider(_ prompt: String) -> String {
         guard let pattern = try? NSRegularExpression(pattern: #"\[Assistant quote\]\(((?:t3|tab)-citation://v1/[^\s)]{1,160000})\)"#) else { return prompt }
         let source = prompt as NSString

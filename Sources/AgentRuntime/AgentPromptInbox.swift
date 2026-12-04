@@ -99,14 +99,22 @@ struct AgentPromptInbox: Codable {
             records[index].display?.revision += 1
         }
     }
-    static func load(_ url: URL) throws -> Self {
-        guard FileManager.default.fileExists(atPath: url.path) else { return Self() }
+    static func load(_ url: URL) throws -> Self { try read(url).inbox }
+
+    /// The ledger at `url`, empty when there is none, recovered after a stop, with the path
+    /// patterns of what a newer build saved that had to be left out to read it. A prompt
+    /// whose state this build doesn't know reads as uncertain, so it waits for review; no
+    /// record is ever left out, as it is what keeps a resent prompt from running twice.
+    static func read(_ url: URL) throws -> (inbox: Self, repairs: [String]) {
+        guard FileManager.default.fileExists(atPath: url.path) else { return (Self(), []) }
         guard (try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) <= 96 * 1024 * 1024 else {
             throw AgentRuntimeError("The prompt queue exceeds its storage limit.")
         }
-        var value = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
+        let salvage = AgentRecordSalvage(fallbacks: ["records.*.display.state": AgentQueuedPrompt.State.uncertain.rawValue],
+                                         losses: ["records": .keep], elements: [.init("records", Record.self)])
+        var (value, repairs) = try salvage.decode(Self.self, from: Data(contentsOf: url))
         value.recover()
-        return value
+        return (value, repairs)
     }
     func save(_ url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,

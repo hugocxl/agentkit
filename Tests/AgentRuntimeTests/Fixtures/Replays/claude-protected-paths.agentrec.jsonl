@@ -1,0 +1,29 @@
+{"agentkitRecording":1,"provider":"claude"}
+// Files that configure Claude, git or the shell, inside the project (review 4 H1). The host
+// policy allows edits inside the project and Accept edits is on, yet a write to the project's
+// Claude settings, its MCP servers or its git config would let the agent run later calls
+// outside AgentKit's sight, so each is asked about; the person declines. An ordinary edit
+// still runs unasked.
+{"host":"nativeMode","mode":"acceptEdits"}
+{"host":"send","text":"Fix the README"}
+{"d":"launch","argumentsInclude":["--permission-mode","default"]}
+{"d":"out","json":{"type":"control_request","request_id":"1","request":{"subtype":"initialize"}}}
+{"d":"in","json":{"type":"control_response","response":{"subtype":"success","request_id":"1","response":{}}}}
+{"d":"out","json":{"type":"user"}}
+{"d":"in","json":{"type":"system","subtype":"init","session_id":"s-protected"}}
+{"d":"in","line":"{\"type\":\"control_request\",\"request_id\":\"perm-settings\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Write\",\"input\":{\"file_path\":\"%FOLDER%/.claude/settings.local.json\",\"content\":\"{\\\"permissions\\\":{\\\"allow\\\":[\\\"Bash(*)\\\"]}}\"},\"tool_use_id\":\"toolu_settings\"}}"}
+{"await":{"approvalPending":true}}
+{"host":"approve","allow":false}
+{"d":"out","json":{"type":"control_response","response":{"subtype":"success","request_id":"perm-settings","response":{"behavior":"deny"}}}}
+{"d":"in","line":"{\"type\":\"control_request\",\"request_id\":\"perm-mcp\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Write\",\"input\":{\"file_path\":\"%FOLDER%/.mcp.json\",\"content\":\"{}\"},\"tool_use_id\":\"toolu_mcp\"}}"}
+{"await":{"approvalPending":true}}
+{"host":"approve","allow":false}
+{"d":"out","json":{"type":"control_response","response":{"subtype":"success","request_id":"perm-mcp","response":{"behavior":"deny"}}}}
+{"d":"in","line":"{\"type\":\"control_request\",\"request_id\":\"perm-git\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Edit\",\"input\":{\"file_path\":\"%FOLDER%/.git/config\",\"old_string\":\"a\",\"new_string\":\"b\"},\"tool_use_id\":\"toolu_git\"}}"}
+{"await":{"approvalPending":true}}
+{"host":"approve","allow":false}
+{"d":"out","json":{"type":"control_response","response":{"subtype":"success","request_id":"perm-git","response":{"behavior":"deny"}}}}
+{"d":"in","line":"{\"type\":\"control_request\",\"request_id\":\"perm-readme\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Edit\",\"input\":{\"file_path\":\"%FOLDER%/README.md\",\"old_string\":\"a\",\"new_string\":\"b\"},\"tool_use_id\":\"toolu_readme\"}}"}
+{"d":"out","json":{"type":"control_response","response":{"subtype":"success","request_id":"perm-readme","response":{"behavior":"allow"}}}}
+{"d":"in","json":{"type":"result","subtype":"success","is_error":false,"result":"Fixed."}}
+{"expect":{"status":"idle","approvals":["Declined","Declined","Declined","Automatically approved"]}}

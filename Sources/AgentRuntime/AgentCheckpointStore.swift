@@ -21,6 +21,14 @@ struct AgentCheckpointStore: Sendable {
 
     private let git: GitCommand
 
+    /// Where new checkpoint refs go, one per capture, named by a UUID.
+    static let referencePrefix = "refs/agentkit/checkpoints/"
+    /// Where builds before AgentKit was neutral put them; still read and removed.
+    static let legacyReferencePrefixes = ["refs/tab/checkpoints/"]
+    /// The name of the index a folder's captures reuse, beside the repository's own index.
+    static let indexCachePrefix = "agentkit-checkpoint-index-"
+    static let legacyIndexCachePrefix = "tab-checkpoint-index-"
+
     /// A capture whose ref Git may or may not have made: neither a checkpoint nor nothing,
     /// so its caller keeps `snapshot` until the ref is known to be gone.
     struct UnsettledPin: Error, CustomStringConvertible {
@@ -51,7 +59,7 @@ struct AgentCheckpointStore: Sendable {
         }
         let index = try git.text(directory, ["rev-parse", "--path-format=absolute", "--git-path", "index"])
         let temporary = URL(fileURLWithPath: index).deletingLastPathComponent()
-            .appendingPathComponent("tab-checkpoint-index-" + UUID().uuidString)
+            .appendingPathComponent(Self.indexCachePrefix + UUID().uuidString)
         defer {
             try? FileManager.default.removeItem(at: temporary)
             try? FileManager.default.removeItem(atPath: temporary.path + ".lock")
@@ -59,8 +67,13 @@ struct AgentCheckpointStore: Sendable {
         let environment = ["GIT_INDEX_FILE": temporary.path]
         // The last capture's index for this folder knows the files earlier turns changed,
         // so only what changed since is hashed again rather than everything unstaged.
-        let cache = URL(fileURLWithPath: index).deletingLastPathComponent()
-            .appendingPathComponent("tab-checkpoint-index-" + Self.folderKey(directory))
+        let gitFolder = URL(fileURLWithPath: index).deletingLastPathComponent()
+        let cache = gitFolder.appendingPathComponent(Self.indexCachePrefix + Self.folderKey(directory))
+        // An earlier build's cache under its old name is taken over, not built again.
+        let legacyCache = gitFolder.appendingPathComponent(Self.legacyIndexCachePrefix + Self.folderKey(directory))
+        if !FileManager.default.fileExists(atPath: cache.path), FileManager.default.fileExists(atPath: legacyCache.path) {
+            try? FileManager.default.moveItem(at: legacyCache, to: cache)
+        }
         if FileManager.default.fileExists(atPath: cache.path) {
             try FileManager.default.copyItem(at: cache, to: temporary)
         } else if FileManager.default.fileExists(atPath: index) {
@@ -80,7 +93,7 @@ struct AgentCheckpointStore: Sendable {
         }
         // Known before the ref exists, so no snapshot pins a ref it can't find again.
         let repository = try git.text(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        let reference = "refs/tab/checkpoints/" + UUID().uuidString.lowercased()
+        let reference = Self.referencePrefix + UUID().uuidString.lowercased()
         let snapshot = Snapshot(tree: tree, reference: reference, directory: directory, repository: repository)
         do {
             try git.run(root, ["update-ref", reference, tree])
@@ -267,8 +280,8 @@ struct AgentCheckpointStore: Sendable {
     /// Throws while Git can't reach or remove it, or the repository isn't this user's to
     /// change, so the caller keeps the record and tries again later.
     func remove(_ snapshot: Snapshot) throws {
-        let prefix = "refs/tab/checkpoints/"
-        guard snapshot.reference.hasPrefix(prefix),
+        // Refs an earlier build made under its old name are this store's too.
+        guard let prefix = ([Self.referencePrefix] + Self.legacyReferencePrefixes).first(where: snapshot.reference.hasPrefix),
               UUID(uuidString: String(snapshot.reference.dropFirst(prefix.count))) != nil,
               [40, 64].contains(snapshot.tree.count), snapshot.tree.allSatisfy(\.isHexDigit),
               let repository = try Self.repository(of: snapshot, git: git) else { return }

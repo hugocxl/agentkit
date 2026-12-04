@@ -1,0 +1,17 @@
+{"agentkitRecording":1,"provider":"claude"}
+// A request already waiting when the host's policy changes to deny it (review 4 L9). Switching
+// to Full access then answers what is pending, and asks the policy first, as for a new
+// request: the deny holds rather than the access mode allowing it.
+{"host":"send","text":"Clean up"}
+{"d":"launch"}
+{"d":"out","json":{"type":"control_request","request_id":"1","request":{"subtype":"initialize"}}}
+{"d":"in","json":{"type":"control_response","response":{"subtype":"success","request_id":"1","response":{}}}}
+{"d":"out","json":{"type":"user"}}
+{"d":"in","json":{"type":"system","subtype":"init","session_id":"s-recheck"}}
+{"d":"in","json":{"type":"control_request","request_id":"perm-rm","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm -rf build"},"tool_use_id":"toolu_rm"}}}
+{"await":{"approvalPending":true}}
+{"host":"policy","name":"noRemoval"}
+{"host":"setAccess","mode":"fullAccess"}
+{"d":"out","match":{"type":"control_response","response":{"request_id":"perm-rm","response":{"behavior":"deny","message":"The app's permission policy denied this: Nothing is removed here."}}}}
+{"d":"in","json":{"type":"result","subtype":"success","is_error":false,"result":"Kept."}}
+{"expect":{"status":"idle","approvals":["The app's permission policy denied this: Nothing is removed here."]}}

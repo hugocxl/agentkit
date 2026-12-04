@@ -1,0 +1,23 @@
+{
+  "paused": true,
+  "records": [
+    {
+      "display": {
+        "attachments": [],
+        "id": "7d8e9f0a-1b2c-4d3e-8f4a-5b6c7d8e9f0a",
+        "revision": 0,
+        "state": "queued",
+        "text": "Then summarize"
+      },
+      "fingerprint": "60658e6780d71b11c95ff3e94cbac10cbb824e2674a0075029b64365f21ab915",
+      "id": "7d8e9f0a-1b2c-4d3e-8f4a-5b6c7d8e9f0a",
+      "prompt": {
+        "attachments": [],
+        "id": "7d8e9f0a-1b2c-4d3e-8f4a-5b6c7d8e9f0a",
+        "planMode": false,
+        "provider": "claude",
+        "text": "Then summarize"
+      }
+    }
+  ]
+}

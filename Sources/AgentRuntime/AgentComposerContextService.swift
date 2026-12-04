@@ -5,7 +5,8 @@ import Foundation
 /// Discovers only known provider skill roots on the server, including remote servers.
 actor AgentComposerContextService {
     private let home: URL
-    private let environment: [String: String]
+    /// The providers' environment, read at each use: the login shell's variables may arrive after this opens.
+    private let environment: @Sendable () -> [String: String]
     var discoverProvider: (@Sendable (AgentChatProvider, String) async -> AgentCommandDiscovery.Result)?
     private var pending: [AgentComposerContextRequest: Task<AgentCommandDiscovery.Result, Never>] = [:]
     private var cached: [AgentComposerContextRequest: (Date, AgentComposerContextReply)] = [:]
@@ -13,7 +14,7 @@ actor AgentComposerContextService {
     private static let maxEntries = 2048
     private static let maxDepth = 8
 
-    init(home: URL, environment: [String: String] = AgentProcess.environment(),
+    init(home: URL, environment: @escaping @Sendable @autoclosure () -> [String: String] = AgentProcess.environment(),
          discoverProvider: (@Sendable (AgentChatProvider, String) async -> AgentCommandDiscovery.Result)? = nil, projectDirectory: @escaping @Sendable (ProjectId) throws -> URL) {
         self.home = home
         self.environment = environment
@@ -25,7 +26,8 @@ actor AgentComposerContextService {
         var key = request
         key.forceRefresh = nil
         if request.forceRefresh != true, let cached = cached[key], Date().timeIntervalSince(cached.0) < 30 { return cached.1 }
-        var reply = try handle(request)
+        let environment = await AgentModelCatalogService.current(environment)
+        var reply = try handle(request, environment: environment)
         if let discoverProvider {
             let directory = try projectDirectory(request.project).path
             let task = pending[key] ?? Task { await discoverProvider(request.provider, directory) }
@@ -62,7 +64,9 @@ actor AgentComposerContextService {
         discoverProvider = discovery
     }
 
-    func handle(_ request: AgentComposerContextRequest) throws -> AgentComposerContextReply {
+    /// The local skills and commands for `request`, under `environment`, by default the service's now.
+    func handle(_ request: AgentComposerContextRequest, environment: [String: String]? = nil) throws -> AgentComposerContextReply {
+        let environment = environment ?? self.environment()
         let project = try projectDirectory(request.project)
         var ancestors = [project]
         var parent = project.deletingLastPathComponent()

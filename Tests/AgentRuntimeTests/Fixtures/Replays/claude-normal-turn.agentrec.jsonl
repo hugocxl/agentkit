@@ -1,0 +1,17 @@
+{"agentkitRecording":1,"provider":"claude","wire":"claude-stream-json"}
+// One prompt, streamed text, a result: the conversation ends idle with the answer once.
+{"host":"send","text":"Say hello"}
+{"d":"launch","argumentsInclude":["--output-format","stream-json","--permission-prompt-tool","stdio"]}
+{"t":0.01,"d":"out","line":"{\"type\":\"control_request\",\"request_id\":\"1\",\"request\":{\"subtype\":\"initialize\"}}"}
+{"t":0.20,"d":"in","line":"{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"1\",\"response\":{\"commands\":[]}}}"}
+{"t":0.21,"d":"out","line":"{\"type\":\"user\"}"}
+{"t":0.30,"d":"in","line":"{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"claude-session-1\",\"model\":\"claude-sonnet-4-5\"}"}
+{"t":0.40,"d":"in","line":"{\"type\":\"stream_event\",\"event\":{\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"content\":[]}},\"parent_tool_use_id\":null,\"session_id\":\"claude-session-1\"}"}
+{"t":0.41,"d":"in","line":"{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}},\"parent_tool_use_id\":null}"}
+{"t":0.42,"d":"in","line":"{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}},\"parent_tool_use_id\":null}"}
+{"t":0.43,"d":"in","line":"{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" there.\"}},\"parent_tool_use_id\":null}"}
+{"t":0.44,"d":"in","line":"{\"type\":\"assistant\",\"message\":{\"id\":\"msg_1\",\"content\":[{\"type\":\"text\",\"text\":\"Hello there.\"}]},\"parent_tool_use_id\":null}"}
+{"t":0.45,"d":"in","line":"{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_stop\",\"index\":0},\"parent_tool_use_id\":null}"}
+{"t":0.46,"d":"in","line":"{\"type\":\"stream_event\",\"event\":{\"type\":\"message_stop\"},\"parent_tool_use_id\":null}"}
+{"t":0.50,"d":"in","line":"{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Hello there.\",\"session_id\":\"claude-session-1\"}"}
+{"expect":{"status":"idle","user":["Say hello"],"assistant":["Hello there."],"kinds":["user","assistant"],"providerSession":"claude-session-1","launches":1}}

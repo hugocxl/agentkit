@@ -6,7 +6,9 @@ import Foundation
 /// whose `id` is the kind's name; more can be added, such as a second Claude signed
 /// in to another account through its own config folder.
 public struct AgentProviderConfig: Hashable, Codable, Sendable, Identifiable {
+    /// The provider's ID. A built-in provider's is its kind's name; added ones need an ID `isValidID(_:)` accepts and that no other provider uses.
     public var id: String
+    /// The kind of agent it runs.
     public var kind: AgentChatProvider
     /// Shown instead of the kind's name.
     public var name: String?
@@ -30,10 +32,13 @@ public struct AgentProviderConfig: Hashable, Codable, Sendable, Identifiable {
     public var environment: [AgentProviderVariable]
     /// Claude only: the context size, in tokens, at which it compacts the conversation.
     public var autoCompactTokens: Int?
+    /// How its models show in the model menu.
     public var models: AgentProviderModels
 
+    /// The sizes `autoCompactTokens` may take, in tokens.
     public static let autoCompactRange = 100_000 ... 1_000_000
 
+    /// A provider; only `id` and `kind` are required.
     public init(id: String, kind: AgentChatProvider, name: String? = nil, enabled: Bool = true,
                 executable: String? = nil, home: String? = nil, shadowHome: String? = nil, accentColor: String? = nil,
                 arguments: [String] = [], environment: [AgentProviderVariable] = [], autoCompactTokens: Int? = nil,
@@ -57,6 +62,7 @@ public struct AgentProviderConfig: Hashable, Codable, Sendable, Identifiable {
         AgentProviderConfig(id: kind.rawValue, kind: kind, enabled: kind.spec.enabledByDefault)
     }
 
+    /// Whether it is the one a kind comes with, not an added one such as a second account.
     public var isBuiltIn: Bool { kind.hasBuiltIn && id == kind.rawValue }
 
     /// A built-in provider as older builds added it by themselves: nothing set but whether it is on.
@@ -119,11 +125,13 @@ public struct AgentProviderConfig: Hashable, Codable, Sendable, Identifiable {
         return ((value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF)
     }
 
+    /// Whether `text` is a `#RRGGBB` color.
     public static func isAccentColor(_ text: String) -> Bool {
         text.count == 7 && text.first == "#" && text.dropFirst().allSatisfy(\.isHexDigit)
     }
 
-    /// Whether `id` can name a provider: 1 to 64 letters, digits, `-` and `_`.
+    /// Whether `id` can name a new provider: 1 to 64 ASCII letters, digits, `-` and `_`.
+    /// Providers saved before this rule may have other letters; see `isSavedID(_:)`.
     public static func isValidID(_ id: String) -> Bool {
         !id.isEmpty && id.utf8.count <= 64
             && id.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.contains($0) && $0.isASCII || $0 == "-" || $0 == "_" }
@@ -133,6 +141,7 @@ public struct AgentProviderConfig: Hashable, Codable, Sendable, Identifiable {
         case id, kind, name, enabled, executable, home, shadowHome, accentColor, arguments, environment, autoCompactTokens, models
     }
 
+    /// Reads a provider, filling every missing optional field with its default so records from older builds load.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
@@ -152,9 +161,12 @@ public struct AgentProviderConfig: Hashable, Codable, Sendable, Identifiable {
 
 /// One environment variable of a provider.
 public struct AgentProviderVariable: Hashable, Codable, Sendable {
+    /// The variable's name.
     public var name: String
+    /// The variable's value, stored with the provider's settings; an API key added here reaches the CLI even when inherited billing credentials are held back.
     public var value: String
 
+    /// A variable.
     public init(name: String, value: String) {
         self.name = name
         self.value = value
@@ -172,6 +184,7 @@ public struct AgentProviderModels: Hashable, Codable, Sendable {
     /// Models the provider doesn't report, such as a newly released one.
     public var custom: [AgentCustomModel]
 
+    /// Models arranged for the menu.
     public init(favorites: [String] = [], hidden: [String] = [], order: [String] = [], custom: [AgentCustomModel] = []) {
         self.favorites = favorites
         self.hidden = hidden
@@ -181,6 +194,7 @@ public struct AgentProviderModels: Hashable, Codable, Sendable {
 
     private enum CodingKeys: String, CodingKey { case favorites, hidden, order, custom }
 
+    /// Reads the lists, each defaulting to empty when missing.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         favorites = try c.decodeIfPresent([String].self, forKey: .favorites) ?? []
@@ -189,6 +203,7 @@ public struct AgentProviderModels: Hashable, Codable, Sendable {
         custom = try c.decodeIfPresent([AgentCustomModel].self, forKey: .custom) ?? []
     }
 
+    /// Whether nothing is arranged, so the provider's order and models show as they are.
     public var isEmpty: Bool { favorites.isEmpty && hidden.isEmpty && order.isEmpty && custom.isEmpty }
 
     /// `reported` plus the custom models, favorites first, then in the user's
@@ -217,9 +232,12 @@ public struct AgentProviderModels: Hashable, Codable, Sendable {
 
 /// A model added by hand.
 public struct AgentCustomModel: Hashable, Codable, Sendable {
+    /// The model's ID, as the provider takes it.
     public var id: String
+    /// The label the menu shows; the ID when nil.
     public var title: String?
 
+    /// A custom model.
     public init(id: String, title: String? = nil) {
         self.id = id
         self.title = title
@@ -228,7 +246,9 @@ public struct AgentCustomModel: Hashable, Codable, Sendable {
 
 /// A backend's coding agents, kept in its `agent-providers.json`.
 public struct AgentProviderSettings: Hashable, Codable, Sendable {
+    /// The most providers a backend keeps.
     public static let maxProviders = 128
+    /// The default seconds between background checks, 5 minutes.
     public static let defaultHealthCheckInterval = 300
 
     /// Configured providers, in the order the UI lists them.
@@ -236,6 +256,7 @@ public struct AgentProviderSettings: Hashable, Codable, Sendable {
     /// Seconds between background checks of each provider's version and sign-in; 0 checks only on request.
     public var healthCheckInterval: Int
 
+    /// Settings holding `providers`; repeated IDs are dropped.
     public init(providers: [AgentProviderConfig] = [], healthCheckInterval: Int = defaultHealthCheckInterval) {
         self.providers = providers
         self.healthCheckInterval = healthCheckInterval
@@ -248,6 +269,7 @@ public struct AgentProviderSettings: Hashable, Codable, Sendable {
 
     private enum CodingKeys: String, CodingKey { case providers, healthCheckInterval, revision }
 
+    /// Reads settings from a file, ignoring providers it can't read, dropping repeated IDs, and, for a file older builds wrote, keeping only providers the person changed.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         providers = (try? c.decodeIfPresent(LossyProviders.self, forKey: .providers))?.providers ?? []
@@ -256,6 +278,7 @@ public struct AgentProviderSettings: Hashable, Codable, Sendable {
         if (try? c.decodeIfPresent(Int.self, forKey: .revision)) == nil { dropSeededProviders() }
     }
 
+    /// Writes the providers with the current revision, so later reads know not to drop any.
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(providers, forKey: .providers)
@@ -277,6 +300,7 @@ public struct AgentProviderSettings: Hashable, Codable, Sendable {
         providers.removeAll(where: \.isUnchangedBuiltIn)
     }
 
+    /// The provider with `id`, nil when there is none.
     public func provider(_ id: String?) -> AgentProviderConfig? {
         guard let id else { return nil }
         return providers.first { $0.id == id }
@@ -351,6 +375,7 @@ public enum AgentProviderStatus: String, Codable, Sendable, CaseIterable {
     /// Disabled by configuration.
     case disabled
 
+    /// Reads a status; one this build doesn't know shows as `.warning`.
     public init(from decoder: Decoder) throws {
         self = AgentProviderStatus(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .warning
     }
@@ -358,6 +383,7 @@ public enum AgentProviderStatus: String, Codable, Sendable, CaseIterable {
 
 /// How a provider's installed CLI compares with its latest release and the oldest AgentKit supports.
 public struct AgentProviderVersionAdvisory: Hashable, Codable, Sendable {
+    /// Whether the latest release is newer than the installed CLI, or the CLI is too old.
     public enum Status: String, Codable, Sendable {
         /// The latest release couldn't be looked up.
         case unknown
@@ -367,12 +393,15 @@ public struct AgentProviderVersionAdvisory: Hashable, Codable, Sendable {
         /// Older than `minimumVersion`; conversations may fail until it is updated.
         case unsupported
 
+        /// Reads a status; one this build doesn't know reads as `.unknown`.
         public init(from decoder: Decoder) throws {
             self = Status(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
         }
     }
 
+    /// How the installed version compares.
     public var status: Status
+    /// The newest release found, such as `2.1.311`.
     public var latestVersion: String?
     /// The oldest version AgentKit's integration works with.
     public var minimumVersion: String?
@@ -385,6 +414,7 @@ public struct AgentProviderVersionAdvisory: Hashable, Codable, Sendable {
     /// When the latest release was looked up.
     public var checkedAt: Date?
 
+    /// An advisory; only `status` is required.
     public init(status: Status, latestVersion: String? = nil, minimumVersion: String? = nil, installedBy: String? = nil,
                 updateCommand: String? = nil, canUpdate: Bool = false, checkedAt: Date? = nil) {
         self.status = status
@@ -400,6 +430,7 @@ public struct AgentProviderVersionAdvisory: Hashable, Codable, Sendable {
         case status, latestVersion, minimumVersion, installedBy, updateCommand, canUpdate, checkedAt
     }
 
+    /// Reads an advisory; missing parts default to unknown or false.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         status = try c.decodeIfPresent(Status.self, forKey: .status) ?? .unknown
@@ -414,19 +445,23 @@ public struct AgentProviderVersionAdvisory: Hashable, Codable, Sendable {
 
 /// What a check found about a provider's CLI.
 public struct AgentProviderHealth: Hashable, Codable, Sendable {
+    /// Whether the CLI is signed in.
     public enum Auth: String, Codable, Sendable {
         case signedIn, signedOut, unknown
 
+        /// Reads the state; one this build doesn't know reads as `.unknown`.
         public init(from decoder: Decoder) throws {
             self = Auth(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
         }
     }
 
+    /// The ID of the `AgentProviderConfig` that was checked.
     public var provider: String
     /// Whether the CLI was found and ran.
     public var installed: Bool
     /// Such as `2.1.311`.
     public var version: String?
+    /// Whether it is signed in; `.unknown` where the CLI can't tell.
     public var auth: Auth
     /// How it is signed in, such as "Claude Team subscription" or "ChatGPT".
     public var account: String?
@@ -434,12 +469,14 @@ public struct AgentProviderHealth: Hashable, Codable, Sendable {
     public var email: String?
     /// Why it can't run, or what to fix, such as a missing CLI.
     public var message: String?
+    /// When the check ran.
     public var checkedAt: Date
     /// The overall state, from what the check found. Backends that predate it send none,
     /// and it is worked out from the other fields.
     public var status: AgentProviderStatus
     /// The CLI the check ran.
     public var executablePath: String?
+    /// How the installed version compares with the latest and the oldest supported.
     public var versionAdvisory: AgentProviderVersionAdvisory?
     /// The command that installs the CLI, when it wasn't found.
     public var installCommand: String?
@@ -448,6 +485,7 @@ public struct AgentProviderHealth: Hashable, Codable, Sendable {
     /// The command that signs in, when it is signed out.
     public var signInCommand: String?
 
+    /// A check result; only `provider`, `installed` and `checkedAt` are required.
     public init(provider: String, installed: Bool, version: String? = nil, auth: Auth = .unknown,
                 account: String? = nil, email: String? = nil, message: String? = nil, checkedAt: Date,
                 status: AgentProviderStatus? = nil, executablePath: String? = nil,
@@ -483,6 +521,7 @@ public struct AgentProviderHealth: Hashable, Codable, Sendable {
         case status, executablePath, versionAdvisory, installCommand, canInstall, signInCommand
     }
 
+    /// Reads a check, working out `status` from the other fields when an older backend sent none.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         provider = try c.decode(String.self, forKey: .provider)
@@ -505,10 +544,12 @@ public struct AgentProviderHealth: Hashable, Codable, Sendable {
 
 /// Installing or updating a provider's CLI, run by its backend.
 public struct AgentProviderMaintenance: Hashable, Codable, Sendable {
+    /// Whether the CLI is installed fresh or updated.
     public enum Action: String, Codable, Sendable {
         case install, update
     }
 
+    /// How far an install or update got.
     public enum Status: String, Codable, Sendable {
         case running
         case succeeded
@@ -516,24 +557,33 @@ public struct AgentProviderMaintenance: Hashable, Codable, Sendable {
         /// It finished, but the CLI reports the same version as before.
         case unchanged
 
+        /// Reads a status; one this build doesn't know reads as `.failed`.
         public init(from decoder: Decoder) throws {
             self = Status(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .failed
         }
     }
 
+    /// The most bytes of command output kept.
     public static let maxOutputBytes = 10_000
 
+    /// The ID of the provider being maintained.
     public var provider: String
+    /// Whether the CLI is installed or updated.
     public var action: Action
+    /// The command that ran.
     public var command: String
+    /// How far it got.
     public var status: Status
+    /// When it began.
     public var startedAt: Date
+    /// When it ended; nil while it runs.
     public var finishedAt: Date?
     /// What happened, in a sentence.
     public var message: String?
     /// The end of what the command printed.
     public var output: String?
 
+    /// A maintenance run; `message` and `output` are filled as it ends.
     public init(provider: String, action: Action, command: String, status: Status, startedAt: Date,
                 finishedAt: Date? = nil, message: String? = nil, output: String? = nil) {
         self.provider = provider
@@ -546,11 +596,13 @@ public struct AgentProviderMaintenance: Hashable, Codable, Sendable {
         self.output = output
     }
 
+    /// Whether the command is still running.
     public var isRunning: Bool { status == .running }
 }
 
 /// A backend's providers with what their last checks found.
 public struct AgentProvidersState: Hashable, Codable, Sendable {
+    /// The providers the person configured.
     public var settings: AgentProviderSettings
     /// The latest check of each provider that has had one.
     public var health: [AgentProviderHealth]
@@ -560,6 +612,7 @@ public struct AgentProvidersState: Hashable, Codable, Sendable {
     /// original two, and the providers of other kinds this build adds are left out.
     public var kinds: [AgentChatProvider]
 
+    /// The state of a backend's providers; `kinds` defaults to every kind this build knows.
     public init(settings: AgentProviderSettings, health: [AgentProviderHealth] = [],
                 maintenance: [AgentProviderMaintenance] = [], kinds: [AgentChatProvider] = AgentChatProvider.allCases) {
         self.kinds = kinds
@@ -571,6 +624,7 @@ public struct AgentProvidersState: Hashable, Codable, Sendable {
 
     private enum CodingKeys: String, CodingKey { case settings, health, maintenance, kinds }
 
+    /// Reads the state; kinds a newer backend names that this build doesn't know are left out with their providers, and a backend that names none runs only the original two.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         settings = try c.decode(AgentProviderSettings.self, forKey: .settings)
@@ -582,8 +636,10 @@ public struct AgentProvidersState: Hashable, Codable, Sendable {
         settings.providers.removeAll { !kinds.contains($0.kind) }
     }
 
+    /// The latest check of `provider`, nil before there is one.
     public func health(_ provider: String) -> AgentProviderHealth? { health.first { $0.provider == provider } }
 
+    /// The latest install or update of `provider`, nil if none ran since the backend started.
     public func maintenance(_ provider: String) -> AgentProviderMaintenance? { maintenance.first { $0.provider == provider } }
 
     /// The status a provider shows: off, else what its last check found; nil before any check.
@@ -594,24 +650,50 @@ public struct AgentProvidersState: Hashable, Codable, Sendable {
 }
 
 extension AgentProviderSettings {
+    /// Throws `.badRequest` when there are too many providers, one repeats an ID, or the interval is outside 0 to a day.
+    /// It checks settings as saved: an ID an earlier AgentKit accepted, with non-ASCII letters or
+    /// digits, still passes so its providers file loads. Check edited settings with `validate(replacing:)`.
     public func validate() throws(ErrorCode) {
         guard providers.count <= Self.maxProviders, (0 ... 86_400).contains(healthCheckInterval) else { throw .badRequest }
         var ids = Set<String>()
         for provider in providers {
             guard ids.insert(provider.id).inserted else { throw .badRequest }
-            try provider.validate()
+            try provider.validate(acceptingSavedID: true)
         }
+    }
+
+    /// Throws as `validate()` does, and when a provider not in `previous` has an ID
+    /// `AgentProviderConfig.isValidID(_:)` refuses: new IDs meet the ASCII rule, while one
+    /// saved under the older rule keeps working until the person removes it.
+    public func validate(replacing previous: AgentProviderSettings) throws(ErrorCode) {
+        try validate()
+        let saved = Set(previous.providers.map(\.id))
+        guard providers.allSatisfy({ AgentProviderConfig.isValidID($0.id) || saved.contains($0.id) }) else { throw .badRequest }
     }
 }
 
 extension AgentProviderConfig {
+    /// Throws `.badRequest` when an ID, path, argument, color, environment or model setting is outside what a backend accepts.
+    /// The ID must pass `isValidID(_:)`, as a provider being added must.
     public func validate() throws(ErrorCode) {
+        try validate(acceptingSavedID: false)
+    }
+
+    /// Whether `id` passed the rule AgentKit applied to saved providers before IDs were held
+    /// to ASCII: 1 to 64 Unicode letters, digits, `-` and `_`. Still no path separators, dots
+    /// or controls, so such an ID is as safe in file names and arguments; it is only less
+    /// portable, which is why new ones are refused.
+    public static func isSavedID(_ id: String) -> Bool {
+        !id.isEmpty && id.utf8.count <= 64
+            && id.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_" }
+    }
+
+    func validate(acceptingSavedID: Bool) throws(ErrorCode) {
         func text(_ value: String?, max: Int = AgentLimits.maxPathBytes) -> Bool {
             guard let value else { return true }
             return value.utf8.count <= max && !value.utf8.contains(0)
         }
-        guard !id.isEmpty, id.utf8.count <= 64,
-              id.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_" }),
+        guard acceptingSavedID ? Self.isSavedID(id) : Self.isValidID(id),
               text(name, max: 128), text(executable), text(home), text(shadowHome),
               accentColor.map(Self.isAccentColor) ?? true,
               arguments.count <= 64, arguments.allSatisfy({ text($0) }),
@@ -622,6 +704,7 @@ extension AgentProviderConfig {
 }
 
 extension AgentProviderModels {
+    /// Throws `.badRequest` when the lists of model IDs are too long or hold empty or oversized IDs.
     public func validate() throws(ErrorCode) {
         let ids = favorites + hidden + order + custom.map(\.id)
         guard ids.count <= 4 * AgentModelCatalogReply.maxModels, custom.count <= 64,

@@ -4,26 +4,34 @@ import Foundation
 /// its synchronous mutation boundary, including work started by the invocation.
 /// Completing a tool response does not end the lease; ending its turn does.
 public final class AgentToolExecutionContext: @unchecked Sendable {
+    /// The lease of the tool call running in this task, nil outside one.
     @TaskLocal public static var current: AgentToolExecutionContext?
+    /// Identifies this lease, separate from the call's ID.
     public let id: UUID
+    /// The provider's ID for the call the lease belongs to.
     public let callID: String
+    /// The name of the tool being called.
     public let tool: String
     private let lock = NSRecursiveLock()
     private var revoked = false
     private var committed = false
     private var handlers: [UUID: @Sendable () -> Void] = [:]
 
+    /// A lease for one call; the runtime makes it, a host reads it through `current`.
     public init(callID: String, tool: String) {
         id = UUID(); self.callID = callID; self.tool = tool
     }
 
+    /// Whether the runtime revoked the lease, as when the turn ended or the conversation closed.
     public var isCancelled: Bool {
         lock.lock(); defer { lock.unlock() }; return revoked
     }
+    /// Whether `withCommit` has run its body.
     public var didCommit: Bool {
         lock.lock(); defer { lock.unlock() }; return committed
     }
 
+    /// Throws `CancellationError` when the task was cancelled or the lease revoked; call it before long work.
     public func checkCancellation() throws {
         try Task.checkCancellation()
         if isCancelled { throw CancellationError() }
@@ -50,6 +58,7 @@ public final class AgentToolExecutionContext: @unchecked Sendable {
         return token
     }
 
+    /// Forgets a handler registered with `onCancel(_:)`.
     public func removeCancellationHandler(_ token: UUID) {
         lock.lock(); handlers.removeValue(forKey: token); lock.unlock()
     }

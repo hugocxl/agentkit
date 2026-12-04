@@ -1,0 +1,38 @@
+{"agentkitRecording":1,"provider":"opencode","wire":"acp"}
+// Session-not-found only on the structured signal (review 3 M5). A prompt the agent answers
+// with -32002, as an MCP tool's error might be passed on, fails that turn only: the session
+// and the agent carry on. The same code answering `session/load` does mean the session is
+// gone, and the conversation carries on in a new one.
+{"host":"send","text":"Check the issue"}
+{"d":"launch"}
+{"d":"out","json":{"jsonrpc":"2.0","id":1,"method":"initialize"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}}
+{"d":"out","json":{"jsonrpc":"2.0","id":2,"method":"session/new"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-kept"}}}
+{"d":"out","json":{"jsonrpc":"2.0","id":3,"method":"session/prompt"}}
+{"d":"in","json":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-kept","update":{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"github issue","kind":"fetch","status":"failed"}}}}
+{"d":"in","json":{"jsonrpc":"2.0","id":3,"error":{"code":-32002,"message":"Resource not found: unknown session in MCP server github"}}}
+{"await":{"status":"idle","failures":["unknown"],"providerSession":"acp-kept"}}
+{"host":"send","text":"Try another way"}
+{"d":"out","json":{"jsonrpc":"2.0","id":4,"method":"session/prompt"}}
+{"d":"in","json":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-kept","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Found it."}}}}}
+{"d":"in","json":{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}}
+{"await":{"status":"idle","assistant":["Found it."],"launches":1}}
+// The agent quits; its next launch can't load the session.
+{"d":"exit","code":0}
+{"await":{"status":"failed"}}
+{"host":"send","text":"Summarize"}
+{"d":"launch"}
+{"d":"out","json":{"jsonrpc":"2.0","id":1,"method":"initialize"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}}
+{"d":"out","match":{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"acp-kept"}}}
+{"d":"in","json":{"jsonrpc":"2.0","id":2,"error":{"code":-32002,"message":"Session not found"}}}
+{"d":"launch"}
+{"d":"out","json":{"jsonrpc":"2.0","id":1,"method":"initialize"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}}
+{"d":"out","json":{"jsonrpc":"2.0","id":2,"method":"session/new"}}
+{"d":"in","json":{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-new"}}}
+{"d":"out","match":{"jsonrpc":"2.0","id":3,"method":"session/prompt"},"contains":["<conversation_history_","Found it.","Summarize"]}
+{"d":"in","json":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-new","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Summary."}}}}}
+{"d":"in","json":{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}}
+{"expect":{"status":"idle","providerSession":"acp-new","noticesInclude":["couldn't reopen its earlier session"],"launches":3}}

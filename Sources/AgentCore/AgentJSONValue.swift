@@ -9,6 +9,7 @@ public enum AgentJSONValue: Hashable, Sendable, Codable {
     case array([AgentJSONValue])
     case object([String: AgentJSONValue])
 
+    /// Reads any JSON value; numbers are read as `Double`, so integers beyond 2^53 lose precision.
     public init(from decoder: any Decoder) throws {
         let container = try decoder.singleValueContainer()
         if container.decodeNil() {
@@ -26,6 +27,7 @@ public enum AgentJSONValue: Hashable, Sendable, Codable {
         }
     }
 
+    /// Writes the value as JSON; whole numbers below 1e15 are written without a fraction.
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.singleValueContainer()
         switch self {
@@ -44,30 +46,37 @@ public enum AgentJSONValue: Hashable, Sendable, Codable {
         }
     }
 
+    /// The member named `key` when the value is an object, else nil.
     public subscript(key: String) -> AgentJSONValue? {
         if case .object(let object) = self { object[key] } else { nil }
     }
 
+    /// The string, when the value is one.
     public var string: String? {
         if case .string(let value) = self { value } else { nil }
     }
 
+    /// The number, when the value is one; JSON integers arrive as `Double`.
     public var number: Double? {
         if case .number(let value) = self { value } else { nil }
     }
 
+    /// The Boolean, when the value is one.
     public var bool: Bool? {
         if case .bool(let value) = self { value } else { nil }
     }
 
+    /// The elements, when the value is an array.
     public var array: [AgentJSONValue]? {
         if case .array(let value) = self { value } else { nil }
     }
 
+    /// The members, when the value is an object.
     public var object: [String: AgentJSONValue]? {
         if case .object(let value) = self { value } else { nil }
     }
 
+    /// Whether the value is JSON `null`.
     public var isNull: Bool { self == .null }
 
     /// One line of compact JSON with sorted keys.
@@ -77,8 +86,10 @@ public enum AgentJSONValue: Hashable, Sendable, Codable {
         return (try? encoder.encode(self)) ?? Data("null".utf8)
     }
 
+    /// The compact JSON text of `encoded()`.
     public var text: String { String(decoding: encoded(), as: UTF8.self) }
 
+    /// Reads JSON from `data`; throws when it isn't valid JSON.
     public static func decode(_ data: Data) throws -> AgentJSONValue {
         try JSONDecoder().decode(AgentJSONValue.self, from: data)
     }
@@ -88,13 +99,20 @@ extension AgentJSONValue: ExpressibleByStringLiteral, ExpressibleByBooleanLitera
     ExpressibleByFloatLiteral, ExpressibleByIntegerLiteral, ExpressibleByArrayLiteral,
     ExpressibleByDictionaryLiteral, ExpressibleByNilLiteral
 {
+    /// A string literal is a JSON string.
     public init(stringLiteral value: String) { self = .string(value) }
+    /// A Boolean literal is a JSON Boolean.
     public init(booleanLiteral value: Bool) { self = .bool(value) }
+    /// A floating-point literal is a JSON number.
     public init(floatLiteral value: Double) { self = .number(value) }
+    /// An integer literal is a JSON number, held as a `Double`.
     public init(integerLiteral value: Int) { self = .number(Double(value)) }
+    /// An array literal is a JSON array.
     public init(arrayLiteral elements: AgentJSONValue...) { self = .array(elements) }
+    /// `nil` is JSON `null`.
     public init(nilLiteral: ()) { self = .null }
 
+    /// A dictionary literal is a JSON object; a repeated key keeps the last value.
     public init(dictionaryLiteral elements: (String, AgentJSONValue)...) {
         self = .object(Dictionary(elements, uniquingKeysWith: { _, last in last }))
     }
