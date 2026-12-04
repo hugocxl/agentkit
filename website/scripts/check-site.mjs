@@ -1,4 +1,4 @@
-// Check the built site in _site/: links, anchors, assets and the design-system page contract.
+// Check the built site in _site/: links, anchors, assets and the @hugocxl/design page contract.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";

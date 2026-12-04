@@ -120,7 +120,7 @@ Handlers run in order per conversation and should honor cancellation before comm
 
 Application mode omits coding-specific commands, plan mode, provider-history import, and file-checkpoint rollback. Use your app's own undo tool. For a coding workspace, omit `tools`; to combine application and provider tools explicitly, pass `access: .providerTools` to `AgentToolConfiguration`.
 
-Filmatte, a native macOS video editor, is the first local consumer: its tool catalog and editor handlers remain in the app, while AgentKit supplies the UI and both CLI transports. The integration tests exercise real text-overlay and timeline edits through each installed provider.
+Filmatte, a native macOS video editor, and the SuperRoutine Mac planner use it this way: their tool catalogs and handlers remain in each app, while AgentKit supplies the UI and the CLI transports. Filmatte's integration tests exercise real text-overlay and timeline edits through each installed provider.
 
 ## What the conversation includes
 
@@ -279,7 +279,7 @@ The service locks its store; a second owner fails with `FileLock.Failure.held`, 
 
 Call `refuseNewRequests` before host shutdown, then `shutdown` off the main thread: it waits until every provider it started has exited, including model and command discovery, and every checkpoint being taken and revert under way is written, then flushes and releases the store, which can be opened again once it returns. It needs no free Swift task worker, so tasks may call it together. `tryRefuseIfIdle` reserves shutdown atomically only when no conversation is live.
 
-Tab uses all three products this way: AgentCore on its wire, AgentRuntime in its server, and AgentUI in its desktop pane adapter.
+A client-server host can use all three products this way: AgentCore on its wire, AgentRuntime in its server, and AgentUI in its desktop adapter.
 
 ## Conversation commands
 

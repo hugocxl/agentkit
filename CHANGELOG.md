@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.20.0 - 2026-12-04
+
+### Changed
+
+- The readme and website name Filmatte and SuperRoutine as the apps built on AgentKit, not Tab.
+
 ## 1.19.0 - 2026-12-04
 
 ### Changed
