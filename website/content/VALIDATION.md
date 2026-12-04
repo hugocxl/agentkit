@@ -18,8 +18,11 @@ Validated on Apple silicon with Xcode 27 and macOS 27, 2026-11-16.
   was visually inspected. The test bundle had a separate bundle identifier.
 
 The automated runtime fixtures separately check application-tool discovery,
-permission restrictions, unknown tools, duplicate call IDs, image results,
-cancellation, persistence, and independent change observers. Rendering tests retain
+permission restrictions, approval grants and host permission policies, unknown
+tools, duplicate call IDs, image results, cancellation, persistence, failure
+classification, process cleanup, and independent change observers. Recorded provider
+sessions replay through the runtime against scripted processes, so provider
+misbehavior is tested without a CLI or an account. Rendering tests retain
 Tab's transcript, Markdown, diagram, composer, and virtualization coverage.
 
 These checks establish local integration with the listed CLI versions. New provider

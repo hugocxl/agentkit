@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.22.1 - 2026-12-04
+
+### Changed
+
+- The docs cover permissions, failures, theming, accessibility, diagnostics and migration.
+
 ## 1.22.0 - 2026-12-04
 
 ### Added

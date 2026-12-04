@@ -11,7 +11,7 @@ command catalog with available descriptions and argument hints.
 | Command | Behavior |
 | --- | --- |
 | `/clear` | Archive the current conversation and reset context in the same pane. Stop active/background work and remove pending queued messages first. |
-| `/new` | Ask the host to open another conversation; unavailable without a host callback. |
+| `/new` | Ask the host to open another conversation. `AgentChat` and `AgentChatView` replace the shown conversation in place; a host with its own controllers needs `onNewConversation`, and without one the command is unavailable. |
 | `/resume` | Choose saved provider history. An empty pane takes it over; otherwise it opens beside the current pane. |
 | `/fork` | Continue a copy through the host using the provider's fork support; unavailable without a host callback. |
 | `/compact` | Compact provider context. Claude accepts optional summarization instructions; Codex rejects arguments. |
@@ -86,8 +86,8 @@ test their entries. For Tab actions, use the syntax in the first command table.
 | --- | --- | --- |
 | `/tab-cli` | Provider skill | — |
 | `/deep-research` | Provider command | — |
-| `/claude-hud:setup` | Unavailable in pane | — |
-| `/claude-hud:configure` | Unavailable in pane | — |
+| `/claude-hud:setup` | Plugin command; unavailable when the host lists it in `unavailableSlashCommands` | — |
+| `/claude-hud:configure` | Plugin command; unavailable when the host lists it in `unavailableSlashCommands` | — |
 | `/cowork-plugin-management:cowork-plugin-customizer` | Provider skill | — |
 | `/cowork-plugin-management:create-cowork-plugin` | Provider skill | — |
 | `/design` | Provider command | `consent \| revoke` |
