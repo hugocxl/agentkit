@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.22.2 - 2026-12-04
+
+### Fixed
+
+- A sign-in that lands just as settings start watching for it is noticed.
+
 ## 1.22.1 - 2026-12-04
 
 ### Changed

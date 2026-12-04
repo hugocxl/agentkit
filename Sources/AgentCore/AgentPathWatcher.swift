@@ -28,7 +28,25 @@ public final class AgentPathWatcher: @unchecked Sendable {
         self.delay = delay
         self.onChange = onChange
         queue = DispatchQueue(label: "AgentKit.AgentPathWatcher", qos: .utility)
-        queue.async { [self] in for path in self.paths { arm(path) } }
+        // Arming happens on the queue, a moment after the caller decided what to watch. What
+        // each path looked like now is kept, so a change that lands in that moment is told
+        // and not lost between the caller's reading of the path and the kernel's first event.
+        let seen = Dictionary(uniqueKeysWithValues: self.paths.map { ($0, Self.stamp($0)) })
+        queue.async { [self] in
+            for path in self.paths {
+                arm(path)
+                if Self.stamp(path) != seen[path] { note(path) }
+            }
+        }
+    }
+
+    /// What tells one state of `path` from another: whether it exists, which file it is, its
+    /// size and when it was last written.
+    private static func stamp(_ path: String) -> [UInt64] {
+        var info = stat()
+        guard stat(path, &info) == 0 else { return [] }
+        return [UInt64(info.st_ino), UInt64(bitPattern: Int64(info.st_size)),
+                UInt64(bitPattern: Int64(info.st_mtimespec.tv_sec)), UInt64(bitPattern: Int64(info.st_mtimespec.tv_nsec))]
     }
 
     deinit {
