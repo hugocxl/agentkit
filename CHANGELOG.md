@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.19.0 - 2026-12-04
+
+### Changed
+
+- Every push to main ships as a new release.
+
 ## 1.18.0 - 2026-12-03
 
 ### Changed

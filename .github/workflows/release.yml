@@ -15,8 +15,13 @@ jobs:
   release:
     permissions:
       contents: write
+      actions: write
     uses: hugocxl/workflows/.github/workflows/reusable-release-tag.yml@main
     with:
       app-name: AgentKit
       run-validate: true
+      # Keep the version that AgentKitVersion.swift and the install snippet repeat in step.
+      version-command: >-
+        sed -i "s/current = \"[0-9.]*\"/current = \"$VERSION\"/" Sources/AgentCore/AgentKitVersion.swift &&
+        sed -i "s/from: \"[0-9.]*\"/from: \"$VERSION\"/" website/content/INTEGRATION.md
     secrets: inherit
