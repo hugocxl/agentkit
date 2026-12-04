@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.18.0 - 2026-12-03
+
+### Changed
+
+- The website has the new dark look of @hugocxl/design.
+
 ## 1.17.2 - 2026-12-03
 
 ### Fixed
