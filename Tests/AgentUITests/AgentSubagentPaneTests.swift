@@ -116,7 +116,7 @@ final class AgentSubagentPaneTests: XCTestCase {
         XCTAssertTrue(all(view).contains { ($0 as? NSButton)?.title == "Show steps" && !$0.isHidden })
     }
 
-    func testChangingTheModelWhileAgentsRunAsksFirst() async throws {
+    func testChangingTheModelOrEffortWhileAgentsRunAppliesAtOnce() async throws {
         _ = NSApplication.shared
         let session = SessionId(), project = ProjectId()
         var snapshot = AgentChatSnapshot(session: session, project: project, provider: .claude, providerSession: "p",
@@ -124,19 +124,12 @@ final class AgentSubagentPaneTests: XCTestCase {
         snapshot.subagents = [AgentSubagent(id: "a", description: "Audit", background: true)]
         let pane = AgentPaneController(session: session, project: project, provider: .claude) { _ in snapshot }
         defer { pane.dispose() }
-        var asked: Int?
-        var answer = false
-        pane.confirmAgentRestart = { count in asked = count; return answer }
         pane.refresh()
         try await wait { pane.snapshot != nil }
+        // The model and effort change live: nothing restarts, so nothing asks first.
         pane.selectModel(provider: .claude, model: "claude-opus-5-5")
-        try await wait { asked != nil }
-        XCTAssertEqual(asked, 1)
-        try await Task.sleep(for: .milliseconds(20))
-        XCTAssertNil(pane.selection.model, "Cancelling keeps the model")
-        answer = true
-        pane.selectModel(provider: .claude, model: "claude-opus-5-5")
-        try await wait { pane.selection.model == "claude-opus-5-5" }
+        XCTAssertEqual(pane.selection.model, "claude-opus-5-5")
+        XCTAssertNil(pane.surface.window?.attachedSheet)
     }
 
 

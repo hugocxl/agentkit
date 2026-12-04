@@ -108,8 +108,8 @@ final class AgentHostIntegrationTests: XCTestCase {
 
     func testProviderLogosLinkMarksAndIconButtonsFollowTheirTheme() throws {
         _ = NSApplication.shared
-        let paper = ColorScheme(background: RGBColor(0xFAFAF7), foreground: RGBColor(0x202020))
-        let night = ColorScheme(background: RGBColor(0x101014), foreground: RGBColor(0xE8E8EC))
+        let paper = AgentColorScheme(background: RGBColor(0xFAFAF7), foreground: RGBColor(0x202020))
+        let night = AgentColorScheme(background: RGBColor(0x101014), foreground: RGBColor(0xE8E8EC))
         let catalog = ThemeCatalog(entries: [ThemeEntry(name: "Paper", scheme: paper), ThemeEntry(name: "Night", scheme: night)])
         let light = AgentTheme(catalog: catalog, darkTheme: "Night", lightTheme: "Paper", systemIsDark: false)
         let dark = AgentTheme(catalog: catalog, darkTheme: "Night", lightTheme: "Paper", systemIsDark: true)
@@ -412,7 +412,7 @@ final class AgentHostIntegrationTests: XCTestCase {
         let surface = conversation.controller.surface
         let drawn = diagram(in: surface, theme: old)
         conversation.theme = Self.paper()
-        old.setResolvedScheme(ColorScheme(background: RGBColor(0x101820), foreground: RGBColor(0xE0E0E0)), interface: old.interface)
+        old.setResolvedScheme(AgentColorScheme(background: RGBColor(0x101820), foreground: RGBColor(0xE0E0E0)), interface: old.interface)
         drawn.expandDiagram()
         // What the viewer shows, not a render made afterwards.
         let fetch = try XCTUnwrap(surface.actions.expandedMedia?.imageActions.fetch)
@@ -528,7 +528,7 @@ final class AgentHostIntegrationTests: XCTestCase {
         XCTAssertEqual(indicator.popover?.appearance?.name, .aqua, "The context details take the conversation's appearance")
         let editor = AgentTextEditorSheet(title: "Edit", detail: "", text: "Kept", theme: theme)
 
-        theme.setResolvedScheme(ColorScheme(background: RGBColor(0x101820), foreground: RGBColor(0xE8E4DC)), interface: theme.interface)
+        theme.setResolvedScheme(AgentColorScheme(background: RGBColor(0x101820), foreground: RGBColor(0xE8E4DC)), interface: theme.interface)
         XCTAssertEqual(theme.nsAppearance?.name, .darkAqua)
         try await settle { steps.window?.appearance?.name == .darkAqua && history.window?.appearance?.name == .darkAqua }
         XCTAssertEqual(file.window?.appearance?.name, .darkAqua, "A file's preview")
@@ -569,7 +569,7 @@ final class AgentHostIntegrationTests: XCTestCase {
         let dark = Self.paper(foreground: 0xE8E4DC, background: 0x101820)
         conversation.theme = dark
         XCTAssertEqual(sheet.window.appearance?.name, .darkAqua, "In a replaced theme")
-        dark.setResolvedScheme(ColorScheme(background: RGBColor(0xFAFAF7), foreground: RGBColor(0x202020)), interface: dark.interface)
+        dark.setResolvedScheme(AgentColorScheme(background: RGBColor(0xFAFAF7), foreground: RGBColor(0x202020)), interface: dark.interface)
         try await settle { sheet.window.appearance?.name == .aqua }
         XCTAssertEqual(sheet.window.appearance?.name, .aqua, "And as it changes in place")
         conversation.dispose()
@@ -659,7 +659,7 @@ final class AgentHostIntegrationTests: XCTestCase {
 
     /// A theme of the conversation's own, unlike the shared one.
     private static func paper(foreground: UInt32 = 0x202020, background: UInt32 = 0xFAFAF7) -> AgentTheme {
-        let scheme = ColorScheme(background: RGBColor(background), foreground: RGBColor(foreground))
+        let scheme = AgentColorScheme(background: RGBColor(background), foreground: RGBColor(foreground))
         return AgentTheme(catalog: ThemeCatalog(entries: [ThemeEntry(name: "Paper", scheme: scheme)]), darkTheme: "Paper", lightTheme: "Paper",
                           systemIsDark: false)
     }
@@ -822,7 +822,7 @@ final class AgentHostIntegrationTests: XCTestCase {
     /// Tables and agents' reports draw branded links in the conversation's theme too.
     func testTablesAndReportsDrawLinkMarksInTheConversationsTheme() {
         _ = NSApplication.shared
-        let paper = ColorScheme(background: RGBColor(0xFAFAF7), foreground: RGBColor(0x202020))
+        let paper = AgentColorScheme(background: RGBColor(0xFAFAF7), foreground: RGBColor(0x202020))
         let theme = AgentTheme(catalog: ThemeCatalog(entries: [ThemeEntry(name: "Paper", scheme: paper)]), darkTheme: "Paper", lightTheme: "Paper", systemIsDark: false)
         let response = AgentResponseView(frame: .zero)
         response.setContent("| Link |\n|---|\n| [PR](https://github.com/example/project/pull/1) |", theme: theme)

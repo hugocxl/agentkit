@@ -17,6 +17,8 @@ final class AgentToolHeader: NSButton {
     var operation: String? { didSet { if oldValue != operation { needsDisplay = true } } }
     /// A muted note after the operation, such as why a tool did not run.
     var suffix: String? { didSet { if oldValue != suffix { needsDisplay = true } } }
+    /// The suffix's color when it reports a failure; nil keeps the chip's muted color.
+    var suffixColor: NSColor? { didSet { if oldValue != suffixColor { needsDisplay = true } } }
     var expanded = false { didSet { if oldValue != expanded { needsDisplay = true; updateGlyph() } } }
     var hovered = false { didSet { if oldValue != hovered { needsDisplay = true; updateGlyph() } } }
     /// The tool is still working: the icon slot shows the activity glyph, which
@@ -109,12 +111,15 @@ final class AgentToolHeader: NSButton {
             width: max(0, min(ceil(titleSize.width), maxX - x)), height: titleSize.height),
             options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: attributes)
         x += ceil(titleSize.width) + 8
+        let muted: [NSAttributedString.Key: Any] = [.font: font ?? AppFont.system(14), .foregroundColor: suffixColor ?? chipColor]
+        // A long chip gives way to the suffix, which says how the call ended.
+        let suffixRoom = suffix.map { $0.isEmpty ? 0 : ceil((("· " + $0) as NSString).size(withAttributes: muted).width) + 8 } ?? 0
         if let chipText, x < maxX - 24 {
             let paragraph = NSMutableParagraphStyle()
-            paragraph.lineBreakMode = .byTruncatingTail
+            paragraph.lineBreakMode = .byTruncatingMiddle
             let chipAttributes: [NSAttributedString.Key: Any] = [.font: Self.chipFont, .foregroundColor: chipColor, .paragraphStyle: paragraph]
             let textSize = (chipText as NSString).size(withAttributes: chipAttributes)
-            let chipWidth = min(Self.maximumChipWidth, ceil(textSize.width) + 14, maxX - x)
+            let chipWidth = min(Self.maximumChipWidth, ceil(textSize.width) + 14, max(min(80, maxX - x), maxX - x - suffixRoom))
             let chip = NSRect(x: x, y: (bounds.height - 22) / 2, width: chipWidth, height: 22)
             plateColor.setFill()
             NSBezierPath(roundedRect: chip, xRadius: 5, yRadius: 5).fill()
@@ -124,7 +129,6 @@ final class AgentToolHeader: NSButton {
             x = chip.maxX + 8
         }
         if let suffix, !suffix.isEmpty, x < maxX {
-            let muted: [NSAttributedString.Key: Any] = [.font: font ?? AppFont.system(14), .foregroundColor: chipColor]
             let size = (("· " + suffix) as NSString).size(withAttributes: muted)
             (("· " + suffix) as NSString).draw(with: NSRect(x: x, y: (bounds.height - size.height) / 2, width: maxX - x, height: size.height),
                 options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: muted)

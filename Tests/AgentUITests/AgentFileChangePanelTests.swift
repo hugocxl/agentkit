@@ -54,7 +54,9 @@ final class AgentFileChangePanelTests: XCTestCase {
                 XCTAssertGreaterThan(panel.frame.height, width == 240 ? 104 : 64)
                 XCTAssertLessThanOrEqual(panel.frame.height, (width == 240 ? 104 : 64) + 8 + AgentFileChangePanel.previewHeight)
                 let diff = try XCTUnwrap(panel.subviews.compactMap { $0 as? AgentPassThroughScrollView }.first)
-                XCTAssertTrue((diff.documentView as? NSTextView)?.string.contains("+after") == true)
+                let rows = try XCTUnwrap(diff.documentView as? DiffRowsView)
+                XCTAssertEqual(rows.document?.rows.map(\.kind), [.deletion, .addition])
+                XCTAssertEqual(rows.document?.rows.last?.newText, "after")
                 let button = try XCTUnwrap(panel.subviews.compactMap { $0 as? NSButton }.first)
                 XCTAssertEqual(button.title, "Open diff")
                 button.performClick(nil)
@@ -67,6 +69,37 @@ final class AgentFileChangePanelTests: XCTestCase {
                 }
             }
         }
+    }
+
+    /// An inline diff's lines can be picked and copied as the diff says them, `+`, `-` and
+    /// space included, line numbers left out.
+    func testInlineDiffLinesSelectAndCopyWithoutTheGutter() throws {
+        _ = NSApplication.shared
+        let view = DiffRowsView()
+        view.document = DiffDocument(UnifiedDiff.parse("@@ -10,3 +10,3 @@\n keep\n-old line\n+new line\n tail"))
+        view.fitWidth(400)
+        XCTAssertFalse(view.reviewEnabled)
+        XCTAssertEqual(view.copiedText(), " keep\n-old line\n+new line\n tail")
+        view.copySelection = 1...2
+        XCTAssertEqual(view.copiedText(view.copySelection), "-old line\n+new line")
+        // Side by side, a picked row copies both of its sides in patch order.
+        view.split = true
+        XCTAssertEqual(view.copiedText(1...1), "-old line\n+new line")
+        view.split = false
+        view.selectAll(nil)
+        XCTAssertEqual(view.copySelection, 0...3)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 200), styleMask: [.titled], backing: .buffered, defer: true)
+        window.contentView?.addSubview(view)
+        view.frame = NSRect(x: 0, y: 0, width: 400, height: 100)
+        let point = view.convert(NSPoint(x: 40, y: view.cell.height * 2.5), to: nil)
+        let down = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        view.mouseDown(with: down)
+        XCTAssertEqual(view.copySelection, 2...2, "A click picks the line under it")
+        let menu = try XCTUnwrap(view.menu(for: down))
+        XCTAssertEqual(menu.items.map(\.title), ["Copy", "Copy Diff"])
+        view.document = nil
+        XCTAssertNil(view.copySelection)
     }
 
     func testFailedOutputIsBoundedAndRetainsScrollPosition() throws {

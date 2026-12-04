@@ -12,6 +12,8 @@ public enum SyntaxLanguage: String, CaseIterable, Sendable {
     case ini, diff, graphql, protobuf, terraform, nginx, latex, bat, applescript
     case matlab, fortran, ocaml, elm, solidity, cmake, nix, prisma, wat, gleam
     case crystal, v, odin, shader, asm, log, http
+    /// A terminal session: prompted command lines highlighted as shell, output left plain.
+    case console
     case plain
 
     /// The language of a file by its name or extension; `plain` when unknown.
@@ -93,22 +95,22 @@ public enum SyntaxLanguage: String, CaseIterable, Sendable {
 
     private static let fenceAliases: [String: SyntaxLanguage] = {
         let groups: [(SyntaxLanguage, String)] = [
-            (.swift, "swift"), (.rust, "rust rs"), (.c, "c h"), (.cpp, "c++ cpp cc cxx hpp"),
+            (.swift, "swift"), (.rust, "rust rs"), (.c, "c h"), (.cpp, "c++ cpp cc cxx hpp cuda cu arduino ino"),
             (.objectiveC, "objc objective-c objectivec objective-c++ objc++ m mm"), (.go, "go golang"),
-            (.python, "py python python3 py3 pyi"), (.ruby, "rb ruby rake gemspec"),
-            (.javaScript, "js javascript mjs cjs node"), (.typeScript, "ts typescript mts cts"),
-            (.jsx, "jsx"), (.tsx, "tsx"), (.json, "json jsonc json5 jsonl geojson"),
+            (.python, "py python python3 py3 python2 py2 pyi ipython pycon starlark bzl bazel"), (.ruby, "rb ruby rake gemspec"),
+            (.javaScript, "js javascript mjs cjs node javascriptreact"), (.typeScript, "ts typescript mts cts"),
+            (.jsx, "jsx"), (.tsx, "tsx typescriptreact"), (.json, "json jsonc json5 jsonl geojson"),
             (.yaml, "yml yaml"), (.toml, "toml"), (.markdown, "md markdown mdx"),
-            (.html, "html htm xhtml vue svelte astro"), (.xml, "xml plist svg xsd xsl xib storyboard"),
-            (.css, "css scss sass less postcss"), (.shell, "sh shell bash zsh fish console shellsession shellscript ksh"),
-            (.sql, "sql mysql postgres postgresql psql sqlite plsql pgsql tsql"),
+            (.html, "html htm xhtml vue svelte astro erb ejs hbs handlebars jinja jinja2 j2 twig liquid"), (.xml, "xml plist svg xsd xsl xib storyboard"),
+            (.css, "css scss sass less postcss"), (.shell, "sh shell bash zsh fish shellscript ksh env dotenv"), (.console, "console shellsession sh-session shell-session terminal"),
+            (.sql, "sql mysql postgres postgresql psql sqlite sqlite3 plsql pgsql tsql mssql sqlserver mariadb bigquery snowflake duckdb redshift"),
             (.dockerfile, "docker dockerfile containerfile"), (.makefile, "make makefile mk"),
             (.java, "java"), (.kotlin, "kt kotlin kts"), (.csharp, "c# cs csharp"), (.fsharp, "f# fsharp fs"),
-            (.php, "php"), (.scala, "scala sbt sc"), (.dart, "dart"), (.lua, "lua"), (.perl, "pl perl pm"),
+            (.php, "php"), (.scala, "scala sbt sc"), (.dart, "dart"), (.lua, "lua luau"), (.perl, "pl perl pm"),
             (.r, "r"), (.julia, "jl julia"), (.haskell, "hs haskell"), (.elixir, "ex exs elixir"),
             (.erlang, "erl erlang"), (.clojure, "clj cljs cljc clojure edn"),
-            (.lisp, "lisp scheme racket el emacs-lisp elisp commonlisp scm rkt"), (.zig, "zig"), (.nim, "nim"),
-            (.groovy, "groovy gradle"), (.powershell, "ps1 powershell pwsh"), (.vim, "vim viml vimscript"),
+            (.lisp, "lisp scheme racket el emacs-lisp elisp commonlisp scm rkt"), (.zig, "zig zon"), (.nim, "nim"),
+            (.groovy, "groovy gradle"), (.powershell, "ps1 ps powershell pwsh"), (.vim, "vim viml vimscript"),
             (.ini, "ini cfg conf properties editorconfig gitconfig"), (.diff, "diff patch udiff"),
             (.graphql, "graphql gql"), (.protobuf, "proto protobuf proto3"), (.terraform, "tf terraform hcl tfvars"),
             (.nginx, "nginx"), (.latex, "tex latex"), (.bat, "bat cmd batch"), (.applescript, "applescript osascript"),

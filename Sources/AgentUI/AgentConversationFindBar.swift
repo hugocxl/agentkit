@@ -53,9 +53,9 @@ final class AgentConversationFindBar: ThemedView, FindBarDelegate {
     }
 
     override func themeDidChange() {
-        bar.style = FindBar.Style(background: theme.card, border: theme.fg.withAlphaComponent(0.08),
-                                  fieldBackground: theme.fg.withAlphaComponent(0.05),
-                                  fieldBorder: theme.fg.withAlphaComponent(0.10), text: theme.fg,
+        bar.style = FindBar.Style(background: theme.card, border: theme.fg(alpha: 0.08),
+                                  fieldBackground: theme.fg(alpha: 0.05),
+                                  fieldBorder: theme.fg(alpha: 0.10), text: theme.fg,
                                   muted: theme.fgDim, accent: theme.accent)
     }
 

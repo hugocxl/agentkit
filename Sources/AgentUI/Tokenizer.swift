@@ -148,8 +148,54 @@ enum Tokenizer {
         case .diff: return diff(line, state)
         case .log: return log(line, state)
         case .http: return http(line, state)
+        case .console: return console(line, state)
         default: return ([], state)
         }
+    }
+
+    // MARK: Terminal sessions
+
+    /// A console line: a prompt (`$ `, `% `, `# `, `> `, `❯ `, or `user@host:~/dir$ `) is
+    /// punctuation and the command after it shell; a line after one ending in `\`, or inside
+    /// a command's open string, is still the command; other lines are output, left plain.
+    static func console(_ line: [UInt16], _ state: LineState) -> ([TokenRange], LineState) {
+        let continues = state.depth > 0 || state.mode != .normal
+        let commandStart: Int
+        if continues {
+            commandStart = 0
+        } else if let prompt = promptEnd(line) {
+            commandStart = prompt
+        } else {
+            return ([], .start)
+        }
+        let command = Array(line[commandStart...])
+        var (tokens, next) = code(command, continues ? LineState(mode: state.mode) : .start, Grammars.shell)
+        tokens = tokens.map { TokenRange(location: $0.range.location + commandStart, length: $0.range.length, kind: $0.kind) }
+        if commandStart > 0 { tokens.insert(TokenRange(location: 0, length: commandStart, kind: .punctuation), at: 0) }
+        let last = line.lastIndex(where: { !Ch.isSpace($0) })
+        next.depth = last.map { line[$0] == Ch.backslash } == true ? 1 : 0
+        return (tokens, next)
+    }
+
+    /// The end of a shell prompt at the start of `line`, after the space that follows it.
+    private static func promptEnd(_ line: [UInt16]) -> Int? {
+        var index = 0
+        while index < line.count, Ch.isSpace(line[index]) { index += 1 }
+        let symbols: Set<UInt16> = [Ch.dollar, utf16Unit("%"), Ch.hash, Ch.greater, 0x276F]
+        // A bare symbol prompt: `$ ls`.
+        if index + 1 < line.count, symbols.contains(line[index]), line[index + 1] == 0x20 { return index + 2 }
+        // A user, host and directory before the symbol: `me@mac:~/src$ ls`, `[me@mac src]$ ls`.
+        var cursor = index
+        let allowed: Set<UInt16> = Set("@:~/._-[]+".utf16)
+        var sawSeparator = false, inBrackets = false
+        while cursor < line.count, Ch.isIdentifier(line[cursor]) || allowed.contains(line[cursor]) || line[cursor] == 0x20 && inBrackets {
+            if line[cursor] == Ch.at || line[cursor] == Ch.colon { sawSeparator = true }
+            if line[cursor] == Ch.bracket { inBrackets = true } else if line[cursor] == Ch.closeBracket { inBrackets = false }
+            cursor += 1
+        }
+        guard sawSeparator, cursor > index, cursor + 1 < line.count, symbols.contains(line[cursor]), line[cursor] != Ch.greater,
+              line[cursor + 1] == 0x20 else { return nil }
+        return cursor + 2
     }
 
     // MARK: C-like code
@@ -165,6 +211,8 @@ enum Tokenizer {
         var identifierExtra = grammar.identifierExtras
         if grammar.dollarInIdentifiers { identifierExtra.insert(Ch.dollar) }
         if grammar.rubySymbols { identifierExtra.formUnion([utf16Unit("?"), Ch.bang]) }
+        // The open `${…}` of template strings, innermost last: each counts its unclosed braces.
+        var templates: [Int] = []
 
         // Finish what the previous line left open.
         switch state.mode {
@@ -172,6 +220,13 @@ enum Tokenizer {
             let end = closeComment(&s, &state, open: blockOpen, close: blockClose, nested: grammar.nestedComments)
             s.add(0, end, .comment)
             if state.mode == .comment { return (s.tokens, state) }
+        case .string(let rule) where grammar.templateInterpolation && grammar.strings[rule].open == [Ch.backtick]:
+            switch templateText(&s, from: 0) {
+            case .open: return (s.tokens, state)
+            case .interpolation: templates.append(0)
+            case .closed: break
+            }
+            state.mode = .normal
         case .string(let rule):
             let found = s.skip(past: grammar.strings[rule].close, escapes: grammar.strings[rule].escapes)
             s.add(0, s.index, .string)
@@ -239,6 +294,38 @@ enum Tokenizer {
                 s.add(start, line.count, .comment)
                 s.index = line.count
                 break loop
+            }
+            if !templates.isEmpty, char == Ch.brace || char == Ch.closeBrace {
+                s.index += 1
+                s.add(start, s.index, .punctuation)
+                if char == Ch.brace { templates[templates.count - 1] += 1; continue }
+                if templates[templates.count - 1] > 0 { templates[templates.count - 1] -= 1; continue }
+                // The `}` that closes an interpolation: the template's text goes on.
+                templates.removeLast()
+                switch templateText(&s, from: s.index) {
+                case .open:
+                    if let index = grammar.strings.firstIndex(where: { $0.open == [Ch.backtick] }) { state.mode = .string(index) }
+                    break loop
+                case .interpolation: templates.append(0)
+                case .closed: break
+                }
+                continue
+            }
+            if grammar.templateInterpolation, char == Ch.backtick {
+                s.index += 1
+                switch templateText(&s, from: start) {
+                case .open:
+                    if let index = grammar.strings.firstIndex(where: { $0.open == [Ch.backtick] }) { state.mode = .string(index) }
+                    break loop
+                case .interpolation: templates.append(0)
+                case .closed: break
+                }
+                continue
+            }
+            if grammar.regexLiterals, char == Ch.slash, let end = regexLiteralEnd(s, start) {
+                s.index = end
+                s.add(start, end, .string)
+                continue
             }
             if let ruleIndex = grammar.strings.firstIndex(where: { s.matches($0.open) }) {
                 let rule = grammar.strings[ruleIndex]
@@ -401,6 +488,69 @@ enum Tokenizer {
             s.index += 1
         }
         return (s.tokens, state)
+    }
+
+    enum TemplateEnd { case closed, interpolation, open }
+
+    /// Template text from `s.index` up to its closing backtick, a `${`, or the end of the line,
+    /// added as a string from `start`; a `${` is punctuation.
+    private static func templateText(_ s: inout LineScanner, from start: Int) -> TemplateEnd {
+        while !s.atEnd {
+            let char = s.current
+            if char == Ch.backslash { s.index = min(s.chars.count, s.index + 2); continue }
+            if char == Ch.backtick {
+                s.index += 1
+                s.add(start, s.index, .string)
+                return .closed
+            }
+            if char == Ch.dollar, s.peek(1) == Ch.brace {
+                s.add(start, s.index, .string)
+                s.add(s.index, s.index + 2, .punctuation)
+                s.index += 2
+                return .interpolation
+            }
+            s.index += 1
+        }
+        s.add(start, s.index, .string)
+        return .open
+    }
+
+    /// Words after which a `/` starts a regular expression rather than dividing.
+    private static let regexPrecedingWords: Set<String> = [
+        "return", "typeof", "case", "in", "of", "yield", "await", "void", "delete", "instanceof", "new", "throw", "else", "do",
+    ]
+
+    /// Where the regular expression literal starting at `start` ends, after its flags; nil
+    /// when the `/` divides, starts a comment, or has no closing `/` on its line.
+    private static func regexLiteralEnd(_ s: LineScanner, _ start: Int) -> Int? {
+        let line = s.chars
+        guard start + 1 < line.count, line[start + 1] != Ch.slash, line[start + 1] != Ch.star else { return nil }
+        if let previous = s.previousSignificant(before: start) {
+            if Ch.isIdentifier(previous) || previous == Ch.dollar {
+                var wordStart = start - 1
+                while wordStart >= 0, Ch.isSpace(line[wordStart]) { wordStart -= 1 }
+                let wordEnd = wordStart + 1
+                while wordStart >= 0, Ch.isIdentifier(line[wordStart]) { wordStart -= 1 }
+                guard regexPrecedingWords.contains(s.text(wordStart + 1, wordEnd)) else { return nil }
+            } else if previous == utf16Unit(")") || previous == Ch.closeBracket || previous == Ch.closeBrace
+                        || previous == Ch.quote || previous == Ch.apostrophe || previous == Ch.backtick {
+                return nil
+            }
+        }
+        var index = start + 1
+        var inClass = false
+        while index < line.count {
+            let char = line[index]
+            if char == Ch.backslash { index += 2; continue }
+            if char == Ch.bracket { inClass = true } else if char == Ch.closeBracket { inClass = false }
+            else if char == Ch.slash, !inClass {
+                index += 1
+                while index < line.count, Ch.isLetter(line[index]), line[index] < 0x80 { index += 1 }
+                return index
+            }
+            index += 1
+        }
+        return nil
     }
 
     /// Whether an apostrophe after `previous` is a prime or a transpose.

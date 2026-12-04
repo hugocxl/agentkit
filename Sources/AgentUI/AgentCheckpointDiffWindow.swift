@@ -282,11 +282,9 @@ final class AgentCheckpointDiffWindow: NSWindowController, NSWindowDelegate, NST
     func numberOfRows(in tableView: NSTableView) -> Int { files.count }
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard files.indices.contains(row) else { return nil }
-        let label = makeLabel(files[row].path, font: AppFont.mono(12))
-        label.lineBreakMode = .byTruncatingMiddle
-        label.toolTip = files[row].path
-        label.textColor = surface.theme.fg
-        return label
+        let cell = AgentCheckpointFileCell()
+        cell.show(files[row], theme: surface.theme)
+        return cell
     }
     func tableViewSelectionDidChange(_ notification: Notification) {
         let row = surface.files.selectedRow
@@ -310,6 +308,8 @@ private final class AgentCheckpointDiffSurface: ThemedView {
     private let mode = SegmentedPill(["Unified", "Split"], selected: 0)
     private let fileScroll = NSScrollView()
     private let diffScroll = NSScrollView()
+    /// Fades the diff's right edge while its lines run past it.
+    private lazy var diffFade = AgentHorizontalFadeView(scroll: diffScroll)
     let rows = DiffRowsView()
     let addComment = PillButton("Add comment", style: .plain)
     let moreContext = PillButton("More context", style: .plain)
@@ -339,7 +339,12 @@ private final class AgentCheckpointDiffSurface: ThemedView {
         openInEditor.toolTip = "Open this file at the selected line"
         moreContext.isHidden = true
         moreContext.setAccessibilityLabel("Show more context")
-        for child in [fileScroll, diffScroll, path, counts, message, note, mode, retry, addComment, reviewComments, draftReview, openInEditor, moreContext] {
+        // Icons mark these as controls beside the path, which a borderless title alone doesn't.
+        moreContext.image = AppIcon.chevronsUpDown.image(size: 12, scale: AppIcon.inlineScale)
+        moreContext.imagePosition = .imageLeading
+        openInEditor.image = AppIcon.externalLink.image(size: 12, scale: AppIcon.inlineScale)
+        openInEditor.imagePosition = .imageLeading
+        for child in [fileScroll, diffFade, path, counts, message, note, mode, retry, addComment, reviewComments, draftReview, openInEditor, moreContext] {
             child.translatesAutoresizingMaskIntoConstraints = true; addSubview(child)
         }
         mode.onChange = { [weak self] index in
@@ -420,8 +425,11 @@ private final class AgentCheckpointDiffSurface: ThemedView {
         openInEditor.frame = NSRect(x: max(left, bounds.width - 258 - contextWidth - (contextWidth > 0 ? 8 : 0) - editorWidth), y: 5, width: editorWidth, height: 28)
         counts.frame = NSRect(x: max(left, bounds.width - 250), y: 10, width: 90, height: 20)
         mode.frame = NSRect(x: max(left, bounds.width - 152), y: 5, width: 140, height: 28)
-        diffScroll.frame = NSRect(x: left, y: 40, width: width, height: max(1, bounds.height - 40 - (note.isHidden ? 0 : 24) - (reviewEnabled ? 40 : 0)))
+        diffFade.isHidden = diffScroll.isHidden
+        diffFade.frame = NSRect(x: left, y: 40, width: width, height: max(1, bounds.height - 40 - (note.isHidden ? 0 : 24) - (reviewEnabled ? 40 : 0)))
+        diffScroll.frame = diffFade.bounds
         rows.fitWidth(diffScroll.contentSize.width)
+        diffFade.updateFade()
         message.frame = NSRect(x: left + 12, y: 64, width: max(1, width - 24), height: 44)
         retry.frame = NSRect(x: left + 12, y: 116, width: 70, height: 28)
         let footerY = bounds.height - 34
@@ -440,5 +448,61 @@ private final class AgentCheckpointDiffSurface: ThemedView {
             counts.attributedStringValue = AgentChangedFilesRow.stat(shownCounts.additions, shownCounts.deletions, font: AppFont.small, theme: theme)
         }
         files.reloadData()
+    }
+}
+
+/// A changed file in the checkpoint window's sidebar: its name, then its folder, quieter
+/// and truncated in the middle so both ends stay, and its line counts at the trailing edge.
+@MainActor
+final class AgentCheckpointFileCell: NSTableCellView {
+    private let label = NSTextField(labelWithString: "")
+    private let counts = NSTextField(labelWithString: "")
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        label.lineBreakMode = .byTruncatingMiddle
+        label.cell?.truncatesLastVisibleLine = true
+        label.maximumNumberOfLines = 1
+        counts.alignment = .right
+        for view in [label, counts] {
+            view.translatesAutoresizingMaskIntoConstraints = true
+            addSubview(view)
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+    override var isFlipped: Bool { true }
+
+    func show(_ file: AgentTurnCheckpoint.File, theme: AgentTheme) {
+        let name = (file.path as NSString).lastPathComponent
+        let folder = (file.path as NSString).deletingLastPathComponent
+        let text = NSMutableAttributedString(string: name, attributes: [.font: AppFont.system(12, weight: .medium), .foregroundColor: theme.fg])
+        if !folder.isEmpty {
+            text.append(NSAttributedString(string: "  " + folder, attributes: [.font: AppFont.small, .foregroundColor: theme.fgDim]))
+        }
+        label.attributedStringValue = text
+        label.toolTip = file.path
+        let stat = NSMutableAttributedString()
+        let digits = AppFont.digits(11)
+        if let added = file.additions, added > 0 {
+            stat.append(NSAttributedString(string: "+\(added)", attributes: [.font: digits, .foregroundColor: theme.diffAdd]))
+        }
+        if let removed = file.deletions, removed > 0 {
+            stat.append(NSAttributedString(string: (stat.length > 0 ? " " : "") + "−\(removed)", attributes: [.font: digits, .foregroundColor: theme.diffRemove]))
+        }
+        counts.attributedStringValue = stat
+        counts.isHidden = stat.length == 0
+        setAccessibilityElement(true)
+        setAccessibilityRole(.cell)
+        setAccessibilityLabel(file.path + [file.additions.map { ", \($0) added" }, file.deletions.map { ", \($0) removed" }].compactMap { $0 }.joined())
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        let countsWidth = counts.isHidden ? 0 : ceil(counts.attributedStringValue.size().width) + 4
+        let height = ceil(label.intrinsicContentSize.height)
+        counts.frame = NSRect(x: bounds.width - 8 - countsWidth, y: floor((bounds.height - height) / 2), width: countsWidth, height: height)
+        label.frame = NSRect(x: 8, y: floor((bounds.height - height) / 2), width: max(0, bounds.width - 16 - countsWidth - (countsWidth > 0 ? 6 : 0)), height: height)
     }
 }

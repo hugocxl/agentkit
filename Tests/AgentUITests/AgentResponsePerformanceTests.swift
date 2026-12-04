@@ -118,8 +118,8 @@ final class AgentResponsePerformanceTests: XCTestCase {
         XCTAssertEqual(response.sectionMeasurementCount, afterTheme)
     }
 
-    /// A long answer of plain paragraphs is one prose section; streaming its last
-    /// paragraph must render that paragraph alone and leave the earlier text in place.
+    /// A long answer of plain paragraphs is cut into bounded prose sections; streaming its
+    /// last paragraph must render that paragraph alone and leave the earlier text in place.
     func testLongProseStreamingRendersOnlyTheTail() throws {
         _ = NSApplication.shared
         let theme = AgentTheme(systemIsDark: true)
@@ -128,9 +128,11 @@ final class AgentResponsePerformanceTests: XCTestCase {
         response.isStreaming = true
         response.setContent(paragraphs.joined(separator: "\n\n"), theme: theme)
         _ = response.height(for: 640)
-        let prose = try XCTUnwrap(response.subviews.compactMap { $0 as? AgentResponseProse }.first)
-        XCTAssertEqual(response.subviews.compactMap { $0 as? AgentResponseProse }.count, 1)
+        let sections = response.subviews.compactMap { $0 as? AgentResponseProse }
+        XCTAssertEqual(sections.count, 9, "200 paragraphs make sections of 24")
+        let prose = try XCTUnwrap(sections.last)
         let before = prose.renderCache.renderedBlocks
+        let measured = response.sectionMeasurementCount
         let start = Date()
         for token in 1...25 {
             response.setContent(paragraphs.joined(separator: "\n\n") + String(repeating: " more", count: token), theme: theme)
@@ -138,14 +140,38 @@ final class AgentResponsePerformanceTests: XCTestCase {
         }
         let elapsed = Date().timeIntervalSince(start)
         XCTAssertEqual(prose.renderCache.renderedBlocks - before, 25, "Each update renders only the growing paragraph")
-        // About 0.3 s on an M1 in a debug build; a full re-render of every paragraph took 2 s.
+        XCTAssertEqual(response.sectionMeasurementCount - measured, 25, "Only the growing section is measured again")
+        // About 0.1 s on Apple silicon in a debug build; a full re-render of every paragraph took 2 s.
         XCTAssertLessThan(elapsed, 1, "25 updates of a 200-paragraph answer took \(elapsed) s")
-        let streamed = prose.text.attributedString()
         let fresh = AgentResponseView(frame: .zero)
         fresh.isStreaming = true
         fresh.setContent(paragraphs.joined(separator: "\n\n") + String(repeating: " more", count: 25), theme: theme)
-        let reference = try XCTUnwrap(fresh.subviews.compactMap { $0 as? AgentResponseProse }.first).text.attributedString()
-        XCTAssertTrue(streamed.isEqual(to: reference), "Reused blocks must render exactly as a fresh render")
+        let references = fresh.subviews.compactMap { $0 as? AgentResponseProse }
+        XCTAssertEqual(references.count, sections.count)
+        for (streamed, reference) in zip(sections, references) {
+            XCTAssertTrue(streamed.text.attributedString().isEqual(to: reference.text.attributedString()), "Reused blocks must render exactly as a fresh render")
+        }
+    }
+
+    /// Cutting prose into sections happens only before a paragraph, where the section gap
+    /// is the paragraph gap: the cut text stands exactly where one section would put it.
+    func testLongProseSectionsKeepTheSingleSectionGeometry() throws {
+        _ = NSApplication.shared
+        let theme = AgentTheme(systemIsDark: false)
+        let blocks = (1...60).map { index -> String in
+            index % 7 == 0 ? "## Heading \(index)" : index % 5 == 0 ? "- item \(index)\n- next" : "Paragraph \(index) with words that wrap at a narrow width."
+        }.joined(separator: "\n\n")
+        let split = AgentResponseView(frame: .zero)
+        split.setContent(blocks, theme: theme)
+        let parts = AgentResponsePart.partition(AgentResponseParser.parse(blocks))
+        XCTAssertEqual(parts.count, 1, "Without splitting, it is one prose section")
+        let rendered = AgentRichTextView(frame: .zero)
+        guard case .prose(let all, let indents, _) = try XCTUnwrap(parts.first) else { return XCTFail("Expected prose") }
+        rendered.setContent(AgentMarkdown.render(all, theme: theme, fileLinks: true, listIndents: indents, rawHTML: true))
+        for width: CGFloat in [320, 760] {
+            XCTAssertGreaterThan(split.subviews.compactMap { $0 as? AgentResponseProse }.count, 1)
+            XCTAssertEqual(split.height(for: width), rendered.height(for: width), accuracy: 1, "At \(width) pt")
+        }
     }
 
     func testOnlyTheChangedParagraphsAreReplaced() {
@@ -418,6 +444,78 @@ final class AgentResponsePerformanceTests: XCTestCase {
         }
     }
 
+    /// Property: however a message arrives, in chunks of any size, every streamed state
+    /// matches a fresh streaming parse of the same text, and the finished message matches a
+    /// fresh parse of the whole.
+    func testStreamingInAnyChunkSizesThenFinishingMatchesAFreshParse() {
+        let corpus = [
+            "<pre>\na\n\nb\n</pre>\n\nAfter the block.\n",
+            "Intro\n\n<pre><code class=\"language-swift\">let a = 1\n\nlet b = 2\n</code></pre>\n\nTail\n",
+            "<table>\n<tr><th>A</th><th>B</th></tr>\n\n<tr><td>1</td><td>2</td></tr>\n</table>\n\nNext paragraph\n",
+            "<table>\n<tr><td>never closed</td></tr>\n\nText that follows\n\nMore text\n",
+            "# Title\n\nSome **bold** and `code`.\n\n- a\n- b\n\n  continued\n\n1. one\n2. two\n\n> quote\n> more\n\nEnd.\n",
+            "```swift\nlet x = 1\n\nlet y = 2\n```\n\nAfter code\n\n~~~\nraw\n\n~~~\n",
+            "Para with [ref][r].\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n[r]: https://example.com\n\nLast.\n",
+            "<details>\n<summary>More</summary>\n\nInside\n\n</details>\n\nOutside\n",
+            "Text $x^2$ and\n\n$$\na = b\n$$\n\nDone[^1].\n\n[^1]: Note\n",
+            "<p>html paragraph</p>\n\n<pre>\nfirst\n\n\nsecond\n</pre>\n<pre>\nagain\n\nend\n</pre>\n\nTrailing\n",
+            "> Note: a quote\ncontinued lazily\n> and quoted again\n\n- > 25 ms p95\n- >= 2 retries\n\nAfter.\n",
+            "**注意：**这是重要的\n中文\n中文\n\n- مرحبا بالعالم\n- [ ] עברית\n\n> اقتباس\n",
+            "Edit src/__tests__/a_b.ts and pkg/__init__.py, then call __init__().\n\n```console\n$ npm test\nok\n```\n",
+            "```mermaid\nerDiagram\n  CUSTOMER ||--o{ ORDER : places\n```\n\n```mermaid\nmindmap\n  root((Plan))\n    Build\n```\n\nDone.\n",
+            "```js\nconst re = /[\"']/g; const s = `a ${b} c`;\n```\n\n```ansi\n\u{1B}[31mFAIL\u{1B}[0m\n```\n",
+        ]
+        var seed: UInt64 = 0x9E3779B97F4A7C15
+        func nextChunk() -> Int {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return Int(seed >> 59) + 1
+        }
+        for source in corpus {
+            for rawHTML in [true, false] {
+                for _ in 0..<4 {
+                    let streamed = AgentStreamingParser()
+                    let characters = Array(source)
+                    var end = 0
+                    while end < characters.count {
+                        end = min(characters.count, end + nextChunk())
+                        let prefix = String(characters[..<end])
+                        let resumed = streamed.parse(prefix, isStreaming: true, parseRawHTML: rawHTML)
+                        let fresh = AgentStreamingParser().parse(prefix, isStreaming: true, parseRawHTML: rawHTML)
+                        guard resumed.blocks == fresh.blocks else {
+                            return XCTFail("Streamed parse differs at \(end) characters (raw HTML \(rawHTML)): \(prefix.debugDescription)")
+                        }
+                    }
+                    let finished = streamed.parse(source, isStreaming: false, parseRawHTML: rawHTML)
+                    let whole = AgentResponseParser.parse(source, parseRawHTML: rawHTML)
+                    let reference = AgentStreamingParser().parse(source, isStreaming: false, parseRawHTML: rawHTML)
+                    XCTAssertEqual(finished.blocks, reference.blocks, source.debugDescription)
+                    XCTAssertEqual(finished.references, reference.references)
+                    if !source.contains("[^1]") { XCTAssertEqual(finished.blocks, whole, source.debugDescription) }
+                }
+            }
+        }
+        // The case that used to keep two paragraphs and stray tags after the stream ended.
+        let response = AgentStreamingParser()
+        _ = response.parse("<pre>\na\n\nb\n", isStreaming: true, parseRawHTML: true)
+        _ = response.parse("<pre>\na\n\nb\nc\n", isStreaming: true, parseRawHTML: true)
+        XCTAssertEqual(response.parse("<pre>\na\n\nb\nc\n</pre>", isStreaming: false, parseRawHTML: true).blocks,
+                       [.code("", "a\n\nb\nc\n")])
+    }
+
+    /// A stray `<table` opener that never closes must not hold every later block uncommitted.
+    func testUnclosedHTMLOpenerStopsHoldingCommitsAfterABudget() {
+        let body = (0..<300).map { "Paragraph \($0)." }.joined(separator: "\n\n")
+        for opener in ["<table>", "<pre> keeps whitespace"] {
+            let source = "Intro\n\n\(opener)\n\n" + body + "\n"
+            let parsed = AgentResponseParser.parseForStreaming(source, parseRawHTML: true, lineOffset: 0, captureCommit: true)
+            XCTAssertGreaterThan(parsed.commitLine ?? 0, 300, "Commits resume well before the end of the message")
+            let streamed = AgentStreamingParser()
+            _ = streamed.parse(source, isStreaming: true, parseRawHTML: true)
+            let finished = streamed.parse(source, isStreaming: false, parseRawHTML: true)
+            XCTAssertEqual(finished.blocks, AgentResponseParser.parse(source, parseRawHTML: true))
+        }
+    }
+
     func testStreamingCodeBlockUpdatesTailIncrementallyAndMatchesFreshRender() throws {
         _ = NSApplication.shared
         let theme = AgentTheme(systemIsDark: true)
@@ -494,5 +592,29 @@ final class AgentResponsePerformanceTests: XCTestCase {
 
         // Non-streaming updates do not schedule token fades.
         XCTAssertFalse(freshProse.text.hasActiveTokenFades)
+    }
+
+    /// Laying out a line must cost O(line), not O(document): a long, highlighted, wrapped
+    /// code block once took seconds because every line fragment walked every attribute run.
+    func testLongWrappedHighlightedCodeBlockLaysOutInLinearTime() throws {
+        _ = NSApplication.shared
+        let theme = AgentTheme(systemIsDark: true)
+        let lines = (1...2_000).map { index in
+            "    let value\(index) = compute(\"item \(index)\", factor: \(index) * 3.5) // wraps in a narrow inspector column"
+        }
+        let response = AgentResponseView(frame: .zero)
+        response.setContent("```swift\n" + lines.joined(separator: "\n") + "\n```", theme: theme)
+        let code = try XCTUnwrap(response.subviews.compactMap { $0 as? AgentResponseCode }.first)
+        // A block this long is highlighted in the background; lay it out with its colors' many runs.
+        let deadline = Date().addingTimeInterval(10)
+        while code.pendingHighlight, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        XCTAssertFalse(code.pendingHighlight)
+        let start = Date()
+        _ = response.height(for: 280)
+        let elapsed = Date().timeIntervalSince(start)
+        let manager = try XCTUnwrap(code.text.layoutManager), container = try XCTUnwrap(code.text.textContainer)
+        XCTAssertGreaterThan(manager.usedRect(for: container).height, 2_000 * 2 * 17, "Every line wraps at least once")
+        // About 0.3 s on Apple silicon in a debug build; whole-document attribute lookups per line took 21 s.
+        XCTAssertLessThan(elapsed, 4, "Laying out 2,000 wrapped code lines at 280 pt took \(elapsed) s")
     }
 }

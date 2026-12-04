@@ -14,6 +14,13 @@ final class AgentToolDisclosure: NSView, NSTextViewDelegate {
     private var htmlTitleKey: String?
     /// Called when a button of the HTML document card is pressed.
     var onHTMLDocument: ((AgentHtmlDocumentCard.Action, AgentHtmlDocumentReference) -> Void)?
+    /// What the row says to VoiceOver: its title, what it worked on and how it ended.
+    var accessibilitySummary: String {
+        guard let item else { return "" }
+        let status = AgentToolRowPresentation.status(item)
+        return ([header.title, header.operation, status.rawValue.capitalized, AgentToolRowPresentation.outcome(item.tool, status: status)]
+            .compactMap { $0 }.filter { !$0.isEmpty }).joined(separator: ", ")
+    }
     /// Whether the card of the current item is showing.
     var showsHTMLDocument: Bool { !htmlCard.isHidden }
     var htmlDocumentCard: AgentHtmlDocumentCard { htmlCard }
@@ -31,9 +38,12 @@ final class AgentToolDisclosure: NSView, NSTextViewDelegate {
     private let stepsButton = PillButton("Show steps", style: .plain)
     private var showsSteps: Bool { onOpenSubagent != nil && item?.tool?.category == .subagent }
     /// The bordered box an open tool call shows its result in.
-    private let box = ThemedBackground(color: { $0.fg.withAlphaComponent(0.035) })
+    private let box = ThemedBackground(color: { $0.fg(alpha: 0.035) })
     private var hoverArea: NSTrackingArea?
     private let body = AgentRichTextView(frame: .zero)
+    /// A reasoning row's thought, as the Markdown it is written in.
+    private let reasoning = AgentResponseView(frame: .zero)
+    private var isReasoning: Bool { item.map(AgentReasoningPresentation.isReasoning) ?? false }
     private let command = AgentRichTextView(frame: .zero)
     /// The text views that can show links: the command and the output or report.
     var linkTextViews: [AgentRichTextView] { [command, body] }
@@ -51,8 +61,8 @@ final class AgentToolDisclosure: NSView, NSTextViewDelegate {
     private let webSearch = AgentWebSearchPanel(frame: .zero)
     private var item: AgentChatItem?
     private var expanded = false
-    var grouped = false { didSet { needsLayout = true } }
-    private var headerHeight: CGFloat { 30 }
+    var grouped = false { didSet { if oldValue != grouped { refresh(theme: theme) } } }
+    private var headerHeight: CGFloat { grouped ? 26 : 30 }
     /// The gap between the header and the result box, and the box's inner padding.
     private static let boxGap: CGFloat = 6
     private static let boxPadding: CGFloat = 12
@@ -97,6 +107,10 @@ final class AgentToolDisclosure: NSView, NSTextViewDelegate {
         scroll.autohidesScrollers = true
         scroll.borderType = .noBorder
         scroll.documentView = body
+        reasoning.compactProse = true
+        reasoning.lineBreaks = true
+        reasoning.parseRawHTML = false
+        reasoning.onHeightChanged = { [weak self] in self?.onHeightChanged?() }
         box.cornerRadius = Metrics.radiusLarge
         box.layer?.borderWidth = 1
         box.isHidden = true
@@ -183,8 +197,14 @@ final class AgentToolDisclosure: NSView, NSTextViewDelegate {
         bodyHeights.removeAll(keepingCapacity: true)
         let activity = item.tool
         let status = AgentToolRowPresentation.status(item)
-        let title = activity.map { AgentToolPresentation.displayName($0) } ?? String(item.text.prefix(240))
-        let operation = activity.flatMap { AgentToolPresentation.operation($0, root: workspaceRoot) }
+        let title = AgentReasoningPresentation.isReasoning(item) ? AgentReasoningPresentation.title(item)
+            : activity.map { AgentToolPresentation.displayName($0) } ?? String(item.text.prefix(240))
+        let fullOperation = activity.flatMap { AgentToolPresentation.operation($0, root: workspaceRoot) }
+        var operation = fullOperation
+        // A step in a narrow list names a file by its name; the path is in the tooltip.
+        if grouped, [.read, .edit].contains(activity?.category), let path = operation, !path.contains(" ") {
+            operation = AgentWorkPresentation.fileName(path)
+        }
         let statusText = status.rawValue.capitalized
         switch activity?.category {
         case .command: header.activityIcon = .terminal
@@ -202,9 +222,9 @@ final class AgentToolDisclosure: NSView, NSTextViewDelegate {
         header.expanded = expanded
         header.timestamp = activity?.startedAt
         header.chipColor = theme.fgDim
-        header.plateColor = theme.fg.withAlphaComponent(0.06)
+        header.plateColor = theme.fg(alpha: 0.06)
         box.theme = theme
-        box.layer?.borderColor = theme.fg.withAlphaComponent(0.1).cgColor
+        box.layer?.borderColor = theme.fg(alpha: 0.1).cgColor
         let indicatesFailure = AgentToolRowPresentation.indicatesFailure(activity, status: status)
         header.iconColor = indicatesFailure ? AgentToolRowPresentation.failureIconColor(theme: theme) : theme.fgDim
         header.focusColor = theme.accent
@@ -213,12 +233,16 @@ final class AgentToolDisclosure: NSView, NSTextViewDelegate {
         let skipped = AgentToolNonExecution.label(item.workContext?.toolNonExecutionKind)
         let outcome = AgentToolRowPresentation.outcome(activity, status: status)
         let counts = activity.flatMap(AgentToolPresentation.changeCounts).map { "+\($0.additions) −\($0.deletions)" }
-        let notes = [counts, skipped, outcome, Self.thinkingTime(item)].compactMap { $0 }
+        // A thought's time is in its title.
+        let notes = [counts, skipped, outcome, AgentReasoningPresentation.isReasoning(item) ? nil : Self.thinkingTime(item)].compactMap { $0 }
         header.suffix = notes.isEmpty ? nil : notes.joined(separator: " · ")
         header.running = status == .running
-        header.labelColor = theme.fg
+        // A step under a line of work is a quieter list item than a row of its own.
+        header.font = AppFont.system(grouped ? 13 : 14)
+        header.labelColor = grouped ? theme.fg(alpha: 0.78) : theme.fg
+        header.suffixColor = indicatesFailure ? theme.danger : nil
         header.needsDisplay = true
-        header.toolTip = ([([title, operation, statusText, skipped, outcome].compactMap { $0 }).joined(separator: " · ")] + [header.timestampTooltip].compactMap { $0 }).joined(separator: "\n")
+        header.toolTip = ([([title, fullOperation, statusText, skipped, outcome].compactMap { $0 }).joined(separator: " · ")] + [header.timestampTooltip].compactMap { $0 }).joined(separator: "\n")
         let isFileSearch = activity?.presentation == .fileSearch
         fileSearch.isHidden = !expanded || !isFileSearch
         if isFileSearch {
@@ -279,7 +303,12 @@ final class AgentToolDisclosure: NSView, NSTextViewDelegate {
                 body.setContent(AgentToolText.linkingPathLines(images.hasImages ? AgentToolPresentation.output(presented.output, isJSON: presented.outputIsJSON == true, theme: theme) : AgentToolPresentation.completedOutput(presented, theme: theme), theme: theme))
             }
             exitStatus.setContent(AgentCommandPresentation.text("", color: theme.fgMuted))
+        } else if expanded, isReasoning {
+            reasoning.isStreaming = !item.isComplete
+            reasoning.setContent(AgentToolText.boundedThought(item.detail ?? item.text), theme: theme)
         } else if expanded && !isWebSearch && !isFileChange && !isFileSearch { body.setContent(AgentToolText.content(item, theme: theme)) }
+        let document: NSView = isReasoning ? reasoning : body
+        if scroll.documentView !== document { scroll.documentView = document }
         body.selectedTextAttributes = [.backgroundColor: theme.accent.withAlphaComponent(0.22)]
         command.selectedTextAttributes = body.selectedTextAttributes
         exitStatus.selectedTextAttributes = body.selectedTextAttributes
@@ -424,6 +453,7 @@ final class AgentToolDisclosure: NSView, NSTextViewDelegate {
     }
 
     private func bodyHeight(for width: CGFloat) -> CGFloat {
+        if isReasoning { return reasoning.height(for: width) }
         if let height = bodyHeights[width] { return height }
         let height = body.height(for: width)
         if bodyHeights.count >= 4 { bodyHeights.removeAll(keepingCapacity: true) }
@@ -473,7 +503,9 @@ final class AgentToolDisclosure: NSView, NSTextViewDelegate {
             return
         }
         if expanded {
-            let follow = scroll.contentView.bounds.maxY >= body.bounds.height - 8
+            // The scroll's document: a thought's rendered Markdown, else the output text.
+            let document: NSView = isReasoning ? reasoning : body
+            let follow = scroll.contentView.bounds.maxY >= document.frame.height - 8
             if item?.tool?.presentsCommand == true || usesArgumentPanel {
                 let frames = commandLayout(width: bounds.width)
                 if usesReplArguments {
@@ -499,11 +531,20 @@ final class AgentToolDisclosure: NSView, NSTextViewDelegate {
             }
             let width = max(1, scroll.contentSize.width)
             body.frame = NSRect(x: 0, y: 0, width: width, height: bodyHeight(for: width))
+            if isReasoning {
+                reasoning.frame = NSRect(x: 0, y: 0, width: width, height: reasoning.height(for: width))
+                reasoning.layoutSubtreeIfNeeded()
+            }
+            // Scrolled through the clip view, which holds whichever document shows.
+            func scrollOutput(to y: CGFloat) {
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: min(max(0, y), max(0, document.frame.height - scroll.contentSize.height))))
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
             if let position = restoredScrollPosition {
-                body.scroll(NSPoint(x: 0, y: min(position.y, max(0, body.bounds.height - scroll.contentSize.height))))
+                scrollOutput(to: position.y)
                 restoredScrollPosition = nil
-            } else if follow, item?.tool?.presentsCommand == true {
-                body.scroll(NSPoint(x: 0, y: max(0, body.bounds.height - scroll.contentSize.height)))
+            } else if follow, item?.tool?.presentsCommand == true || (isReasoning && item?.isComplete == false) {
+                scrollOutput(to: .greatestFiniteMagnitude)
             }
         }
     }
@@ -605,9 +646,9 @@ enum AgentToolText {
 
     static func diffText(_ diff: String, theme: AgentTheme) -> NSAttributedString {
         let result = NSMutableAttributedString(string: "")
-        for line in bounded(diff).components(separatedBy: "\n") {
-            let color: NSColor = line.hasPrefix("+") && !line.hasPrefix("+++") ? theme.diffAdd
-                : line.hasPrefix("-") && !line.hasPrefix("---") ? theme.diffRemove : theme.fgMuted
+        let lines = bounded(diff).components(separatedBy: "\n")
+        for (line, kind) in zip(lines, UnifiedDiff.classify(lines)) {
+            let color: NSColor = kind == .addition ? theme.diffAdd : kind == .deletion ? theme.diffRemove : theme.fgMuted
             result.append(NSAttributedString(string: line + "\n", attributes: [.font: AppFont.mono(12), .foregroundColor: color]))
         }
         return result
@@ -628,7 +669,7 @@ enum AgentToolText {
         func append(_ range: NSRange) {
             guard range.length > 0 else { return }
             var attributes: [NSAttributedString.Key: Any] = [.font: AppFont.mono(12), .foregroundColor: color]
-            if terminal { attributes[.backgroundColor] = theme.fg.withAlphaComponent(0.045) }
+            if terminal { attributes[.backgroundColor] = theme.fg(alpha: 0.045) }
             result.append(NSAttributedString(string: ns.substring(with: range), attributes: attributes))
         }
         for match in expression?.matches(in: source, range: NSRange(location: 0, length: ns.length)) ?? [] {
@@ -646,8 +687,28 @@ enum AgentToolText {
         return result
     }
 
-    private static func bounded(_ text: String) -> String {
+    static func bounded(_ text: String) -> String {
         text.count > 32_000 ? "[Earlier output omitted from preview]\n" + String(text.suffix(32_000)) : text
+    }
+
+    static let thoughtOmission = "*Earlier thinking omitted from this preview.*\n\n"
+
+    /// A long thought's newest part, cut at a paragraph. The cut moves only every `step`
+    /// UTF-16 units of growth, so while the thought streams the text shown keeps its start
+    /// and the streaming parser re-reads only the new tail, not the whole preview.
+    static func boundedThought(_ text: String, limit: Int = 32_000, step: Int = 8_000) -> String {
+        let source = text as NSString
+        let length = source.length
+        guard length > limit else { return text }
+        // Between `limit - step` and `limit` units stay, and the cut is a multiple of `step`.
+        var cut = ((length - limit + step - 1) / step) * step
+        // Start at the next paragraph, or line, so Markdown isn't cut mid-block.
+        let window = NSRange(location: cut, length: min(step / 2, length - cut))
+        let paragraph = source.range(of: "\n\n", range: window)
+        let line = paragraph.location == NSNotFound ? source.range(of: "\n", range: window) : paragraph
+        if line.location != NSNotFound { cut = NSMaxRange(line) }
+        cut = source.rangeOfComposedCharacterSequence(at: min(cut, length - 1)).location
+        return thoughtOmission + source.substring(from: cut)
     }
 
     private static func addLinks(to text: NSMutableAttributedString, paths: [String], theme: AgentTheme) {
@@ -715,5 +776,39 @@ enum AgentToolRowPresentation {
 
     static func failureIconColor(theme: AgentTheme) -> NSColor {
         theme.danger.withAlphaComponent(theme.danger.alphaComponent * 0.28)
+    }
+}
+
+/// How a reasoning row reads: the newest heading of the thought while it runs, so the
+/// collapsed row says what the agent is thinking about, and how long it took once done.
+enum AgentReasoningPresentation {
+    static func isReasoning(_ item: AgentChatItem) -> Bool {
+        item.tool == nil && item.workContext?.itemType == "reasoning"
+    }
+
+    /// The last heading of `markdown`: a line that is only bold text, or an ATX heading.
+    static func heading(_ markdown: String) -> String? {
+        for line in markdown.split(separator: "\n", omittingEmptySubsequences: true).reversed() {
+            var text = line.trimmingCharacters(in: .whitespaces)
+            if text.hasPrefix("#") {
+                let level = text.prefix { $0 == "#" }.count
+                guard level <= 6, text.dropFirst(level).first == " " else { continue }
+                text = String(text.dropFirst(level)).trimmingCharacters(in: .whitespaces)
+            } else if text.count > 4, (text.hasPrefix("**") && text.hasSuffix("**")) || (text.hasPrefix("__") && text.hasSuffix("__")) {
+                text = String(text.dropFirst(2).dropLast(2))
+                guard !text.contains("**"), !text.contains("__") else { continue }
+            } else { continue }
+            text = text.trimmingCharacters(in: CharacterSet(charactersIn: " :"))
+            guard !text.isEmpty else { continue }
+            return text.count > 80 ? String(text.prefix(79)) + "…" : text
+        }
+        return nil
+    }
+
+    /// `Planning the fix` while running (or the provider's title), `Thought for 12s` when done.
+    static func title(_ item: AgentChatItem) -> String {
+        guard item.isComplete else { return heading(item.detail ?? "") ?? item.text }
+        guard let start = item.createdAt, let end = item.updatedAt, end.timeIntervalSince(start) >= 1 else { return "Thought" }
+        return "Thought for " + AgentTurnTime.duration(end.timeIntervalSince(start))
     }
 }

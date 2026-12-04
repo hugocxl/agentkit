@@ -12,8 +12,8 @@ final class AgentToolVirtualizationTests: XCTestCase {
 
     func testFiveHundredToolsUseMainViewportAndBoundCache() throws {
         let document = makeDocument()
-        XCTAssertEqual(document.entryCount, 500)
-        XCTAssertGreaterThan(document.frame.height, 15_000)
+        XCTAssertEqual(document.entryCount, 501, "The open line and its 500 steps")
+        XCTAssertGreaterThan(document.frame.height, 12_000)
         XCTAssertLessThan(document.mountedRowCount, 70)
         for index in stride(from: 0, through: 450, by: 30) {
             let target = try XCTUnwrap(document.frameForEntry("activity:tool-\(index)"))
@@ -28,7 +28,8 @@ final class AgentToolVirtualizationTests: XCTestCase {
 
     func testGroupStateMigrationAndOffscreenOutputUpdates() throws {
         let document = makeDocument()
-        document.rowStates = ["activity:tool-0": AgentTimelineRowState(toolExpandedIDs: ["tool-0", "tool-400"])]
+        document.rowStates = ["work:tool-0": AgentTimelineRowState(expanded: true),
+                              "activity:tool-0": AgentTimelineRowState(toolExpandedIDs: ["tool-0", "tool-400"])]
         XCTAssertEqual(document.rowStates["activity:tool-400"]?.toolExpandedIDs, ["tool-400"])
         let target = try XCTUnwrap(document.frameForEntry("activity:tool-200"))
         document.updateViewport(NSRect(x: 0, y: target.minY, width: 600, height: 360), followingEnd: false)
@@ -53,7 +54,8 @@ final class AgentToolVirtualizationTests: XCTestCase {
         defer { window.close() }
         let document = makeDocument()
         window.contentView = document
-        document.rowStates = ["activity:tool-0": AgentTimelineRowState(toolExpandedIDs: ["tool-0"])]
+        document.rowStates = ["work:tool-0": AgentTimelineRowState(expanded: true),
+                              "activity:tool-0": AgentTimelineRowState(toolExpandedIDs: ["tool-0"])]
         document.reflow(viewportWidth: 600)
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
         let text = try XCTUnwrap(descendants(document).compactMap { $0 as? NSTextView }.first { !$0.string.isEmpty })
@@ -70,9 +72,11 @@ final class AgentToolVirtualizationTests: XCTestCase {
         window.makeFirstResponder(nil)
     }
 
+    /// Five hundred calls in a row are one line; opened, its steps are rows of the main timeline.
     private func makeDocument() -> AgentTranscriptDocument {
         let document = AgentTranscriptDocument(frame: .zero)
         document.update(tools(), omittedCount: 0)
+        document.rowStates = ["work:tool-0": AgentTimelineRowState(expanded: true)]
         document.reflow(viewportWidth: 600)
         document.updateViewport(NSRect(x: 0, y: 0, width: 600, height: 360), followingEnd: false)
         return document

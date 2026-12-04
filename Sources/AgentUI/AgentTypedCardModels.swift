@@ -63,6 +63,8 @@ struct AgentTodoList: Equatable {
         var id: String
         var text: String
         var status: Status
+        /// ACP's `high`, `medium` or `low`, when the agent ranks its steps.
+        var priority: String? = nil
     }
 
     var steps: [Step]
@@ -78,7 +80,7 @@ struct AgentTodoList: Equatable {
                   let id = step["id"] as? String, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   let text = step["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   let status = (step["status"] as? String).flatMap(Status.init(rawValue:)) else { return nil }
-            steps.append(Step(id: id, text: text, status: status))
+            steps.append(Step(id: id, text: text, status: status, priority: step["priority"] as? String))
         }
         self.steps = steps
         let explanation = (object["explanation"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -201,6 +203,43 @@ enum AgentErrorPresentation {
     static func message(_ text: String) -> String {
         let clipped = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(limit))
         return clipped.isEmpty ? "Agent failed" : clipped
+    }
+
+    /// What a failure says, readable first: a provider's JSON error body becomes its message,
+    /// and a long log keeps its first lines; `detail` is the whole text, for "Show details",
+    /// when the summary leaves some out.
+    static func readable(_ text: String) -> (summary: String, detail: String?) {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let open = text.firstIndex(of: "{"), let close = text.lastIndex(of: "}"), open < close,
+           let data = String(text[open...close]).data(using: .utf8),
+           let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let message = jsonMessage(object) {
+            let trim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ":-–"))
+            let lead = text[..<open].trimmingCharacters(in: trim)
+            let summary = lead.isEmpty ? message : lead.hasSuffix(message) ? lead : lead + ": " + message
+            return (summary, text)
+        }
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        guard lines.count > summaryLines || text.count > summaryCharacters else { return (text, nil) }
+        var summary = lines.prefix(summaryLines).joined(separator: "\n")
+        if summary.count > summaryCharacters { summary = String(summary.prefix(summaryCharacters)) }
+        return (summary.trimmingCharacters(in: .whitespacesAndNewlines) + "…", text)
+    }
+
+    static let summaryLines = 6
+    static let summaryCharacters = 600
+
+    /// The human message in a provider's error body: `{"error":{"message":…}}`, `{"message":…}`
+    /// or `{"error":"…"}`, with the error's type when it adds something.
+    private static func jsonMessage(_ object: [String: Any]) -> String? {
+        if let error = object["error"] as? [String: Any], let message = jsonMessage(error) { return message }
+        for key in ["message", "detail", "error_description", "error"] {
+            if let message = object[key] as? String, !message.trimmingCharacters(in: .whitespaces).isEmpty {
+                let type = (object["type"] as? String).flatMap { $0 == "error" ? nil : $0.replacingOccurrences(of: "_", with: " ") }
+                return message + (type.map { " (" + $0 + ")" } ?? "")
+            }
+        }
+        return nil
     }
 
     static func looksLikeStackTrace(_ text: String) -> Bool {

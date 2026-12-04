@@ -88,7 +88,7 @@ final class AgentReadingGapsTests: XCTestCase {
     }
 
     func testUnsupportedDiagramFamilyIsANoteNotAnError() {
-        guard case .failure(let error) = AgentDiagramCache.parseUncached("erDiagram\n  A ||--o{ B : has") else { return XCTFail() }
+        guard case .failure(let error) = AgentDiagramCache.parseUncached("gitGraph\n  commit") else { return XCTFail() }
         XCTAssertTrue(error.unsupported)
         guard case .failure(let broken) = AgentDiagramCache.parseUncached("flowchart LR\n  A --> ") else { return }
         XCTAssertFalse(broken.unsupported)

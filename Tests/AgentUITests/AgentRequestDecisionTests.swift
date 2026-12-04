@@ -205,6 +205,57 @@ final class AgentRequestDecisionTests: XCTestCase {
                        "The client never submits a fresh copy that could double the delivery")
     }
 
+    /// The countdown wakes once, when its text next changes, and not at all out of sight.
+    func testUsageLimitCountdownWakesOnlyWhenItsTextChangesAndWhileSeen() async throws {
+        let now = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        func next(_ seconds: TimeInterval) -> TimeInterval? {
+            AgentFailurePresentation.nextCountdownChange(to: now.addingTimeInterval(seconds), now: now)?.timeIntervalSince(now)
+        }
+        // "in 2h 14m" until 2h 13m are left.
+        XCTAssertEqual(try XCTUnwrap(next(2 * 3600 + 13 * 60 + 30)), 30, accuracy: 0.001)
+        // "in 1m" until under a minute is left, then "in under a minute" until the reset.
+        XCTAssertEqual(try XCTUnwrap(next(90)), 30, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(next(60)), 0.001, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(next(42)), 42, accuracy: 0.001)
+        // Days change once a day, then hours take over below two days.
+        XCTAssertEqual(try XCTUnwrap(next(3 * 86_400 + 600)), 660, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(next(2 * 86_400)), 60, accuracy: 0.001)
+        XCTAssertNil(next(-1))
+        for seconds in stride(from: 5.0, through: 4 * 86_400, by: 997) {
+            let reset = now.addingTimeInterval(seconds)
+            let change = try XCTUnwrap(AgentFailurePresentation.nextCountdownChange(to: reset, now: now))
+            let before = AgentFailurePresentation.countdown(to: reset, now: change.addingTimeInterval(-0.01))
+            XCTAssertEqual(before, AgentFailurePresentation.countdown(to: reset, now: now), "Unchanged until \(seconds)")
+            XCTAssertNotEqual(AgentFailurePresentation.countdown(to: reset, now: change), before, "Changed at \(seconds)")
+        }
+
+        let backend = Backend()
+        let pane = backend.controller()
+        defer { pane.dispose() }
+        var seen = false
+        pane.isVisibleToPerson = { seen }
+        let user = AgentChatItem(id: UUID().uuidString, kind: .user, text: "build it")
+        backend.snapshot.status = .failed
+        backend.snapshot.items = [user, AgentChatItem(kind: .notice, text: "You've hit your usage limit.")]
+        var turn = AgentChatTurn(userItemID: user.id, startedAt: Date(), completedAt: Date(), status: .failed, outcome: .failed)
+        turn.rateLimit = AgentTurnRateLimit(resetsAt: Date().addingTimeInterval(3600), message: "Usage limit reached",
+                                           retryPromptID: AgentTurnRateLimit.retryPromptID(session: backend.session, turn: user.id))
+        backend.snapshot.turns = [turn]
+        pane.refresh()
+        try await wait { pane.usageLimit != nil && pane.surface.feedback.stringValue.hasPrefix("Usage limit reached") }
+        XCTAssertNil(pane.resetTicker, "Nothing wakes while the countdown is out of sight")
+        seen = true
+        pane.updateResetCountdown()
+        let fires = try XCTUnwrap(pane.resetTickerFires)
+        XCTAssertLessThanOrEqual(fires.timeIntervalSinceNow, 60, "At the next minute boundary")
+        let ticker = pane.resetTicker
+        pane.updateResetCountdown()
+        XCTAssertTrue(pane.resetTicker == ticker, "One wake-up, not a new one each update")
+        seen = false
+        pane.updateResetCountdown()
+        XCTAssertNil(pane.resetTicker)
+    }
+
     func testHistoryReopensAKeptConversationAndDeletesOnlyAfterConfirming() async throws {
         let backend = Backend()
         let pane = backend.controller()

@@ -66,6 +66,10 @@ enum AgentMarkdownWhitespace {
         let result = NSMutableAttributedString()
         var pending: [NSAttributedString.Key: Any]?
         var atLineStart = true
+        // A soft line break between two Chinese or Japanese characters joins them without a
+        // space, as those scripts are written without spaces between words.
+        var pendingBreak = false
+        var previous: Character?
         source.enumerateAttributes(in: NSRange(location: 0, length: source.length)) { attributes, range, _ in
             let value = (source.string as NSString).substring(with: range)
             if attributes[.agentMarkdownHardBreak] as? Bool == true {
@@ -85,15 +89,19 @@ enum AgentMarkdownWhitespace {
                     continue
                 }
                 if character == " " || character == "\t" || character == "\n" || character == "\r" || character == "\r\n" || character == "\u{c}" {
-                    if !atLineStart, pending == nil { pending = attributes; pendingFromThisRun = true }
+                    if !atLineStart, pending == nil { pending = attributes; pendingFromThisRun = true; pendingBreak = false }
+                    if character.isNewline { pendingBreak = true }
                     continue
                 }
                 if let space = pending {
-                    if pendingFromThisRun { normalized.append(" ") }
+                    let joins = pendingBreak && previous.map(AgentMarkdownCJK.isSpacelessScript) == true && AgentMarkdownCJK.isSpacelessScript(character)
+                    if joins {} else if pendingFromThisRun { normalized.append(" ") }
                     else { result.append(NSAttributedString(string: " ", attributes: space)) }
                     pending = nil
+                    pendingBreak = false
                 }
                 normalized.append(character)
+                previous = character
                 atLineStart = false
             }
             if !normalized.isEmpty { result.append(NSAttributedString(string: normalized, attributes: attributes)) }

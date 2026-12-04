@@ -124,10 +124,8 @@ enum AgentToolPresentation {
         guard !diffs.isEmpty else { return nil }
         var additions: UInt64 = 0, deletions: UInt64 = 0
         for diff in diffs {
-            for line in diff.split(separator: "\n", omittingEmptySubsequences: false) {
-                if line.hasPrefix("+"), !line.hasPrefix("+++") { additions += 1 }
-                else if line.hasPrefix("-"), !line.hasPrefix("---") { deletions += 1 }
-            }
+            let counts = UnifiedDiff.counts(diff)
+            additions += UInt64(counts.additions); deletions += UInt64(counts.deletions)
         }
         return (additions, deletions)
     }
@@ -173,13 +171,13 @@ enum AgentToolPresentation {
     static func arguments(_ input: String?, theme: AgentTheme) -> NSAttributedString {
         guard let input else { return AgentCommandPresentation.text("", color: theme.fgMuted) }
         let value = AgentToolJSON.parse(input) ?? .string(input)
-        let result = AgentCommandPresentation.text("", color: theme.fg.withAlphaComponent(0.85))
+        let result = AgentCommandPresentation.text("", color: theme.fg(alpha: 0.85))
         if case .object(let entries) = value, value["truncated"]?.encoded() != "true" || value["summary"]?.string == nil {
             for (index, entry) in entries.enumerated() {
                 if index > 0 { result.append(AgentCommandPresentation.text("\n", color: theme.fgMuted)) }
                 result.append(AgentCommandPresentation.text(entry.0 + " ", color: theme.fgMuted))
                 let text = entry.1.string.flatMap { $0.isEmpty ? nil : $0 } ?? entry.1.encoded()
-                result.append(AgentCommandPresentation.text(text, color: theme.fg.withAlphaComponent(0.85)))
+                result.append(AgentCommandPresentation.text(text, color: theme.fg(alpha: 0.85)))
             }
         } else {
             result.append(AgentJSONSyntax.highlight(formatted(value) ?? "", theme: theme))

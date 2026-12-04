@@ -14,7 +14,7 @@ struct TerminalPalette {
         foreground = dark ? 0xCE_D0_C6 : 0x25_26_20
         colors = Self.defaultColors(ansi)
     }
-    init(scheme: ColorScheme, dark: Bool) {
+    init(scheme: AgentColorScheme, dark: Bool) {
         self.init(dark: dark)
         if let color = scheme.background { background = color.value }
         if let color = scheme.foreground { foreground = color.value }

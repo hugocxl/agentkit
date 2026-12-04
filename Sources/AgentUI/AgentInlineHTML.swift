@@ -6,7 +6,8 @@ import AppKit
 /// private-use placeholder characters that Foundation's Markdown parser passes through, links and
 /// images become their Markdown forms, `<code>` becomes a code span and `<br>` a hard break.
 /// After rendering, `apply` styles each placeholder pair's range and removes the placeholders.
-/// `<script>` and `<style>` lose their content; every other unknown tag keeps only its text.
+/// `<script>` and `<style>` lose their content; other HTML tags keep only their text, and
+/// angle-bracketed words that are not HTML (`<branch>`, `Array<T>`) stay as written.
 @MainActor
 enum AgentInlineHTML {
     /// Inline source larger than this is rendered without the HTML pass.
@@ -45,6 +46,32 @@ enum AgentInlineHTML {
     private static let rawTextElements: Set<String> = ["script", "style", "textarea", "title", "noscript", "template"]
     private static let codeElements: Set<String> = ["code", "kbd", "samp", "tt"]
     private static let tableElements: Set<String> = ["table", "thead", "tbody", "tfoot", "tr", "td", "th", "caption", "colgroup", "col"]
+    /// Elements an answer writes as HTML. Any other name — `<branch>`, `Promise<void>`,
+    /// `Array<T>`, `<your-token>`, a custom element — is a placeholder or a generic written
+    /// as prose, and stays visible exactly as written.
+    private static let knownElements: Set<String> = [
+        "a", "abbr", "address", "article", "aside", "audio", "b", "bdi", "bdo", "big", "blockquote", "body", "br",
+        "center", "cite", "code", "dd", "del", "details", "dfn", "div", "dl", "dt", "em", "embed", "figcaption", "figure",
+        "font", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hr", "html", "i", "iframe", "img", "ins",
+        "kbd", "li", "main", "mark", "nav", "object", "ol", "p", "picture", "pre", "q", "rp", "rt", "ruby", "s", "samp",
+        "section", "small", "span", "strike", "strong", "sub", "summary", "sup", "time", "tt", "u", "ul", "var", "video", "wbr",
+        "script", "style",
+    ]
+    /// Words that are HTML elements and common placeholders alike (`<title>`, `<link>`,
+    /// `<input>`): HTML only when written with attributes or closed.
+    private static let ambiguousElements: Set<String> = ["title", "textarea", "noscript", "template", "input", "meta", "link",
+                                                          "area", "base", "source", "track", "param", "label", "option", "select"]
+
+    /// Whether `tag` is HTML rather than angle-bracketed prose.
+    private static func isHTML(_ tag: Tag, closed: Bool) -> Bool {
+        if knownElements.contains(tag.name) || tableElements.contains(tag.name) { return true }
+        return ambiguousElements.contains(tag.name) && (!tag.attributes.isEmpty || closed)
+    }
+
+    /// `tag` as literal text: Foundation must not read it as HTML or an autolink.
+    private static func literal(_ tag: Tag) -> String {
+        tag.raw.replacingOccurrences(of: "<", with: "\\<").replacingOccurrences(of: ">", with: "\\>")
+    }
 
     // MARK: Inline extraction
 
@@ -91,9 +118,13 @@ enum AgentInlineHTML {
             guard let (tag, end) = parseTag(characters, at: index) else { buffer.append(character); index += 1; continue }
             flush()
             if !tag.closing, !tag.selfClosing, rawTextElements.contains(tag.name) {
-                index = closingTagRange(tag.name, in: characters, from: end)?.upperBound ?? characters.count
-                removed = true
-                continue
+                // An unclosed `<title>` is a placeholder; only scripts and styles hide the rest.
+                let close = closingTagRange(tag.name, in: characters, from: end)
+                if close != nil || tag.name == "script" || tag.name == "style" {
+                    index = close?.upperBound ?? characters.count
+                    removed = true
+                    continue
+                }
             }
             if !tag.closing, !tag.selfClosing, codeElements.contains(tag.name),
                let close = closingTagRange(tag.name, in: characters, from: end) {
@@ -109,7 +140,7 @@ enum AgentInlineHTML {
     }
 
     private static func emit(_ tokens: [Token]) -> Extraction {
-        // Pair each opening tag with its closing tag; unmatched tags are dropped.
+        // Pair each opening tag with its closing tag; unmatched HTML tags are dropped.
         var partner: [Int: Int] = [:]
         var stack: [(name: String, index: Int)] = []
         for (index, token) in tokens.enumerated() {
@@ -135,6 +166,7 @@ enum AgentInlineHTML {
             case .text(let text): output += text
             case .code(let code): output += codeSpan(code)
             case .tag(let tag):
+                guard isHTML(tag, closed: partner[index] != nil) else { output += literal(tag); continue }
                 if tableElements.contains(tag.name) { output += tag.raw; continue }
                 if tag.name == "br" { output += "\\\n"; continue }
                 if tag.name == "img" { output += image(tag); continue }

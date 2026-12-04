@@ -45,8 +45,43 @@ final class AgentTableScrollView: NSScrollView {
         updateOverflowFade()
     }
 
+    /// Room kept free at the trailing end of the position cue, for controls beside it.
+    var indicatorTrailingInset: CGFloat = 0 { didSet { if oldValue != indicatorTrailingInset { updateOverflowFade() } } }
+    var indicatorColor: NSColor = .tertiaryLabelColor { didSet { if oldValue != indicatorColor { updateOverflowFade() } } }
+    /// A slim bar under content that overflows sideways, showing how much is out of view
+    /// and where the viewport is. Overlay scrollers hide until scrolled, which left a
+    /// clipped table with nothing but a fade to say there was more.
+    private let indicator = NSView()
+
+    /// The position cue's frame in this view, or nil when the content fits.
+    var indicatorFrame: NSRect? {
+        indicator.isHidden ? nil : indicator.frame
+    }
+
     @objc func updateOverflowFade() {
         applyOverflowFade(focused: viewportFocused)
+        updateIndicator()
+    }
+
+    private func updateIndicator() {
+        let viewport = contentView.bounds
+        let document = documentView?.frame ?? .zero
+        let track = bounds.width - indicatorTrailingInset
+        guard document.width > viewport.width + 0.5, viewport.width > 0, track > 24 else {
+            if !indicator.isHidden { indicator.isHidden = true }
+            return
+        }
+        if indicator.superview !== self {
+            indicator.wantsLayer = true
+            indicator.layer?.cornerRadius = 1.5
+            addSubview(indicator, positioned: .above, relativeTo: contentView)
+        }
+        indicator.isHidden = false
+        indicator.layer?.backgroundColor = indicatorColor.cgColor
+        let length = max(24, track * viewport.width / document.width)
+        let progress = max(0, min(1, (viewport.minX - document.minX) / (document.width - viewport.width)))
+        let frame = NSRect(x: ((track - length) * progress).rounded(), y: isFlipped ? bounds.height - 6 : 3, width: length.rounded(), height: 3)
+        if indicator.frame != frame { indicator.frame = frame }
     }
 
     private func applyOverflowFade(focused: Bool) {

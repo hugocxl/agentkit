@@ -19,6 +19,9 @@ final class AgentComposerTextView: NSTextView {
     /// Reports whether an attachment drag is currently active over the text view.
     var onAttachmentDropHighlightChange: ((Bool) -> Void)?
     var planning = false { didSet { needsDisplay = true } }
+    /// Hints, longest first, that say what sending does now when it isn't the usual, such as
+    /// queuing while the agent works; nil for the usual ones.
+    var situationHints: [String]? { didSet { if situationHints != oldValue { needsDisplay = true } } }
     var placeholderColor = NSColor.secondaryLabelColor
     private var acceptingAttachmentDrop = false {
         didSet {
@@ -58,7 +61,7 @@ final class AgentComposerTextView: NSTextView {
     }
 
     override func paste(_ sender: Any?) {
-        if receiveAttachment(from: .general) { return }
+        if receiveAttachment(from: .general, preferText: true) { return }
         if onPasteContext?(.general) == true { return }
         if let text = NSPasteboard.general.string(forType: .string), onPasteLongText?(text) == true { return }
         pasteAsPlainText(sender)
@@ -85,8 +88,8 @@ final class AgentComposerTextView: NSTextView {
     }
 
     @discardableResult
-    func receiveAttachment(from pasteboard: NSPasteboard) -> Bool {
-        AgentAttachmentPasteboard.receive(pasteboard, onFiles: onAttachFiles, onImage: onAttachImage)
+    func receiveAttachment(from pasteboard: NSPasteboard, preferText: Bool = false) -> Bool {
+        AgentAttachmentPasteboard.receive(pasteboard, preferText: preferText, onFiles: onAttachFiles, onImage: onAttachImage)
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { updateAttachmentDrop(sender, entered: true) }
@@ -122,12 +125,29 @@ final class AgentComposerTextView: NSTextView {
         needsDisplay = true
     }
 
+    /// The longest hint that fits the width; a narrow inspector gets a shorter one, not a cut-off one.
+    var placeholderHint: String {
+        let hints = situationHints ?? (planning ? ["Plan changes"]
+            : ["Ask anything · @ for context, / for commands", "Ask anything · @ or /", "Ask anything"])
+        let attributes: [NSAttributedString.Key: Any] = [.font: font ?? AppFont.system(14, weight: .light)]
+        let available = max(0, bounds.width - textContainerOrigin.x - textContainerInset.width)
+        return hints.first { ($0 as NSString).size(withAttributes: attributes).width <= available } ?? hints[hints.count - 1]
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         guard string.isEmpty, !hasMarkedText() else { return }
-        ((planning ? "Plan changes" : "Ask anything · @ for context, / for commands") as NSString).draw(at: textContainerOrigin, withAttributes: [
-            .font: font ?? AppFont.system(14, weight: .light), .foregroundColor: placeholderColor,
-        ])
+        let font = font ?? AppFont.system(14, weight: .light)
+        let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: placeholderColor]
+        let origin = textContainerOrigin
+        let available = max(0, bounds.width - origin.x - textContainerInset.width)
+        let hint = placeholderHint
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        var drawn = attributes
+        drawn[.paragraphStyle] = style
+        (hint as NSString).draw(in: NSRect(x: origin.x, y: origin.y, width: available, height: ceil(font.boundingRectForFont.height)),
+                                withAttributes: drawn)
     }
 }
 
@@ -199,7 +219,7 @@ class AgentTextPopUp: NSPopUpButton {
 
     override func draw(_ dirtyRect: NSRect) {
         if isEnabled && (hovered || isHighlighted) {
-            chatTheme.fg.withAlphaComponent(isHighlighted ? 0.10 : 0.055).setFill()
+            chatTheme.fg(alpha: isHighlighted ? 0.10 : 0.055).setFill()
             NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill()
         }
         let color = isEnabled ? chatTheme.fgMuted : chatTheme.fgDim
@@ -310,7 +330,7 @@ class AgentComposerButton: NSButton {
         controlShape().fill()
         // A hairline divides a split capsule's leading side from its trailing one.
         guard segment == .leading else { return }
-        theme.fg.withAlphaComponent(0.14).setFill()
+        theme.fg(alpha: 0.14).setFill()
         let scale = window?.backingScaleFactor ?? 2
         NSRect(x: bounds.maxX - 1 / scale, y: bounds.midY - 8, width: 1 / scale, height: 16).fill()
     }
@@ -326,6 +346,55 @@ final class AgentRoundButton: AgentComposerButton {
     var chatTheme: AgentTheme = .shared { didSet { needsDisplay = true } }
     /// Dictation is listening: the accent ink shows that a click finishes it.
     var active = false { didSet { if active != oldValue { needsDisplay = true } } }
+    /// Presses before this time are ignored: the slot just changed hands, so a second click
+    /// aimed at the control that was here can't land on this one.
+    var ignoresPressesUntil = Date.distantPast
+    /// The time presses are checked against; tests set it instead of waiting.
+    var clock: () -> Date = Date.init
+    /// Stop is in flight: it reads "Stopping…" until the turn ends, and a spinner takes
+    /// the square's place, so the press visibly took.
+    var stopping = false {
+        didSet {
+            guard stopping != oldValue, kind == .stop else { return }
+            setAccessibilityLabel(stopping ? "Stopping" : title)
+            if stopping { toolTip = "Stopping…" }
+            updateSpinner()
+            needsDisplay = true
+            onStoppingChange?(stopping)
+        }
+    }
+    /// Called when `stopping` changes, so the working line can say it too.
+    var onStoppingChange: ((Bool) -> Void)?
+    private var spinner: NSProgressIndicator?
+
+    private func updateSpinner() {
+        guard stopping else {
+            spinner?.stopAnimation(nil)
+            spinner?.isHidden = true
+            return
+        }
+        let indicator = spinner ?? {
+            let indicator = NSProgressIndicator()
+            indicator.style = .spinning
+            indicator.controlSize = .small
+            indicator.isIndeterminate = true
+            indicator.isDisplayedWhenStopped = true
+            addSubview(indicator)
+            spinner = indicator
+            return indicator
+        }()
+        indicator.isHidden = false
+        let side: CGFloat = 16
+        indicator.frame = NSRect(x: floor(bounds.midX - side / 2), y: floor(bounds.midY - side / 2), width: side, height: side)
+        // With Reduce Motion the spinner holds still; its ticks still read as busy.
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { indicator.stopAnimation(nil) }
+        else { indicator.startAnimation(nil) }
+    }
+
+    override func layout() {
+        super.layout()
+        if stopping { updateSpinner() }
+    }
 
     init(kind: Kind) {
         self.kind = kind
@@ -361,6 +430,8 @@ final class AgentRoundButton: AgentComposerButton {
             drawControlFill(chatTheme, tint: active ? chatTheme.accent : nil)
             ink = !isEnabled ? chatTheme.fgDim : active ? chatTheme.accent : quiet ? chatTheme.fgMuted : chatTheme.fg
         }
+        // The spinner says Stopping; the square would read as a second press waiting.
+        if kind == .stop && stopping { return }
         let icon: AppIcon
         let size: CGFloat
         switch kind {
@@ -374,7 +445,7 @@ final class AgentRoundButton: AgentComposerButton {
     }
 
     @objc private func pressed() { perform() }
-    func perform() { if isEnabled { onPress?() } }
+    func perform() { if isEnabled, clock() >= ignoresPressesUntil { onPress?() } }
 }
 
 /// One selector for the model and its reasoning effort, such as "Opus 5.5 · Medium".
@@ -386,6 +457,11 @@ final class AgentModelPicker: AgentComposerButton {
     var chatTheme: AgentTheme = .shared { didSet { needsDisplay = true } }
     private let model: AgentTextPopUp
     private let effort: AgentReasoningPopUp
+    /// The menu's Permissions entry for the provider's own permission modes, when it has any.
+    var permissionsItem: ((AgentTheme) -> NSMenuItem?)?
+    /// The native permission mode on, such as "Accept edits", for the help and VoiceOver;
+    /// nil for the provider's default.
+    var permissionsTitle: String? { didSet { if oldValue != permissionsTitle { refresh() } } }
 
     init(model: AgentTextPopUp, effort: AgentReasoningPopUp) {
         self.model = model
@@ -429,12 +505,33 @@ final class AgentModelPicker: AgentComposerButton {
 
     private var textStart: CGFloat { model.providerLogo == nil ? 12 : 10 + Self.logoSide + 6 }
 
-    private func label(color: NSColor) -> NSAttributedString {
+    /// The label's forms, fullest first: the model and its effort, the model alone, then
+    /// the model without its family's first word ("Sonnet 5.5" for "Claude Sonnet 5.5"),
+    /// which the provider's logo beside it already says.
+    private var labelForms: [(model: String, effort: Bool)] {
+        let full = model.labelText
+        var forms = [(full, effortText != nil), (full, false)]
+        let words = full.split(separator: " ")
+        if words.count >= 2, model.providerLogo != nil { forms.append((words.dropFirst().joined(separator: " "), false)) }
+        return forms
+    }
+
+    /// The fullest form whose text fits `width`; nil when only the logo fits.
+    private func label(color: NSColor, fitting width: CGFloat) -> NSAttributedString? {
+        for form in labelForms {
+            let text = label(color: color, model: form.model, effort: form.effort)
+            if ceil(text.size().width) <= width { return text }
+        }
+        // Without a logo the name truncates rather than leave the control blank.
+        return model.providerLogo == nil ? label(color: color) : nil
+    }
+
+    private func label(color: NSColor, model name: String? = nil, effort showsEffort: Bool = true) -> NSAttributedString {
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byTruncatingTail
-        let text = NSMutableAttributedString(string: model.labelText, attributes: [
+        let text = NSMutableAttributedString(string: name ?? model.labelText, attributes: [
             .font: Self.modelFont, .foregroundColor: color, .paragraphStyle: paragraph])
-        if let effortText {
+        if showsEffort, let effortText {
             text.append(NSAttributedString(string: "  " + effortText.lowercased(), attributes: [
                 .font: AgentComposerMetrics.font, .foregroundColor: chatTheme.fgDim, .paragraphStyle: paragraph]))
         }
@@ -444,11 +541,20 @@ final class AgentModelPicker: AgentComposerButton {
     /// Call when either pop-up's title or enabled state changes.
     func refresh() {
         isEnabled = model.isEnabled || effort.isEnabled
-        setAccessibilityValue(labelText)
-        toolTip = "\(labelText) · Changes apply to the next message"
+        let described = labelText + (permissionsTitle.map { " · \($0)" } ?? "")
+        setAccessibilityValue(described)
+        toolTip = "\(described) · Changes apply to the next message"
         invalidateIntrinsicContentSize()
         needsDisplay = true
+        // The pane places the picker by hand, so a new label width needs a layout pass.
+        let width = intrinsicContentSize.width
+        guard width != measuredWidth else { return }
+        measuredWidth = width
+        var ancestor = superview
+        while let view = ancestor, !(view is AgentPaneView) { ancestor = view.superview }
+        ancestor?.needsLayout = true
     }
+    private var measuredWidth: CGFloat = -1
 
     override var intrinsicContentSize: NSSize {
         let width = label(color: chatTheme.fgMuted).size().width
@@ -463,10 +569,11 @@ final class AgentModelPicker: AgentComposerButton {
                       from: .zero, operation: .sourceOver, fraction: isEnabled ? 1 : 0.5,
                       respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high])
         }
-        let text = label(color: color)
-        let textHeight = ceil(text.size().height)
-        text.draw(in: NSRect(x: textStart, y: floor((bounds.height - textHeight) / 2),
-                             width: max(0, bounds.width - textStart - 26), height: textHeight))
+        let room = max(0, bounds.width - textStart - 26)
+        if let text = label(color: color, fitting: room) {
+            let textHeight = ceil(text.size().height)
+            text.draw(in: NSRect(x: textStart, y: floor((bounds.height - textHeight) / 2), width: room, height: textHeight))
+        }
         AppIcon.chevronDown.image(size: 9, color: chatTheme.fgDim)?.draw(
             in: NSRect(x: bounds.width - 21, y: floor(bounds.midY - 4.5), width: 9, height: 9),
             from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
@@ -516,6 +623,10 @@ final class AgentModelPicker: AgentComposerButton {
             efforts.forEach { submenu.addItem($0) }
             heading.submenu = submenu
             menu.addItem(heading)
+        }
+        if !effortOnly, let permissions = permissionsItem?(chatTheme) {
+            menu.addItem(.separator())
+            menu.addItem(permissions)
         }
         // The controller refreshes catalogs and holds menu rebuilds while the model menu is open.
         if let models = model.menu { models.delegate?.menuWillOpen?(models) }
@@ -587,7 +698,7 @@ final class AgentEndButton: AgentComposerButton {
         let capsule = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 14, yRadius: 14)
         capsule.fill()
         if isEnabled && (hovered || isHighlighted) {
-            chatTheme.fg.withAlphaComponent(isHighlighted ? 0.10 : 0.055).setFill()
+            chatTheme.fg(alpha: isHighlighted ? 0.10 : 0.055).setFill()
             capsule.fill()
         }
         chatTheme.border.setStroke()
@@ -640,7 +751,7 @@ final class AgentIconButton: AgentComposerButton {
         if filled {
             drawControlFill(chatTheme)
         } else if isEnabled && (hovered || isHighlighted) {
-            chatTheme.fg.withAlphaComponent(isHighlighted ? 0.10 : 0.05).setFill()
+            chatTheme.fg(alpha: isHighlighted ? 0.10 : 0.05).setFill()
             NSBezierPath(ovalIn: bounds).fill()
         }
         let ink = isEnabled ? (contentTintColor ?? chatTheme.fgMuted) : chatTheme.fgDim.withAlphaComponent(0.6)
@@ -677,7 +788,19 @@ final class AgentPlanButton: AgentComposerButton {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
     override var isFlipped: Bool { true }
 
+    /// Off in a narrow composer, the chip shows only its icon, leaving the room to the
+    /// model's name; on, it keeps its word, since it changes what the next message does.
+    var compact = false {
+        didSet {
+            guard oldValue != compact else { return }
+            invalidateIntrinsicContentSize()
+            needsDisplay = true
+        }
+    }
+    private var iconOnly: Bool { compact && !active }
+
     override var intrinsicContentSize: NSSize {
+        if iconOnly { return NSSize(width: AgentComposerMetrics.controlHeight, height: AgentComposerMetrics.controlHeight) }
         let text = ("Plan" as NSString).size(withAttributes: [.font: AgentComposerMetrics.font]).width
         return NSSize(width: ceil(10 + 14 + 6 + text + (active ? 8 + 8 + 9 : 12)), height: AgentComposerMetrics.controlHeight)
     }
@@ -686,6 +809,11 @@ final class AgentPlanButton: AgentComposerButton {
         drawControlFill(chatTheme, tint: active ? chatTheme.accent : nil)
         let color = active ? chatTheme.accent : chatTheme.fgMuted
         let middle = bounds.midY
+        if iconOnly {
+            AppIcon.listTodo.image(size: 14, color: color)?.draw(in: NSRect(x: floor(bounds.midX - 7), y: middle - 7, width: 14, height: 14),
+                from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+            return
+        }
         AppIcon.listTodo.image(size: 14, color: color)?.draw(in: NSRect(x: 10, y: middle - 7, width: 14, height: 14),
             from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
         let attributes: [NSAttributedString.Key: Any] = [.font: AgentComposerMetrics.font, .foregroundColor: color]

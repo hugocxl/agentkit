@@ -34,6 +34,8 @@ final class AgentQuestionView: ThemedView, NSTextFieldDelegate {
     private let back = PillButton("Back", style: .normal)
     private let cancel = PillButton("Cancel", style: .plain)
     private let decline = PillButton("Decline", style: .plain)
+    /// Cancel and Decline, when the footer is too narrow to show them as buttons.
+    private let more = PillButton("", style: .plain)
     private let steps = AgentStepIndicator()
     private var submitTitle = "Submit answers"
     private var submitToolTip: String?
@@ -72,10 +74,18 @@ final class AgentQuestionView: ThemedView, NSTextFieldDelegate {
         decline.isHidden = true
         back.isHidden = true
         back.toolTip = "Previous question"
-        for view in [scroll, footerRule, steps, primary, back, cancel, decline, status] as [NSView] {
+        more.isHidden = true
+        more.imagePosition = .imageOnly
+        more.toolTip = "More choices"
+        more.setAccessibilityLabel("More choices")
+        more.onPress = { [weak self] in self?.showMoreMenu() }
+        for view in [scroll, footerRule, steps, primary, back, cancel, decline, more, status] as [NSView] {
             card.addSubview(view)
             view.translatesAutoresizingMaskIntoConstraints = true
         }
+        // Next and Submit read as the step forward by weight too, which holds when an
+        // inactive window greys the accent bezel; Decline and Cancel stay borderless.
+        primary.font = AppFont.system(13, weight: .semibold)
         primary.onPress = { [weak self] in self?.advance() }
         back.onPress = { [weak self] in guard let self else { return }; self.go(to: self.step - 1) }
         cancel.onPress = { [weak self] in
@@ -91,9 +101,79 @@ final class AgentQuestionView: ThemedView, NSTextFieldDelegate {
     /// The current step's full height at `width`; the pane caps it and the step scrolls.
     func preferredHeight(for width: CGFloat) -> CGFloat {
         guard form != nil, let current else { return 0 }
-        reportedHeight = Self.inset * 2 + current.height(for: width - Self.inset * 2) + 8 + Self.footerHeight
+        reportedHeight = Self.inset * 2 + current.height(for: width - Self.inset * 2) + 8 + footerHeight(for: footerPlan(width: width))
         return reportedHeight
     }
+
+    /// How the footer fits a width: on one row with the dots, or with the dots and hint on
+    /// a row above the buttons, and with Cancel and Decline folded into a menu and the
+    /// primary title shortened when even the buttons alone don't fit.
+    struct FooterPlan: Equatable {
+        var stacked = false
+        var collapsed = false
+        var shortTitle = false
+    }
+
+    /// The footer's room for buttons, from the trailing margin to the leading one.
+    private static func buttonRoom(_ width: CGFloat) -> CGFloat { width - (inset + AgentPanelMetrics.iconX - 4) - inset - AgentPanelMetrics.iconX }
+
+    func footerPlan(width: CGFloat) -> FooterPlan {
+        let room = Self.buttonRoom(width)
+        let stepsWidth = steps.isHidden ? 0 : steps.preferredWidth + 12
+        var plan = FooterPlan()
+        if buttonsWidth(plan) + stepsWidth <= room { return plan }
+        plan.stacked = !steps.isHidden || !status.stringValue.isEmpty
+        if buttonsWidth(plan) <= room { return plan }
+        if !cancel.isHidden || !decline.isHidden { plan.collapsed = true }
+        if buttonsWidth(plan) <= room { return plan }
+        plan.shortTitle = lastStep && submitTitle == "Submit answers"
+        return plan
+    }
+
+    private func footerHeight(for plan: FooterPlan) -> CGFloat { Self.footerHeight + (plan.stacked ? Self.stackedRow : 0) }
+    /// The row the dots and hint take above the buttons in a narrow footer.
+    private static let stackedRow: CGFloat = 22
+
+    /// The footer's buttons, trailing first, with their padding, as `plan` shows them.
+    private func footerButtons(_ plan: FooterPlan) -> [(PillButton, CGFloat)] {
+        var buttons: [(PillButton, CGFloat)] = [(primary, 8)]
+        if !back.isHidden { buttons.append((back, 8)) }
+        if plan.collapsed { buttons.append((more, 0)) }
+        else {
+            if !cancel.isHidden { buttons.append((cancel, 0)) }
+            if !decline.isHidden { buttons.append((decline, 8)) }
+        }
+        return buttons
+    }
+
+    private func buttonsWidth(_ plan: FooterPlan) -> CGFloat {
+        let buttons = footerButtons(plan)
+        return buttons.reduce(0) { $0 + buttonWidth($1.0, padding: $1.1, plan: plan) } + CGFloat(max(0, buttons.count - 1)) * 6
+    }
+
+    private func buttonWidth(_ button: PillButton, padding: CGFloat, plan: FooterPlan) -> CGFloat {
+        if button === more { return 28 }
+        guard button === primary else { return ceil(button.fittingSize.width) + padding }
+        // Measured for the title the step wants, whatever the button shows now.
+        func text(_ title: String) -> CGFloat { (title as NSString).size(withAttributes: [.font: primary.font ?? AppFont.body]).width }
+        let wanted = plan.shortTitle ? "Submit" : lastStep ? submitTitle : "Next"
+        return ceil(primary.fittingSize.width - text(primary.title) + text(wanted)) + padding
+    }
+
+    /// Cancel and Decline as a menu, for a footer too narrow for them.
+    private func showMoreMenu() {
+        var items: [NSMenuItem] = []
+        for button in [decline, cancel] where !button.isHidden {
+            let item = ClosureMenuItem(button.title) { [weak button] in button?.onPress?() }
+            item.toolTip = button.toolTip
+            item.isEnabled = button.isEnabled
+            items.append(item)
+        }
+        NSMenu.make(items).popUp(below: more)
+    }
+
+    /// The footer's choices folded into its menu, by title, for tests and VoiceOver checks.
+    var foldedChoices: [String] { more.isHidden ? [] : [decline, cancel].filter { !$0.isHidden }.map(\.title) }
 
     func update(_ item: AgentChatItem?, enabled: Bool) {
         primary.isEnabled = enabled
@@ -389,24 +469,44 @@ final class AgentQuestionView: ThemedView, NSTextFieldDelegate {
         let inset = Self.inset
         let width = max(1, bounds.width - inset * 2)
         let buttonY = bounds.height - 10 - 28
+        let plan = footerPlan(width: bounds.width)
+        let primaryTitle = plan.shortTitle ? "Submit" : lastStep ? submitTitle : "Next"
+        if primary.title != primaryTitle { primary.title = primaryTitle }
+        primary.setAccessibilityLabel(plan.shortTitle ? submitTitle : nil)
+        more.isHidden = !plan.collapsed
+        if plan.collapsed {
+            more.image = AppIcon.ellipsis.image(size: 14, scale: AppIcon.inlineScale)
+            cancel.frame = .zero
+            decline.frame = .zero
+        }
         // The footer's buttons line up from the trailing edge: the primary one, Back, Cancel,
-        // then the request's own Decline.
+        // then the request's own Decline, or the menu that holds those two.
         var x = bounds.width - (inset + AgentPanelMetrics.iconX - 4)
-        for (button, padding) in [(primary, 8), (back, 8), (cancel, 0), (decline, 8)] as [(PillButton, CGFloat)] {
-            guard !button.isHidden else { button.frame = NSRect(x: x, y: buttonY, width: 0, height: 28); continue }
-            let buttonWidth = ceil(button.fittingSize.width) + padding
+        for (button, padding) in footerButtons(plan) {
+            let buttonWidth = buttonWidth(button, padding: padding, plan: plan)
             x -= buttonWidth
             button.frame = NSRect(x: x, y: buttonY, width: buttonWidth, height: 28)
             x -= 6
         }
+        for button in [back, cancel, decline] where button.isHidden { button.frame = .zero }
+        // Hidden under the menu, Cancel and Decline stay out of the key loop and VoiceOver.
+        cancel.alphaValue = plan.collapsed ? 0 : 1
+        decline.alphaValue = plan.collapsed ? 0 : 1
+        cancel.setAccessibilityElement(!plan.collapsed)
+        decline.setAccessibilityElement(!plan.collapsed)
+        cancel.refusesFirstResponder = plan.collapsed
+        decline.refusesFirstResponder = plan.collapsed
         let textX = inset + AgentPanelMetrics.iconX
         var statusX = textX
+        // In a narrow footer the dots and hint sit on their own row, above the buttons.
+        let textY = plan.stacked ? buttonY - Self.stackedRow : buttonY
+        let textEnd = plan.stacked ? bounds.width - textX : x - 2
         if !steps.isHidden {
-            steps.frame = NSRect(x: textX, y: buttonY + 9, width: steps.preferredWidth, height: 10)
+            steps.frame = NSRect(x: textX, y: textY + 9, width: steps.preferredWidth, height: 10)
             statusX = steps.frame.maxX + 12
         }
-        status.frame = NSRect(x: statusX, y: buttonY + 6, width: max(0, x - 2 - statusX), height: 16)
-        let footerTop = bounds.height - Self.footerHeight
+        status.frame = NSRect(x: statusX, y: textY + 6, width: max(0, textEnd - statusX), height: 16)
+        let footerTop = bounds.height - footerHeight(for: plan)
         scroll.frame = NSRect(x: 0, y: inset, width: bounds.width, height: max(0, footerTop - inset))
         var height: CGFloat = 0
         for (index, block) in blocks.enumerated() {

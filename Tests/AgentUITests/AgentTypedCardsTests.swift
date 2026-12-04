@@ -121,8 +121,9 @@ final class AgentTypedCardsTests: XCTestCase {
         let broken = AgentChatItem(id: "todo", kind: .tool, text: "Updated plan", detail: #"{"steps":[{"id":"1","status":"pending"}]}"#,
                                    workContext: .init(itemType: "todo_list"))
         document.update([broken], omittedCount: 0)
+        document.rowStates = ["work:todo": AgentTimelineRowState(expanded: true)]
         document.reflow(viewportWidth: 700)
-        XCTAssertTrue(mounted(AgentTodoCardRow.self, in: document).isEmpty)
+        XCTAssertTrue(mounted(AgentTodoCardRow.self, in: document).isEmpty, "Not a card: a step of the work")
         let row = try XCTUnwrap(mounted(AgentActivityRow.self, in: document).first)
         row.restoreState(AgentTimelineRowState(toolExpandedIDs: ["todo"]))
         XCTAssertTrue(descendants(row).compactMap { $0 as? NSTextView }.contains { $0.string.contains(#""status":"pending""#) },
@@ -413,7 +414,23 @@ final class AgentTypedCardsTests: XCTestCase {
         let row = AgentErrorCardRow(frame: .zero)
         row.update([failure(" " + long)])
         place(row)
+        // A long message shows its start until "Show details" opens all of it.
+        XCTAssertEqual(row.bodyText.count, AgentErrorPresentation.summaryCharacters + 1)
+        XCTAssertTrue(row.showsDetailsButton)
+        row.toggleDetails()
+        place(row)
         XCTAssertEqual(row.bodyText.count, 4_096)
+    }
+
+    func testProviderJSONErrorsReadAsTheirMessage() {
+        let readable = AgentErrorPresentation.readable(#"API Error: 500 {"type":"error","error":{"type":"api_error","message":"Internal server error"}}"#)
+        XCTAssertEqual(readable.summary, "API Error: 500: Internal server error (api error)")
+        XCTAssertNotNil(readable.detail)
+        XCTAssertNil(AgentErrorPresentation.readable("Rate limited. Try again later.").detail)
+        let log = (1...200).map { "stderr line \($0)" }.joined(separator: "\n")
+        XCTAssertEqual(AgentErrorPresentation.readable(log).summary.split(separator: "\n").count, AgentErrorPresentation.summaryLines)
+        XCTAssertTrue(AgentNoticeRow.reportsError("Error: The provider returned a 500"))
+        XCTAssertFalse(AgentNoticeRow.reportsError("Agent interrupted."))
     }
 
     func testErrorCardIsDangerTintedAndMonospacesStackTraces() throws {
@@ -445,22 +462,17 @@ final class AgentTypedCardsTests: XCTestCase {
 
     // MARK: Folding
 
-    func testPlansTodosAndCompactionFoldIntoCompletedWork() throws {
+    func testPlansTheNewestTodosAndCompactionStandOutsideTheWork() throws {
         let document = AgentTranscriptDocument(frame: .zero)
         let items = [AgentChatItem(id: "user", kind: .user, text: "Plan it"),
+                     AgentChatItem(id: "read", kind: .tool, text: "Read", tool: .init(name: "Read", category: .read, status: .completed)),
                      plan("# Plan"), todo([step("1", "Do", "completed")]), compaction(),
                      AgentChatItem(id: "answer", kind: .assistant, text: "Done.")]
         document.update(items, omittedCount: 0, turns: [turn])
         document.reflow(viewportWidth: 700)
-        // The turn's newest plan stays visible below the fold; todos and compaction fold.
-        XCTAssertEqual(document.entryCount, 4, "user, Worked for, the plan, answer")
-        XCTAssertNotNil(document.frameForEntry("activity:plan"))
-        XCTAssertNil(document.frameForEntry("activity:todo"))
-        XCTAssertEqual(mounted(AgentPlanCardRow.self, in: document).count, 1)
-        var states = document.rowStates
-        states["work:user"] = AgentTimelineRowState(expanded: true)
-        document.rowStates = states
-        document.reflow(viewportWidth: 700)
+        // What the reader needs stays in view; only the read folds into a line.
+        XCTAssertEqual(document.entryCount, 6, "user, the line, the plan, the todo list, compaction, answer")
+        XCTAssertNotNil(document.frameForEntry("work:read"))
         XCTAssertNotNil(document.frameForEntry("activity:plan"))
         XCTAssertNotNil(document.frameForEntry("activity:todo"))
         XCTAssertNotNil(document.frameForEntry("activity:compact"))
@@ -469,12 +481,12 @@ final class AgentTypedCardsTests: XCTestCase {
         XCTAssertEqual(mounted(AgentCompactionRow.self, in: document).count, 1)
     }
 
-    func testAPlanAloneMakesATurnFoldable() {
+    func testAPlanAloneIsNoLineOfWork() {
         let document = AgentTranscriptDocument(frame: .zero)
         document.update([AgentChatItem(id: "user", kind: .user, text: "Plan"), plan("# Only a plan"),
                          AgentChatItem(id: "answer", kind: .assistant, text: "Here it is.")], omittedCount: 0, turns: [turn])
-        XCTAssertNotNil(document.frameForEntry("work:user"))
-        XCTAssertNotNil(document.frameForEntry("activity:plan"), "The plan stays visible below its folded turn")
+        XCTAssertEqual(document.entryCount, 3)
+        XCTAssertNotNil(document.frameForEntry("activity:plan"), "The plan shows as its card")
     }
 
     func testErrorCardsStayVisibleBelowAFoldedTurn() throws {
@@ -486,15 +498,15 @@ final class AgentTypedCardsTests: XCTestCase {
                      failure("Provider crashed")]
         document.update(items, omittedCount: 0, turns: [failed])
         document.reflow(viewportWidth: 700)
-        let work = try XCTUnwrap(document.frameForEntry("work:user"))
+        let work = try XCTUnwrap(document.frameForEntry("work:tool"))
         let error = try XCTUnwrap(document.frameForEntry("failure"))
         XCTAssertGreaterThan(error.minY, work.maxY)
         XCTAssertNil(document.frameForEntry("activity:tool"))
         XCTAssertEqual(mounted(AgentErrorCardRow.self, in: document).count, 1)
         var states = document.rowStates
-        states["work:user"] = AgentTimelineRowState(expanded: true)
+        states["work:tool"] = AgentTimelineRowState(expanded: true)
         document.rowStates = states
-        XCTAssertEqual(document.entryCount, 4, "user, Worked for, the tool, and the error once")
+        XCTAssertEqual(document.entryCount, 4, "user, the line, its step, and the error once")
     }
 
     // MARK: Measurement
@@ -542,6 +554,7 @@ final class AgentTypedCardsTests: XCTestCase {
         }
         document.update([thinking("Considering", done: false)], omittedCount: 0)
         var states = document.rowStates
+        states["work:r"] = AgentTimelineRowState(expanded: true)
         states["activity:r"] = AgentTimelineRowState(toolExpandedIDs: ["r"])
         document.rowStates = states
         document.reflow(viewportWidth: 700)

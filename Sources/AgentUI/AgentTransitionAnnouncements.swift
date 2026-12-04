@@ -70,6 +70,11 @@ struct AgentTransitionAnnouncements {
     }
 
     private static func failure(_ snapshot: AgentChatSnapshot, agent: String) -> String {
+        // A typed failure's sentence is written for people; older ones fall back to the notice.
+        if let typed = snapshot.turns?.last?.failure ?? snapshot.items.last(where: { $0.kind == .notice })?.failure,
+           !typed.message.isEmpty {
+            return typed.message
+        }
         guard let notice = snapshot.items.last(where: { $0.kind == .notice })?.text, !notice.isEmpty else { return "\(agent) failed." }
         return "\(agent) failed: " + String(notice.prefix(200))
     }

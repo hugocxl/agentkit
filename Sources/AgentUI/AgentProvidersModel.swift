@@ -31,12 +31,20 @@ public final class AgentProvidersModel: ObservableObject {
     @Published public private(set) var isChecking = false
     /// Why the last change to a field failed, until it is changed again.
     @Published public private(set) var errors: [Field: String] = [:]
+    /// The sign-ins AgentKit started and waits to see finish, by provider ID.
+    @Published public private(set) var signIns: [String: AgentSignInProgress] = [:]
 
     private var saving: Task<Void, Never>?
     private var pendingSaves = 0
     private var monitor: Task<Void, Never>?
     private var monitors = 0
+    private var activation: NSObjectProtocol?
+    private var lastRecheck = Date.distantPast
     private var modelLoads: [String: Task<Void, Never>] = [:]
+    private var checking: Task<Void, Never>?
+    private var signInWatchers: [String: AgentPathWatcher] = [:]
+    /// Opens a sign-in in Terminal and returns the file its exit status is written to; tests replace it.
+    var openTerminal: @MainActor (String) -> URL? = { AgentTerminalLauncher.open($0) }
 
     public init(_ management: AgentProviderManagement, runCommand: ((String) -> Void)? = nil) {
         self.management = management
@@ -45,8 +53,11 @@ public final class AgentProvidersModel: ObservableObject {
 
     deinit {
         monitor?.cancel()
+        checking?.cancel()
         saving?.cancel()
         modelLoads.values.forEach { $0.cancel() }
+        signInWatchers.values.forEach { $0.cancel() }
+        if let activation { NotificationCenter.default.removeObserver(activation) }
     }
 
     // MARK: Reading
@@ -71,20 +82,25 @@ public final class AgentProvidersModel: ObservableObject {
         }
     }
 
-    /// Reads the providers now and again while something observes them: often while a
-    /// check, install or update runs or a provider waits for its first check, else every
-    /// 10 seconds. Balance each call with `stopMonitoring()`.
+    /// Reads the providers now, then each time the backend says they changed, and checks the
+    /// ones that need attention again whenever the app becomes active, as signing in and
+    /// installing happen in Terminal or a browser. Nothing reads on a timer. Balance each
+    /// call with `stopMonitoring()`.
     public func startMonitoring() {
         monitors += 1
         guard monitor == nil else { return }
+        let changes = management.changes?()
         monitor = Task { [weak self] in
             await self?.reload()
-            while !Task.isCancelled {
-                guard let busy = self?.isBusy else { return }
-                try? await Task.sleep(for: .seconds(busy ? 1.5 : 10))
-                guard !Task.isCancelled else { return }
-                await self?.reload()
+            guard let changes else { return }
+            for await _ in changes {
+                guard let self, !Task.isCancelled else { return }
+                await self.reload()
             }
+        }
+        activation = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil,
+                                                            queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.recheck() }
         }
     }
 
@@ -93,28 +109,108 @@ public final class AgentProvidersModel: ObservableObject {
         guard monitors == 0 else { return }
         monitor?.cancel()
         monitor = nil
+        if let activation { NotificationCenter.default.removeObserver(activation) }
+        activation = nil
     }
 
-    private var isBusy: Bool {
-        guard let state else { return true }
-        return isChecking || state.maintenance.contains(where: \.isRunning)
-            || state.settings.providers.contains { $0.enabled && state.health($0.id) == nil }
+    /// The moment a sign-in or install made elsewhere may have finished, such as the app or
+    /// the settings window becoming active again: reads the providers, and checks again the
+    /// ones waiting for a sign-in or that can't start. At most once every few seconds, so
+    /// switching windows back and forth doesn't run the CLIs each time.
+    public func recheck() {
+        guard state != nil, Date().timeIntervalSince(lastRecheck) > Self.recheckSpacing else { return }
+        lastRecheck = Date()
+        let ids = Set(signIns.keys).union(providers.filter { provider in
+            provider.enabled && presentation(provider.id).map { $0.level == .blocked } == true
+        }.map(\.id))
+        Task { [weak self] in
+            await self?.reload()
+            guard !ids.isEmpty else { return }
+            await self?.checkOnly(ids)
+        }
+    }
+
+    static let recheckSpacing: TimeInterval = 5
+
+    /// Checks the providers with these IDs, or every one when the backend can't check a few.
+    private func checkOnly(_ ids: Set<String>) async {
+        let next: AgentProvidersState?
+        if let checkProviders = management.checkProviders {
+            next = try? await checkProviders(ids)
+        } else {
+            next = try? await management.check()
+        }
+        guard let next else { return }
+        if pendingSaves == 0 { apply(next) }
     }
 
     /// Checks every enabled provider's CLI, version and sign-in now.
     public func check() {
         guard !isChecking else { return }
         isChecking = true
-        Task { [weak self, management] in
+        errors[.providers] = nil
+        checking = Task { [weak self, management] in
             do {
                 let next = try await management.check()
+                guard !Task.isCancelled else { return }
                 self?.isChecking = false
+                self?.checking = nil
                 if self?.pendingSaves == 0 { self?.apply(next) }
             } catch {
+                guard !Task.isCancelled else { return }
                 self?.isChecking = false
+                self?.checking = nil
                 self?.errors[.providers] = error.localizedDescription
             }
         }
+    }
+
+    /// Stops waiting for a check that takes too long; the last results stay.
+    public func cancelCheck() {
+        checking?.cancel()
+        checking = nil
+        isChecking = false
+    }
+
+    /// The provider's state with the one action that moves it on, as every row and page shows it.
+    public func presentation(_ id: String) -> AgentProviderStatusPresentation? {
+        guard let provider = provider(id) else { return nil }
+        let status = AgentProviderSummary.presentation(provider, health: health(id), run: maintenance(id), checking: isChecking)
+        guard let signIn = signIns[id], provider.enabled, health(id)?.installed != false else { return status }
+        return signIn.presentation(provider)
+    }
+
+    /// Takes a status's action: signs in, installs, updates, checks again or turns the provider on.
+    public func perform(_ action: AgentProviderStatusPresentation.Action, for id: String) {
+        switch action {
+        case .signIn: signIn(id)
+        case .install: install(id)
+        case .update: updateCLI(id)
+        case .checkAgain: check()
+        case .turnOn: update(id) { $0.enabled = true }
+        }
+    }
+
+    /// Whether the provider can move by `offset` places in the list.
+    public func canMoveProvider(_ id: String, by offset: Int) -> Bool {
+        guard let index = providers.firstIndex(where: { $0.id == id }) else { return false }
+        return providers.indices.contains(index + offset)
+    }
+
+    /// Moves a provider up or down the list: the order the model menu offers them, and the
+    /// order a new conversation falls back through when the last one chosen can't run.
+    public func moveProvider(_ id: String, by offset: Int) {
+        guard canMoveProvider(id, by: offset) else { return }
+        save { settings in
+            guard let index = settings.providers.firstIndex(where: { $0.id == id }) else { return }
+            settings.providers.swapAt(index, index + offset)
+        }
+    }
+
+    /// Whether a variable holds a credential, which settings mask until revealed.
+    public nonisolated static func isSecret(_ name: String) -> Bool {
+        let upper = name.uppercased()
+        return ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH"].contains { upper.contains($0) }
     }
 
     /// Checks `config` as it would run, saved or not, changing nothing; nil when the
@@ -125,8 +221,12 @@ public final class AgentProvidersModel: ObservableObject {
 
     private func apply(_ next: AgentProvidersState) {
         let changed = state?.settings != next.settings
+        // A backend that tells its changes tells open conversations too; one that doesn't
+        // leaves settings to say a check found something new.
+        let checked = management.changes == nil && state?.health != next.health
         if state != next { state = next }
-        if changed { NotificationCenter.default.post(name: .agentProviderSettingsDidChange, object: nil) }
+        if changed || checked { NotificationCenter.default.post(name: .agentProviderSettingsDidChange, object: nil) }
+        followSignIns()
     }
 
     // MARK: Saving
@@ -138,7 +238,7 @@ public final class AgentProvidersModel: ObservableObject {
         guard var next = state else { return false }
         change(&next.settings)
         guard next.settings != state?.settings else { return true }
-        do { try next.settings.validate() } catch {
+        do { try next.settings.validate(replacing: state?.settings ?? next.settings) } catch {
             errors[field] = "That setting isn't valid. Check names, folders and numbers."
             return false
         }
@@ -156,7 +256,12 @@ public final class AgentProvidersModel: ObservableObject {
             self.pendingSaves -= 1
             switch result {
             case .success(let saved):
-                if self.pendingSaves == 0 { self.apply(saved) }
+                if self.pendingSaves == 0 {
+                    self.apply(saved)
+                    // The change was announced as it showed, before the backend had it, so a
+                    // conversation reading the providers then may have read the old ones.
+                    NotificationCenter.default.post(name: .agentProviderSettingsDidChange, object: nil)
+                }
             case .failure(let error):
                 self.errors[field] = error.localizedDescription
                 if self.pendingSaves == 0 { await self.reload() }
@@ -192,7 +297,9 @@ public final class AgentProvidersModel: ObservableObject {
         modelsUnavailable.remove(id)
     }
 
-    /// How often each provider's version and sign-in are checked, in seconds; 0 checks only when asked.
+    /// How old a provider's last check may be before reading the providers checks it again,
+    /// in seconds; 0 checks only when asked. AgentKit's settings don't offer it, as sign-ins
+    /// and installs are noticed as they happen; a host may.
     public func setHealthCheckInterval(_ seconds: Int) {
         save { $0.healthCheckInterval = seconds }
     }
@@ -227,7 +334,8 @@ public final class AgentProvidersModel: ObservableObject {
     public func setVariable(_ name: String, value: String, for id: String) -> Bool {
         let name = name.trimmingCharacters(in: .whitespaces)
         guard name.range(of: #"^[A-Za-z_][A-Za-z0-9_]*$"#, options: .regularExpression) != nil else {
-            errors[.variables] = "A name has letters, digits and underscores, and doesn't start with a digit."
+            errors[.variables] = name.isEmpty ? "Enter the variable's name, such as HTTPS_PROXY."
+                : "“\(name)” can't be a variable name. Use letters, digits and underscores, not starting with a digit."
             return false
         }
         let entry = AgentProviderVariable(name: name, value: value)
@@ -278,12 +386,75 @@ public final class AgentProvidersModel: ObservableObject {
     /// The command that signs `id` in, when its last check found one.
     public func signInCommand(_ id: String) -> String? { health(id)?.signInCommand }
 
-    /// Runs the provider's sign-in where the person can type. False when it has none.
+    /// Runs the provider's sign-in where the person can type, then waits for it: the status
+    /// says so until the provider's check finds it signed in, which a change in its sign-in
+    /// folder, Terminal closing the sign-in, or the app becoming active again starts. False
+    /// when it has no sign-in command.
     @discardableResult
     public func signIn(_ id: String) -> Bool {
         guard let command = signInCommand(id) else { return false }
-        if let runCommand { runCommand(command) } else { AgentTerminalLauncher.open(command) }
+        return signIn(id, command: command)
+    }
+
+    /// Runs `command` to sign `id` in and waits for it, as `signIn(_:)` does, for a provider
+    /// not checked yet, such as one just added whose form's check found the command.
+    @discardableResult
+    func signIn(_ id: String, command: String) -> Bool {
+        guard provider(id) != nil else { return false }
+        signInWatchers.removeValue(forKey: id)?.cancel()
+        let current = health(id).flatMap { $0.auth == .signedIn ? $0.email ?? $0.account ?? "" : nil }
+        if let runCommand {
+            runCommand(command)
+            signIns[id] = AgentSignInProgress(place: "the terminal", replacing: current)
+        } else {
+            signIns[id] = AgentSignInProgress(place: "Terminal", replacing: current)
+            if let exit = openTerminal(command) { watchExit(exit, of: id) }
+        }
         return true
+    }
+
+    /// Stops waiting for a sign-in; whatever runs in the terminal goes on.
+    public func cancelSignIn(_ id: String) {
+        signInWatchers.removeValue(forKey: id)?.cancel()
+        signIns[id] = nil
+    }
+
+    /// Follows the file Terminal writes the sign-in's exit status to once it ends.
+    private func watchExit(_ url: URL, of id: String) {
+        signInWatchers[id] = AgentPathWatcher(paths: [url.path], delay: .milliseconds(50)) { [weak self] _ in
+            let status = (try? String(contentsOf: url, encoding: .utf8)).flatMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            Task { @MainActor [weak self] in await self?.signInEnded(id, status: status) }
+        }
+    }
+
+    /// The sign-in in Terminal ended: its provider is checked now, and if it still isn't
+    /// signed in, the status says so instead of waiting on.
+    func signInEnded(_ id: String, status: Int32?) async {
+        signInWatchers.removeValue(forKey: id)?.cancel()
+        guard signIns[id] != nil else { return }
+        signIns[id]?.phase = .checking
+        await checkOnly([id])
+        guard signIns[id] != nil else { return }
+        // Signed in again to the same account, as switching back does: that is done too.
+        if health(id)?.auth == .signedIn { return cancelSignIn(id) }
+        let name = provider(id)?.agentName ?? "The agent"
+        signIns[id]?.phase = .unfinished(status == 0 || status == nil
+            ? "The sign-in in Terminal ended, but \(name) still isn't signed in. Sign in again to retry."
+            : "The sign-in in Terminal ended with an error. Its window says why; sign in again to retry.")
+    }
+
+    /// Ends the waits whose provider is now signed in, and says so.
+    private func followSignIns() {
+        for (id, signIn) in signIns {
+            guard let health = health(id), health.installed, health.auth != .signedOut,
+                  signIn.replacing == nil || (health.email ?? health.account ?? "") != signIn.replacing else { continue }
+            cancelSignIn(id)
+            guard let provider = provider(id) else { continue }
+            let who = health.email.map { " as \($0)" } ?? ""
+            NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+                                 userInfo: [.announcement: "\(provider.title) is signed in\(who).",
+                                            .priority: NSAccessibilityPriorityLevel.high.rawValue])
+        }
     }
 
     // MARK: Models
@@ -380,17 +551,71 @@ public final class AgentProvidersModel: ObservableObject {
     }
 }
 
+/// A sign-in AgentKit started and waits to see finish.
+public struct AgentSignInProgress: Equatable, Sendable {
+    public enum Phase: Equatable, Sendable {
+        /// Running where the person types, such as in Terminal or a browser it opened.
+        case waiting
+        /// The sign-in ended, and the provider is being checked.
+        case checking
+        /// The sign-in ended without the provider being signed in, with why.
+        case unfinished(String)
+    }
+
+    public var phase = Phase.waiting
+    /// Where it runs, as the status says it: "Terminal", or "the terminal" of the host.
+    public var place: String
+    /// Who was signed in when it started, as when switching accounts; nil when no one was.
+    public var replacing: String?
+
+    public init(phase: Phase = .waiting, place: String, replacing: String? = nil) {
+        self.phase = phase
+        self.place = place
+        self.replacing = replacing
+    }
+
+    /// What the provider's status says while it lasts.
+    public func presentation(_ provider: AgentProviderConfig) -> AgentProviderStatusPresentation {
+        switch phase {
+        case .waiting:
+            return .init(level: .pending, title: "Waiting for sign-in…", detail: guidance(provider), isBusy: true)
+        case .checking:
+            return .init(level: .pending, title: "Checking sign-in…", detail: "", isBusy: true)
+        case .unfinished(let reason):
+            return .init(level: .blocked, title: "Needs sign-in", detail: reason, action: .signIn)
+        }
+    }
+
+    /// What to do where the sign-in runs, as each CLI asks it.
+    func guidance(_ provider: AgentProviderConfig) -> String {
+        switch provider.kind {
+        case .gemini, .antigravity:
+            return "In \(place), choose to sign in with Google, then finish in your browser. This updates by itself."
+        case .openCode:
+            return "In \(place), choose a model provider and enter its key. This updates by itself."
+        default:
+            return "Finish in \(place) or the browser page it opens. This updates by itself."
+        }
+    }
+}
+
 /// Runs a command in Terminal, for hosts without a terminal of their own.
 enum AgentTerminalLauncher {
+    /// Opens `command` in Terminal; returns the file its exit status is written to once it
+    /// ends, so settings notice a sign-in closed without finishing.
     @MainActor
-    static func open(_ command: String) {
+    @discardableResult
+    static func open(_ command: String) -> URL? {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("AgentKit-\(UUID().uuidString)", isDirectory: true)
         let script = folder.appendingPathComponent("Sign In.command")
+        let exit = folder.appendingPathComponent("exit-status")
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try "#!/bin/zsh -l\n\(command)\n".write(to: script, atomically: true, encoding: .utf8)
+            let quoted = "'" + exit.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+            try "#!/bin/zsh -l\n\(command)\nprint -r -- $? > \(quoted)\n".write(to: script, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
             NSWorkspace.shared.open(script)
+            return exit
         } catch {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(command, forType: .string)
@@ -398,6 +623,7 @@ enum AgentTerminalLauncher {
             alert.messageText = "Run this in Terminal to sign in"
             alert.informativeText = "\(command)\n\nThe command was copied."
             alert.runModal()
+            return nil
         }
     }
 }

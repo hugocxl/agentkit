@@ -182,7 +182,7 @@ final class AgentResponseTemplate: AgentResponseSection {
         icon.contentTintColor = theme.fgMuted
         iconBox.layer?.backgroundColor = theme.bg.cgColor
         iconBox.layer?.borderColor = theme.border.withAlphaComponent(0.7).cgColor
-        layer?.backgroundColor = theme.fg.withAlphaComponent(0.035).cgColor
+        layer?.backgroundColor = theme.fg(alpha: 0.035).cgColor
         layer?.borderColor = theme.border.withAlphaComponent(0.7).cgColor
         use.setTitleColor(theme.fg)
         use.toolTip = "Add “\(template.prompt)” to the message"

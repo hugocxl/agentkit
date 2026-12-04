@@ -51,7 +51,14 @@ enum AgentMarkdown {
     static func render(_ blocks: [Block], theme: AgentTheme, fileLinks: Bool = false, references: [String: String] = [:], compact: Bool = false, lineBreaks: Bool = false, listIndents suppliedListIndents: [Int: CGFloat] = [:], rawHTML: Bool = false, cache: AgentMarkdownRenderCache? = nil) -> NSAttributedString {
         let colors = AgentMarkdownPalette(theme: theme)
         let output = NSMutableAttributedString(string: "")
-        let listIndents = AgentListLayout.indents(blocks, font: AgentFont.system(compact ? 12 : 14, weight: .light)).merging(suppliedListIndents) { _, supplied in supplied }
+        // A response's sections arrive with every list item's indent, resolved once over the
+        // whole message; only text rendered on its own resolves them here.
+        let suppliesAll = blocks.indices.allSatisfy { index in
+            if case .list = blocks[index] { return suppliedListIndents[index] != nil }
+            return true
+        }
+        let listIndents = suppliesAll ? suppliedListIndents
+            : AgentListLayout.indents(blocks, font: AgentFont.system(compact ? 12 : 14, weight: .light)).merging(suppliedListIndents) { _, supplied in supplied }
         let context = AgentMarkdownRenderCache.Context(palette: theme.palette, scheme: theme.scheme, fileLinks: fileLinks, references: references,
                                                        compact: compact, lineBreaks: lineBreaks, rawHTML: rawHTML, listIndents: listIndents,
                                                        revision: AgentTextScale.revision)
@@ -97,20 +104,20 @@ enum AgentMarkdown {
                 let markerFont = marker.hasSuffix(".") ? AgentFont.digits(compact ? 12 : 14, weight: .light) : AgentFont.system(compact ? 12 : 14, weight: .light)
                 let markerWidth = ((marker + " ") as NSString).size(withAttributes: [.font: markerFont]).width
                 paragraph.firstLineHeadIndent = paragraph.headIndent - markerWidth
-                paragraph.tabStops = [NSTextTab(textAlignment: .left, location: paragraph.headIndent)]
+                paragraph.tabStops = [NSTextTab(textAlignment: .natural, location: paragraph.headIndent)]
                 if blockIndex > 0, case .list(_, _, let previousDepth, let previousStructure) = blocks[blockIndex - 1], previousDepth == depth, structure?.id == previousStructure?.id {
                     paragraph.paragraphSpacingBefore = structure?.isLoose == true ? (compact ? 8 : AgentMarkdownLayout.blockGap) : (compact ? AgentMarkdownLayout.compactListGap : 4)
                 }
                 let item = NSMutableAttributedString(string: marker + "\t", attributes: [.font: markerFont, .foregroundColor: compact ? colors.muted : colors.body])
                 if AgentListBullet.recognizes(marker) {
                     paragraph.firstLineHeadIndent = paragraph.headIndent - 20
-                    paragraph.tabStops = [NSTextTab(textAlignment: .left, location: paragraph.headIndent)]
+                    paragraph.tabStops = [NSTextTab(textAlignment: .natural, location: paragraph.headIndent)]
                     item.addAttributes([.agentListBullet: compact ? colors.muted : colors.body, .foregroundColor: NSColor.clear], range: NSRange(location: 0, length: 1))
                 }
                 if let state = AgentTaskCheckbox.state(marker: marker, dark: !theme.palette.isLight) {
                     let gutter = AgentListLayout.gutter(structure: structure, blocks: blocks, font: markerFont)
                     paragraph.firstLineHeadIndent = paragraph.headIndent - gutter
-                    paragraph.tabStops = [NSTextTab(textAlignment: .left, location: paragraph.headIndent - gutter + AgentTaskCheckbox.textInset(font: markerFont))]
+                    paragraph.tabStops = [NSTextTab(textAlignment: .natural, location: paragraph.headIndent - gutter + AgentTaskCheckbox.textInset(font: markerFont))]
                     // The checkbox is painted separately; its copyable Unicode character
                     // must not enlarge the line through a fallback symbol font.
                     item.addAttributes([.agentTaskCheckbox: state, .foregroundColor: NSColor.clear, .font: AgentFont.system(1), .agentMarkdownLineFont: markerFont], range: NSRange(location: 0, length: 1))
@@ -140,7 +147,7 @@ enum AgentMarkdown {
                 }
                 code.append(NSAttributedString(string: content.isEmpty ? " " : content,
                     attributes: [.font: AgentFont.mono(12), .foregroundColor: theme.fg]))
-                code.addAttribute(.agentCodeBackground, value: theme.fg.withAlphaComponent(0.045),
+                code.addAttribute(.agentCodeBackground, value: theme.fg(alpha: 0.045),
                                   range: NSRange(location: 0, length: code.length))
                 text = code
             case .quote(let content):
@@ -192,6 +199,7 @@ enum AgentMarkdown {
                 part.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: part.length))
             }
             if rawHTML { AgentInlineHTML.applyBaseDirection(to: part) }
+            if !block.isCodeLike { AgentWritingDirection.resolve(part) }
             if block.isCodeLike {
                 let first = (part.string as NSString).paragraphRange(for: NSRange(location: 0, length: 0))
                 let firstStyle = paragraph.mutableCopy() as? NSMutableParagraphStyle ?? paragraph
@@ -241,7 +249,7 @@ enum AgentMarkdown {
         let math = AgentMarkdownMath.extract(text)
         // Assistant HTML becomes Markdown and placeholders before Foundation sees the source.
         let html = rawHTML ? AgentInlineHTML.extract(math.text) : AgentInlineHTML.Extraction(text: math.text)
-        let text = AgentMarkdownSource.inlineSource(AgentMarkdownWhitespace.prepare(AgentMarkdownReferences.resolve(html.text, definitions: references)))
+        let text = AgentMarkdownSource.inlineSource(AgentMarkdownWhitespace.prepare(escapingSingleTildes(escapingLiteralUnderscores(AgentMarkdownReferences.resolve(html.text, definitions: references)))))
         var options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         options.appliesSourcePositionAttributes = true
         let labels = AgentMarkdownSource.InlineLabels(text)
@@ -353,6 +361,7 @@ enum AgentMarkdown {
                 result.append(NSAttributedString(string: value, attributes: attributes))
             }
         }
+        AgentMarkdownCJK.applyEmphasis(to: result, source: text)
         if normalizeWhitespace { result.setAttributedString(AgentMarkdownWhitespace.collapse(result, lineBreaks: lineBreaks)) }
         AgentMarkdownMath.substitute(math.spans, in: result, theme: theme)
         AgentInlineHTML.apply(html.pairs, to: result, theme: theme)
@@ -386,6 +395,170 @@ extension AgentMarkdown {
         let lowered = text.lowercased()
         return ["http://", "https://", "mailto:", "www."].contains { lowered.hasPrefix($0) }
     }
+
+    /// Python's special names, which CommonMark would read as strong emphasis: `__init__`.
+    nonisolated static let dunderNames: Set<String> = [
+        "init", "main", "name", "file", "dict", "doc", "all", "slots", "class", "module", "repr", "str", "call",
+        "enter", "exit", "aenter", "aexit", "len", "iter", "next", "getattr", "getattribute", "setattr", "getitem",
+        "setitem", "eq", "hash", "new", "del", "version", "future", "pycache", "post_init", "init_subclass", "builtins",
+        "tests", "mocks", "snapshots", "fixtures", "dirname", "filename",
+    ]
+
+    /// `source` with the underscores of paths and special names escaped, outside code spans,
+    /// link destinations and autolinks: `src/__tests__/a_b.ts` and `__init__` are written
+    /// out, not read as emphasis. A word wrapped whole in underscores keeps its emphasis.
+    nonisolated static func escapingLiteralUnderscores(_ source: String) -> String {
+        guard source.contains("__") || source.contains("_") && source.contains("/") else { return source }
+        var output = ""
+        output.reserveCapacity(source.utf8.count + 8)
+        var word = ""
+        func flushWord() {
+            defer { word = "" }
+            guard word.contains("_"), isLiteralUnderscoreWord(word) else { output += word; return }
+            let characters = Array(word)
+            // Underscores opening and closing a whole path are its emphasis; a special name's are its own.
+            var leading = 0, trailing = characters.count
+            if characters.first == "_" || characters.first == "*", !isDunder(word) {
+                let last = characters.lastIndex { !".,;:!?)".contains($0) } ?? characters.count - 1
+                if characters[last] == characters[0] {
+                    while leading < characters.count, characters[leading] == characters[0] { leading += 1 }
+                    trailing = last + 1
+                    while trailing > leading, characters[trailing - 1] == characters[0] { trailing -= 1 }
+                }
+            }
+            for (index, character) in characters.enumerated() {
+                if character == "_", index >= leading, index < trailing, index == 0 || characters[index - 1] != "\\" { output += "\\_" }
+                else { output.append(character) }
+            }
+        }
+        let characters = Array(source)
+        var index = 0
+        while index < characters.count {
+            let character = characters[index]
+            if character.isWhitespace {
+                flushWord(); output.append(character); index += 1; continue
+            }
+            switch character {
+            case "`":
+                flushWord()
+                var count = 0
+                while index + count < characters.count, characters[index + count] == "`" { count += 1 }
+                var end = index + count
+                var closing: Int?
+                while end < characters.count {
+                    guard characters[end] == "`" else { end += 1; continue }
+                    var length = 0
+                    while end + length < characters.count, characters[end + length] == "`" { length += 1 }
+                    if length == count { closing = end + length; break }
+                    end += length
+                }
+                let stop = closing ?? index + count
+                output += String(characters[index..<stop]); index = stop
+            case "]" where index + 1 < characters.count && characters[index + 1] == "(":
+                word.append("]")
+                flushWord()
+                var end = index + 2, depth = 1
+                while end < characters.count, depth > 0, !characters[end].isNewline {
+                    if characters[end] == "\\" { end += 1 } else if characters[end] == "(" { depth += 1 } else if characters[end] == ")" { depth -= 1 }
+                    end += 1
+                }
+                end = min(end, characters.count)
+                output += String(characters[(index + 1)..<end]); index = end
+            case "<":
+                var end = index + 1
+                while end < characters.count, characters[end] != ">", characters[end] != "<", !characters[end].isWhitespace { end += 1 }
+                if end < characters.count, characters[end] == ">", characters[index..<end].contains(where: { $0 == ":" || $0 == "@" }) {
+                    flushWord()
+                    output += String(characters[index...end]); index = end + 1
+                } else { word.append(character); index += 1 }
+            case "[", "(":
+                // A label or parenthesis starts a word of its own.
+                flushWord(); output.append(character); index += 1
+            default:
+                word.append(character); index += 1
+            }
+        }
+        flushWord()
+        return output
+    }
+
+    /// A path (`a/b_c`, `x/__init__.py`), a file name with a special name (`__init__.py`), or a
+    /// special name (`__main__`), possibly followed by punctuation or a call's parentheses.
+    nonisolated static func isLiteralUnderscoreWord(_ word: String) -> Bool {
+        let core = word.trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!?)*\"'"))
+        // Bare web addresses become links as written, so they keep their underscores unescaped.
+        if core.contains("://") || core.lowercased().hasPrefix("www.") { return false }
+        return core.contains("/") || isDunder(word)
+    }
+
+    /// A Python special name such as `__init__`, `__main__.py` or `__init__()`.
+    nonisolated static func isDunder(_ word: String) -> Bool {
+        var name = word.trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!?*\"'"))
+        if name.hasSuffix("()") { name.removeLast(2) }
+        name = name.trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!?)*\"'"))
+        if let dot = name.lastIndex(of: "."), name[name.index(after: dot)...].allSatisfy({ $0.isLetter || $0.isNumber }) {
+            name = String(name[..<dot])
+        }
+        guard name.hasPrefix("__"), name.hasSuffix("__"), name.count > 4 else { return false }
+        return dunderNames.contains(String(name.dropFirst(2).dropLast(2)))
+    }
+
+    /// `source` with each lone `~` escaped, outside code spans, link destinations and
+    /// autolinks. Strikethrough takes `~~`: a single tilde means "about" (`~5 min`, `vs~3x`),
+    /// and Foundation would strike everything between two of them.
+    nonisolated static func escapingSingleTildes(_ source: String) -> String {
+        guard source.contains("~") else { return source }
+        let characters = Array(source)
+        var output = ""
+        output.reserveCapacity(characters.count + 8)
+        var index = 0
+        func run(of character: Character, from start: Int) -> Int {
+            var end = start
+            while end < characters.count, characters[end] == character { end += 1 }
+            return end - start
+        }
+        while index < characters.count {
+            let character = characters[index]
+            switch character {
+            case "\\" where index + 1 < characters.count:
+                output.append(character); output.append(characters[index + 1]); index += 2
+            case "`":
+                // A code span is copied whole; an unmatched run is ordinary text.
+                let count = run(of: "`", from: index)
+                var end = index + count
+                var closing: Int?
+                while end < characters.count {
+                    guard characters[end] == "`" else { end += 1; continue }
+                    let length = run(of: "`", from: end)
+                    if length == count { closing = end + length; break }
+                    end += length
+                }
+                let stop = closing ?? index + count
+                output += String(characters[index..<stop]); index = stop
+            case "]" where index + 1 < characters.count && characters[index + 1] == "(":
+                var end = index + 2, depth = 1
+                while end < characters.count, depth > 0, !characters[end].isNewline {
+                    if characters[end] == "\\" { end += 1 } else if characters[end] == "(" { depth += 1 } else if characters[end] == ")" { depth -= 1 }
+                    end += 1
+                }
+                end = min(end, characters.count)
+                output += String(characters[index..<end]); index = end
+            case "<":
+                var end = index + 1
+                while end < characters.count, characters[end] != ">", characters[end] != "<", !characters[end].isWhitespace { end += 1 }
+                if end < characters.count, characters[end] == ">", characters[index..<end].contains(where: { $0 == ":" || $0 == "@" }) {
+                    output += String(characters[index...end]); index = end + 1
+                } else { output.append(character); index += 1 }
+            case "~":
+                let count = run(of: "~", from: index)
+                output += count == 1 ? "\\~" : String(repeating: "~", count: count)
+                index += count
+            default:
+                output.append(character); index += 1
+            }
+        }
+        return output
+    }
 }
 
 private extension NSAttributedString.Key {
@@ -413,7 +586,18 @@ private final class AgentTextLayoutManager: NSLayoutManager, NSLayoutManagerDele
         let startTime: CFTimeInterval
     }
 
-    static let fadeDuration: CFTimeInterval = 0.14
+    /// How long one word takes to fade in.
+    static let fadeDuration: CFTimeInterval = 0.2
+    /// The longest a streamed chunk's words are spread over. Updates arrive about every 80 ms;
+    /// spreading a chunk's words over the time until the next one turns a chunk that would pop
+    /// in at once into a steady reveal, without holding any text back.
+    static let maxStagger: CFTimeInterval = 0.1
+    /// The most time between two words' fades.
+    static let wordStep: CFTimeInterval = 0.02
+    /// Most fading spans one chunk makes: longer chunks fade in groups of words.
+    static let maxWordGroups = 24
+    /// A chunk longer than this, such as a row mounted mid-stream, fades in as one.
+    static let maxStaggeredLength = 2_000
 
     /// Off while the text streams, so half-written link hosts are never looked up.
     var fetchesFavicons = true
@@ -421,8 +605,9 @@ private final class AgentTextLayoutManager: NSLayoutManager, NSLayoutManagerDele
     var iconTheme: AgentTheme?
     /// Where link icons come from; tests stand in their own.
     var favicons: AgentLinkFavicon?
-    /// Newly streamed character ranges currently fading in; empty when idle.
+    /// Newly streamed character ranges currently fading in, in text order; empty when idle.
     private(set) var activeFades: [FadeSpan] = []
+    private var lastFadeTime: CFTimeInterval?
     override init() {
         super.init()
         // Rich-text rows ensure layout when measured. Background TextKit work
@@ -432,6 +617,7 @@ private final class AgentTextLayoutManager: NSLayoutManager, NSLayoutManagerDele
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
+    /// Fades `range` in word by word, spread over about the time since the last chunk.
     func addFade(range: NSRange, now: CFTimeInterval = CACurrentMediaTime()) {
         guard range.length > 0 else { return }
         activeFades.removeAll { now - $0.startTime >= Self.fadeDuration || $0.range.location >= range.location }
@@ -440,11 +626,49 @@ private final class AgentTextLayoutManager: NSLayoutManager, NSLayoutManagerDele
             activeFades[index] = FadeSpan(range: clamped, startTime: activeFades[index].startTime)
         }
         activeFades.removeAll { $0.range.length <= 0 }
-        activeFades.append(FadeSpan(range: range, startTime: now))
+        let interval = lastFadeTime.map { now - $0 } ?? Self.maxStagger
+        lastFadeTime = now
+        guard range.length <= Self.maxStaggeredLength, let string = textStorage?.string as NSString?,
+              NSMaxRange(range) <= string.length else {
+            activeFades.append(FadeSpan(range: range, startTime: now))
+            return
+        }
+        let groups = Self.wordGroups(in: string, range: range, limit: Self.maxWordGroups)
+        // Chunks closer together than the shortest spread overlap: earlier words keep their turns.
+        let spread = min(Self.maxStagger, max(Self.maxStagger * 0.4, interval * 0.9))
+        let step = groups.count > 1 ? min(Self.wordStep, spread / CFTimeInterval(groups.count - 1)) : 0
+        for (index, group) in groups.enumerated() {
+            activeFades.append(FadeSpan(range: group, startTime: now + CFTimeInterval(index) * step))
+        }
+    }
+
+    /// `range` cut into words, each with the space after it, merged into at most `limit` groups.
+    nonisolated static func wordGroups(in string: NSString, range: NSRange, limit: Int) -> [NSRange] {
+        var words: [NSRange] = []
+        var start = range.location
+        var inSpace = false, hasWord = false
+        let spaces = CharacterSet.whitespacesAndNewlines
+        for index in range.location..<NSMaxRange(range) {
+            let isSpace = Unicode.Scalar(string.character(at: index)).map { spaces.contains($0) } ?? false
+            if !isSpace, inSpace, hasWord {
+                words.append(NSRange(location: start, length: index - start))
+                start = index
+            }
+            if !isSpace { hasWord = true }
+            inSpace = isSpace
+        }
+        words.append(NSRange(location: start, length: NSMaxRange(range) - start))
+        guard words.count > limit, limit > 0 else { return words }
+        let size = (words.count + limit - 1) / limit
+        return stride(from: 0, to: words.count, by: size).map { first in
+            let last = words[min(words.count, first + size) - 1]
+            return NSRange(location: words[first].location, length: NSMaxRange(last) - words[first].location)
+        }
     }
 
     func clearFades() {
         activeFades.removeAll(keepingCapacity: false)
+        lastFadeTime = nil
     }
 
     @discardableResult
@@ -470,8 +694,8 @@ private final class AgentTextLayoutManager: NSLayoutManager, NSLayoutManagerDele
 
     private func alpha(for span: FadeSpan, now: CFTimeInterval) -> CGFloat {
         let progress = max(0, min(1, (now - span.startTime) / Self.fadeDuration))
-        let eased = 1 - (1 - progress) * (1 - progress)
-        return CGFloat(0.15 + 0.85 * eased)
+        let eased = 1 - (1 - progress) * (1 - progress) * (1 - progress)
+        return CGFloat(eased)
     }
 
     func layoutManager(_ layoutManager: NSLayoutManager, shouldGenerateGlyphs glyphs: UnsafePointer<CGGlyph>,
@@ -509,9 +733,11 @@ private final class AgentTextLayoutManager: NSLayoutManager, NSLayoutManagerDele
         // the indentation alone on a line and start the code at column zero.
         if textStorage.attribute(.agentCodeIndent, at: index, effectiveRange: nil) != nil
             || (index > 0 && textStorage.attribute(.agentCodeIndent, at: index - 1, effectiveRange: nil) != nil) { return false }
-        var range = NSRange()
-        guard textStorage.attribute(.agentExternalLinkNoBreak, at: index, longestEffectiveRange: &range, in: NSRange(location: 0, length: textStorage.length)) != nil else { return true }
-        return index == range.location
+        // Each prefix carries its own value, so its start is where the value changes. Asking
+        // for the longest effective range instead walks every attribute run of the storage,
+        // which made each wrapped line cost O(document).
+        guard let value = textStorage.attribute(.agentExternalLinkNoBreak, at: index, effectiveRange: nil) as? NSValue else { return true }
+        return index == 0 || textStorage.attribute(.agentExternalLinkNoBreak, at: index - 1, effectiveRange: nil) as? NSValue != value
     }
 
     func layoutManager(_ layoutManager: NSLayoutManager, shouldSetLineFragmentRect lineFragmentRect: UnsafeMutablePointer<NSRect>,
@@ -533,6 +759,24 @@ private final class AgentTextLayoutManager: NSLayoutManager, NSLayoutManagerDele
         let lineHeight = paragraph.minimumLineHeight
         let browserBaseline = ascent + floor((lineHeight - ascent - descent) / 2)
         baselineOffset.pointee -= lineHeight - descent - browserBaseline
+        // Inline math taller than the line grows its line box, as CSS grows one for an inline
+        // block: a fraction's numerator or a superscript must not be cut off at the top of
+        // the text or drawn over the line above.
+        var math: [NSTextAttachment] = []
+        textStorage.enumerateAttribute(.agentMathSource, in: range) { value, span, _ in
+            if value != nil, let attachment = textStorage.attribute(.attachment, at: span.location, effectiveRange: nil) as? NSTextAttachment { math.append(attachment) }
+        }
+        if !math.isEmpty {
+            // TextKit placed this baseline for the attachment's height; the line keeps the
+            // text's baseline, as its neighbours do.
+            let baseline = lineFragmentRect.pointee.height - lineHeight + browserBaseline
+            let above = math.map { $0.bounds.maxY - baseline }.max() ?? 0
+            let below = math.map { baseline - $0.bounds.minY - lineFragmentRect.pointee.height }.max() ?? 0
+            let grow = ceil(max(0, above)), extra = ceil(max(0, below))
+            baselineOffset.pointee = baseline + grow
+            lineFragmentRect.pointee.size.height += grow + extra
+            lineFragmentUsedRect.pointee.size.height += grow + extra
+        }
         return true
     }
 
@@ -621,7 +865,9 @@ private final class AgentTextLayoutManager: NSLayoutManager, NSLayoutManagerDele
             let glyph = self.glyphIndexForCharacter(at: range.location)
             let fragment = self.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
             let baseline = origin.y + fragment.minY + self.location(forGlyphAt: glyph).y
-            let rect = AgentListBullet.rect(textX: origin.x + fragment.minX + style.headIndent, baseline: baseline, font: font)
+            var rect = AgentListBullet.rect(textX: origin.x + fragment.minX + style.headIndent, baseline: baseline, font: font)
+            // A right-to-left item's marker stands to the right of its text.
+            if AgentWritingDirection.isRightToLeft(style) { rect.origin.x = origin.x + fragment.maxX - (rect.maxX - origin.x - fragment.minX) }
             AgentListBullet.draw((textStorage.string as NSString).substring(with: range), rect: rect, color: color)
         }
         textStorage.enumerateAttribute(.agentTaskCheckbox, in: visible) { value, range, _ in
@@ -630,8 +876,11 @@ private final class AgentTextLayoutManager: NSLayoutManager, NSLayoutManagerDele
             let fragment = self.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
             let location = self.location(forGlyphAt: glyph)
             let style = textStorage.attribute(.paragraphStyle, at: range.location, effectiveRange: nil) as? NSParagraphStyle
+            let x = AgentWritingDirection.isRightToLeft(style)
+                ? origin.x + fragment.maxX - (style?.firstLineHeadIndent ?? 0) - AgentTaskCheckbox.size
+                : origin.x + fragment.minX + location.x
             MainActor.assumeIsolated {
-                AgentTaskCheckbox.draw(state: state, in: NSRect(x: origin.x + fragment.minX + location.x,
+                AgentTaskCheckbox.draw(state: state, in: NSRect(x: x,
                     y: origin.y + fragment.minY + (style?.paragraphSpacingBefore ?? 0) + AgentTaskCheckbox.top,
                     width: AgentTaskCheckbox.size, height: AgentTaskCheckbox.size))
             }
@@ -657,7 +906,9 @@ private final class AgentTextLayoutManager: NSLayoutManager, NSLayoutManagerDele
             }
             let segment = NSRange(location: start, length: NSMaxRange(fadeGlyphs) - start)
             let segmentAlpha = alpha(for: span, now: now)
-            if segmentAlpha < 0.999, let context = NSGraphicsContext.current?.cgContext {
+            if segmentAlpha <= 0.001 {
+                // A word whose turn has not come yet is laid out but not drawn.
+            } else if segmentAlpha < 0.999, let context = NSGraphicsContext.current?.cgContext {
                 context.saveGState()
                 context.setAlpha(segmentAlpha)
                 super.drawGlyphs(forGlyphRange: segment, at: origin)
@@ -715,8 +966,11 @@ private final class AgentTextLayoutManager: NSLayoutManager, NSLayoutManagerDele
                 guard let color = value as? NSColor else { return }
                 let glyphs = self.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
                 let used = self.boundingRect(forGlyphRange: glyphs, in: container)
+                let style = textStorage.attribute(.paragraphStyle, at: range.location, effectiveRange: nil) as? NSParagraphStyle
+                let x = AgentWritingDirection.isRightToLeft(style)
+                    ? self.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil).maxX - 4 : 2
                 color.setFill()
-                NSRect(x: origin.x + 2, y: origin.y + used.minY, width: 2, height: used.height).fill()
+                NSRect(x: origin.x + x, y: origin.y + used.minY, width: 2, height: used.height).fill()
             }
             textStorage.enumerateAttribute(.agentCodeBackground, in: visible) { value, range, _ in
                 guard let color = value as? NSColor else { return }
@@ -771,10 +1025,14 @@ private final class AgentTextContainer: NSTextContainer {
         rect.size.width = min(rect.width, max(0, requestedWidth - rect.minX))
         guard let storage = layoutManager?.textStorage, characterIndex < storage.length else { return rect }
         rect = AgentInlineCodeLayout.lineFragment(rect, storage: storage, at: characterIndex)
+        // Bounded by the prefix's own length: a whole-storage lookup per line fragment made
+        // layout quadratic in the number of attribute runs.
+        guard let value = storage.attribute(.agentExternalLinkNoBreak, at: characterIndex, effectiveRange: nil) as? NSValue,
+              characterIndex == 0 || storage.attribute(.agentExternalLinkNoBreak, at: characterIndex - 1, effectiveRange: nil) as? NSValue != value else { return rect }
         var prefix = NSRange()
-        guard storage.attribute(.agentExternalLinkNoBreak, at: characterIndex, longestEffectiveRange: &prefix, in: NSRange(location: 0, length: storage.length)) != nil,
-              prefix.location == characterIndex,
-              let fontSize = storage.attribute(.agentExternalLinkFontSize, at: characterIndex, effectiveRange: nil) as? CGFloat else { return rect }
+        _ = storage.attribute(.agentExternalLinkNoBreak, at: characterIndex, longestEffectiveRange: &prefix,
+                              in: NSRange(location: characterIndex, length: min(storage.length - characterIndex, max(1, value.rangeValue.length))))
+        guard let fontSize = storage.attribute(.agentExternalLinkFontSize, at: characterIndex, effectiveRange: nil) as? CGFloat else { return rect }
         let label = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: prefix))
         label.removeAttribute(.paragraphStyle, range: NSRange(location: 0, length: label.length))
         rect.size.width = max(rect.width, label.size().width + AgentExternalLinkLayout.inset(fontSize: fontSize) + AgentInlineCodeLayout.additionalWidth(label) + lineFragmentPadding * 2)
@@ -843,6 +1101,25 @@ final class AgentRichTextView: NSTextView {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    /// True when this text goes on from the text view before it: a long answer's prose is
+    /// cut into sections, and their texts join with one line break, not a blank line.
+    var continuesPreviousText = false
+
+    /// The text views one long answer's prose was cut into, and this one's place in their
+    /// joined text, so VoiceOver reads them as one; nil for a text of its own.
+    var sharedText: (views: [AgentRichTextView], range: NSRange)? {
+        didSet { if sharedText == nil, oldValue != nil { setAccessibilityRoleDescription(nil) } }
+    }
+
+    // NSTextView answers these from its own storage; the sections' storages are separate.
+    override func accessibilitySharedTextUIElements() -> [Any]? { sharedText?.views ?? super.accessibilitySharedTextUIElements() }
+    override func accessibilitySharedCharacterRange() -> NSRange { sharedText?.range ?? super.accessibilitySharedCharacterRange() }
+    override func accessibilityRoleDescription() -> String? {
+        // The text goes on from the section before; only the first says what it is.
+        guard let sharedText, sharedText.range.location > 0 else { return super.accessibilityRoleDescription() }
+        return ""
+    }
 
     /// The nearest enclosing view that offers transcript selection actions.
     var textSelectionHost: AgentTextSelectionHost? {
@@ -929,18 +1206,32 @@ final class AgentRichTextView: NSTextView {
     /// What was last set, before the text storage fixed its attributes (such as giving a
     /// font to a bare line break), so the next content compares like with like.
     private var lastContent: NSAttributedString?
-    /// Gently fades newly appended characters while streaming; respects Reduce Motion.
-    var fadesStreamedTokens = false
+    /// Gently fades newly appended characters in, word by word, while streaming; respects
+    /// Reduce Motion. Turning it off shows every character at once: a finished message
+    /// never waits for a fade.
+    var fadesStreamedTokens = false {
+        didSet { if oldValue, !fadesStreamedTokens, hasActiveTokenFades { stopTokenFades(); needsDisplay = true } }
+    }
     private var fadeDisplayLink: CADisplayLink?
     var hasActiveTokenFades: Bool { (layoutManager as? AgentTextLayoutManager)?.activeFades.isEmpty == false }
+    /// How a streamed chunk is cut into words that fade in one after another.
+    nonisolated static func revealWordGroups(in string: NSString, range: NSRange, limit: Int) -> [NSRange] {
+        AgentTextLayoutManager.wordGroups(in: string, range: range, limit: limit)
+    }
+    /// The fading character ranges and when each starts, for tests.
+    var tokenFadeSpans: [(range: NSRange, start: CFTimeInterval)] {
+        (layoutManager as? AgentTextLayoutManager)?.activeFades.map { ($0.range, $0.startTime) } ?? []
+    }
 
     func setContent(_ content: NSAttributedString) {
         guard let storage = textStorage, lastContent?.isEqual(to: content) != true, !storage.isEqual(to: content) else { return }
         let selection = selectedRanges
         let oldLength = storage.length
-        let oldString = fadesStreamedTokens ? (storage.string as NSString) : nil
         // Streaming changes the end; replacing only that keeps the earlier lines' layout.
         let unchanged = lastContent.map { $0.length == storage.length ? Self.unchangedParagraphs($0, content) : 0 } ?? 0
+        // Compared before the storage changes: its string is a live view of the storage.
+        let fadeStart = fadesStreamedTokens && oldLength > 0 && content.length > oldLength
+            ? Self.commonPrefixLength(storage.string as NSString, content.string as NSString, startingAt: unchanged) : 0
         lastContent = content.copy() as? NSAttributedString
         if unchanged > 0 {
             storage.replaceCharacters(in: NSRange(location: unchanged, length: storage.length - unchanged),
@@ -952,12 +1243,6 @@ final class AgentRichTextView: NSTextView {
             return NSValue(range: NSRange(location: min(range.location, length), length: min(range.length, max(0, length - range.location))))
         }
         if fadesStreamedTokens, length > oldLength {
-            let fadeStart: Int
-            if let oldString, oldLength > 0 {
-                fadeStart = Self.commonPrefixLength(oldString, content.string as NSString, startingAt: unchanged)
-            } else {
-                fadeStart = 0
-            }
             if fadeStart < length {
                 scheduleTokenFade(for: NSRange(location: fadeStart, length: length - fadeStart))
             }

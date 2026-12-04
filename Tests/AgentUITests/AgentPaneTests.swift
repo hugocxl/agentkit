@@ -1229,6 +1229,8 @@ final class AgentPaneTests: XCTestCase {
         var interrupts = 0
         let interrupt = try XCTUnwrap(pane.surface.actions.onInterrupt)
         pane.surface.actions.onInterrupt = { interrupts += 1; interrupt() }
+        // A deliberate press, after the slot's brief guard against a repeat click.
+        pane.surface.clock = { Date().addingTimeInterval(AgentPaneView.slotChangeClickGuard + 1) }
         pane.surface.stop.perform()
         XCTAssertEqual(interrupts, 1)
     }
@@ -1873,3 +1875,127 @@ extension AgentPaneTests {
         window.contentView = nil
     }
 }
+
+extension AgentPaneTests {
+    func testFailedModelDiscoveryBacksOffInsteadOfRetryingOnEveryStreamedUpdate() async throws {
+        let backend = Backend()
+        let pane = backend.controller()
+        defer { pane.dispose() }
+        var loads = 0
+        pane.loadModelCatalog = { _, _ in loads += 1; throw NSError(domain: "Discovery", code: 1) }
+        pane.refresh()
+        try await wait { pane.snapshot != nil && loads > 0 }
+        try await Task.sleep(for: .milliseconds(50))
+        let first = loads
+        XCTAssertGreaterThanOrEqual(pane.modelCatalogRetryDelay, 5, "The next discovery waits seconds, not milliseconds")
+        for _ in 0..<40 {
+            backend.snapshot.revision += 1
+            pane.refresh()
+            await Task.yield()
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(loads, first, "A failed discovery waits out its backoff")
+    }
+
+    /// One provider failing while another works still backs off: each counts its own failures.
+    func testModelDiscoveryBacksOffPerProvider() {
+        let backend = Backend()
+        let pane = backend.controller()
+        defer { pane.dispose() }
+        var delays: [TimeInterval] = []
+        for _ in 0..<4 {
+            pane.noteModelCatalogFailure(providerID: "broken")
+            pane.noteModelCatalogSuccess(providerID: "working")
+            delays.append(pane.modelCatalogRetryDelay)
+            // The next refresh counts each provider's failure once more.
+            pane.beginCountingModelCatalogFailures()
+        }
+        XCTAssertEqual(delays, [5, 10, 20, 40])
+        pane.noteModelCatalogSuccess(providerID: "broken")
+        XCTAssertEqual(pane.modelCatalogRetryDelay, 5)
+        XCTAssertTrue(pane.modelCatalogFailures.isEmpty)
+    }
+
+    func testRetryAndCompactCarryTheSelectedAccount() async throws {
+        let backend = Backend()
+        backend.snapshot.items = [.init(id: "u1", kind: .user, text: "Build it"), .init(kind: .notice, text: "Model overloaded")]
+        backend.snapshot.turns = [AgentChatTurn(userItemID: "u1", startedAt: Date(timeIntervalSinceNow: -5), completedAt: Date(),
+                                                status: .failed, outcome: .failed)]
+        backend.snapshot.status = .failed
+        backend.snapshot.revision = 3
+        let pane = backend.controller()
+        defer { pane.dispose() }
+        pane.restorePreferences(defaults: nil, draft: .init(provider: .claude, providerID: "claude-work", model: nil, effort: nil, access: nil),
+                                save: { _ in })
+        pane.refresh()
+        try await wait { pane.snapshot != nil && !pane.surface.retryTurn.isHidden }
+        XCTAssertEqual(pane.selection.providerKey, "claude-work")
+        pane.surface.retryTurn.perform()
+        try await wait { backend.submissions.count == 1 }
+        XCTAssertEqual(backend.submissions[0].providerID, "claude-work")
+        backend.snapshot.status = .idle
+        backend.snapshot.revision += 1
+        pane.refresh()
+        try await wait { pane.snapshot?.status == .idle }
+        pane.compactConversation()
+        try await wait { backend.submissions.count == 2 }
+        XCTAssertEqual(backend.submissions[1].text, "/compact")
+        XCTAssertEqual(backend.submissions[1].providerID, "claude-work")
+    }
+
+    func testShiftTabTogglesPlanModeUnlessAnInputMethodComposes() async throws {
+        let backend = Backend()
+        backend.snapshot.revision = 2
+        let pane = backend.controller()
+        defer { pane.dispose() }
+        pane.refresh()
+        try await wait { pane.snapshot != nil }
+        let backtab = #selector(NSResponder.insertBacktab(_:))
+        let composer = pane.surface.composer
+        composer.setMarkedText("か", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertFalse(pane.textView(composer, doCommandBy: backtab), "An input method owns the key while composing")
+        composer.unmarkText()
+        XCTAssertTrue(pane.textView(composer, doCommandBy: backtab))
+        try await wait { pane.snapshot?.planMode == true }
+        pane.capabilities.remove(.planMode)
+        XCTAssertFalse(pane.textView(composer, doCommandBy: backtab), "Without plan mode the key moves focus on")
+    }
+
+    func testReturnDoesNotSendWhileAnInputMethodComposes() async throws {
+        let backend = Backend()
+        let pane = backend.controller()
+        defer { pane.dispose() }
+        pane.refresh()
+        try await wait { pane.snapshot != nil }
+        let composer = pane.surface.composer
+        composer.string = "こん"
+        composer.setMarkedText("に", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: 2, length: 0))
+        XCTAssertFalse(pane.textView(composer, doCommandBy: #selector(NSResponder.insertNewline(_:))), "Return commits the composition")
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertTrue(backend.submissions.isEmpty)
+    }
+
+    func testUpInARecalledMultiLinePromptMovesTheCaretBeforeRecallingAnOlderOne() async throws {
+        let backend = Backend()
+        backend.snapshot.items = [.init(kind: .user, text: "Older"), .init(kind: .assistant, text: "A"),
+                                  .init(kind: .user, text: "First line\nSecond line"), .init(kind: .assistant, text: "B")]
+        backend.snapshot.revision = 2
+        let pane = backend.controller()
+        defer { pane.dispose() }
+        pane.refresh()
+        try await wait { pane.snapshot != nil }
+        let composer = pane.surface.composer
+        pane.surface.frame.size = NSSize(width: 600, height: 600)
+        pane.surface.layoutSubtreeIfNeeded()
+        let up = #selector(NSResponder.moveUp(_:)), down = #selector(NSResponder.moveDown(_:))
+        XCTAssertTrue(pane.textView(composer, doCommandBy: up))
+        XCTAssertEqual(composer.string, "First line\nSecond line")
+        XCTAssertFalse(pane.textView(composer, doCommandBy: up), "The caret is on line 2: Up moves it")
+        XCTAssertEqual(composer.string, "First line\nSecond line")
+        composer.setSelectedRange(NSRange(location: 3, length: 0))
+        XCTAssertFalse(pane.textView(composer, doCommandBy: down), "Down on line 1 moves the caret too")
+        XCTAssertTrue(pane.textView(composer, doCommandBy: up), "On the first line Up recalls the older prompt")
+        XCTAssertEqual(composer.string, "Older")
+    }
+}
+

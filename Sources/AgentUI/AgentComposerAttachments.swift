@@ -221,13 +221,36 @@ enum AgentAttachmentPasteboard {
         return pasteboard.availableType(from: [.png, .tiff]) != nil
     }
 
-    static func payload(_ pasteboard: NSPasteboard) -> Payload? {
+    /// With `preferText`, as when pasting, a pasteboard that has text too is text: Excel,
+    /// Numbers, Keynote and Notes add a picture of what they copied beside it. A browser's
+    /// Copy Image is still an image: the text it adds is only the image's address.
+    static func payload(_ pasteboard: NSPasteboard, preferText: Bool = false) -> Payload? {
         let urls = fileURLs(pasteboard)
         if !urls.isEmpty { return .files(urls) }
+        if preferText, let text = pasteboard.string(forType: .string), !text.isEmpty, !isImageCopy(pasteboard, text: text) { return nil }
         if let data = pasteboard.data(forType: .png) { return .image(data, "image/png") }
         // Conversion belongs on the import worker, not in the AppKit event loop.
         if let data = pasteboard.data(forType: .tiff) { return .image(data, "image/tiff") }
         return nil
+    }
+
+    /// Whether text beside an image only names it: one address, which the pasteboard also
+    /// holds as a URL (Safari) or whose HTML is only an `<img>` (Chrome, Firefox).
+    static func isImageCopy(_ pasteboard: NSPasteboard, text: String) -> Bool {
+        let address = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !address.isEmpty, !address.contains(where: \.isWhitespace),
+              let url = URL(string: address), let scheme = url.scheme?.lowercased(),
+              ["http", "https", "data", "file", "blob"].contains(scheme) else { return false }
+        if let named = pasteboard.string(forType: .URL)?.trimmingCharacters(in: .whitespacesAndNewlines), named == address { return true }
+        guard let html = pasteboard.string(forType: .html) else { return false }
+        return isImageOnlyHTML(html)
+    }
+
+    /// HTML whose only content is one or more images, as a browser writes for Copy Image.
+    static func isImageOnlyHTML(_ html: String) -> Bool {
+        guard html.range(of: "<img", options: .caseInsensitive) != nil else { return false }
+        let withoutTags = html.replacingOccurrences(of: "<[^>]*>", with: "", options: .regularExpression)
+        return withoutTags.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     static func fileURLs(_ pasteboard: NSPasteboard) -> [URL] {
@@ -235,8 +258,8 @@ enum AgentAttachmentPasteboard {
     }
 
     @discardableResult
-    static func receive(_ pasteboard: NSPasteboard, onFiles: (([URL]) -> Void)?, onImage: ((Data, String) -> Void)?) -> Bool {
-        switch payload(pasteboard) {
+    static func receive(_ pasteboard: NSPasteboard, preferText: Bool = false, onFiles: (([URL]) -> Void)?, onImage: ((Data, String) -> Void)?) -> Bool {
+        switch payload(pasteboard, preferText: preferText) {
         case .files(let urls): onFiles?(urls); return true
         case .image(let data, let mime): onImage?(data, mime); return true
         case nil: return false
@@ -268,8 +291,49 @@ final class AgentAttachmentStrip: NSView {
         scroll.autohidesScrollers = true
         scroll.scrollerStyle = .overlay
         scroll.documentView = content
+        scroll.wantsLayer = true
+        scroll.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(stripDidScroll), name: NSView.boundsDidChangeNotification, object: scroll.contentView)
         addSubview(scroll)
         setAccessibilityLabel("Message attachments")
+    }
+
+    @objc private func stripDidScroll() { updateFade() }
+
+    /// The widest a chip grows, and the narrowest it shrinks to in a narrow composer.
+    static let chipWidth: CGFloat = 218
+    static let minimumChipWidth: CGFloat = 150
+    static let chipGap: CGFloat = 8
+    /// How far the trailing edge fades while more chips lie past it.
+    static let fadeWidth: CGFloat = 28
+
+    /// How much of the next chip shows past a narrow strip's edge, so it reads as a row
+    /// that scrolls.
+    static let peek: CGFloat = 48
+
+    /// A chip's width in a strip `width` wide: whole while two fit, else narrow enough
+    /// that the next chip's start shows at the edge.
+    static func chipWidth(in width: CGFloat, count: Int) -> CGFloat {
+        guard count > 1, chipWidth * 2 + chipGap > width else { return min(chipWidth, max(1, width)) }
+        return max(min(minimumChipWidth, width), min(chipWidth, width - chipGap - peek))
+    }
+
+    /// Fades the strip's trailing edge until it is scrolled to its end, so a chip cut by
+    /// the edge reads as one that scrolls rather than one that is clipped.
+    private func updateFade() {
+        let clip = scroll.contentView
+        let overflows = content.frame.width > clip.bounds.width + 0.5 && clip.bounds.maxX < content.frame.width - 1
+        guard overflows, scroll.bounds.width > Self.fadeWidth * 2 else { scroll.layer?.mask = nil; return }
+        let mask = (scroll.layer?.mask as? CAGradientLayer) ?? CAGradientLayer()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        mask.frame = scroll.bounds
+        mask.startPoint = CGPoint(x: 0, y: 0.5)
+        mask.endPoint = CGPoint(x: 1, y: 0.5)
+        mask.colors = [NSColor.black.cgColor, NSColor.black.cgColor, NSColor.black.withAlphaComponent(0.1).cgColor]
+        mask.locations = [0, NSNumber(value: Double(1 - Self.fadeWidth / scroll.bounds.width)), 1]
+        scroll.layer?.mask = mask
+        CATransaction.commit()
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
@@ -313,12 +377,15 @@ final class AgentAttachmentStrip: NSView {
         let height = max(0, min(76, bounds.height))
         scroll.isHidden = width == 0 || height == 0
         scroll.frame = NSRect(x: bounds.minX, y: bounds.minY, width: width, height: height)
-        content.frame = NSRect(x: 0, y: 0, width: max(width, CGFloat(chips.count) * 226), height: height)
+        let chipWidth = Self.chipWidth(in: width, count: chips.count)
+        let step = chipWidth + Self.chipGap
+        content.frame = NSRect(x: 0, y: 0, width: max(width, CGFloat(chips.count) * step - Self.chipGap), height: height)
         // The same height as a sent file card, centered in the strip.
         let chipHeight = max(0, min(52, height - 16))
         for (index, chip) in chips.enumerated() {
-            chip.frame = NSRect(x: CGFloat(index) * 226, y: max(0, (height - chipHeight) / 2), width: 218, height: chipHeight)
+            chip.frame = NSRect(x: CGFloat(index) * step, y: max(0, (height - chipHeight) / 2), width: chipWidth, height: chipHeight)
         }
+        updateFade()
     }
 }
 
@@ -388,7 +455,7 @@ private final class AgentAttachmentChip: NSView {
         name.frame = NSRect(x: textX, y: bounds.midY - 18, width: textWidth, height: 20)
         size.frame = NSRect(x: textX, y: bounds.midY + 2, width: textWidth, height: 16)
         preview.frame = NSRect(x: 0, y: 0, width: max(0, bounds.width - 28), height: max(0, bounds.height))
-        remove.frame = NSRect(x: max(0, bounds.width - 28), y: (bounds.height - 22) / 2, width: 22, height: 22)
+        remove.frame = NSRect(x: max(0, bounds.width - 30), y: (bounds.height - 24) / 2, width: 24, height: 24)
     }
     @objc private func removePressed() { onRemove?() }
     @objc private func previewPressed() { onPreview?() }

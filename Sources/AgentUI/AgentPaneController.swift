@@ -10,10 +10,17 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
     let provider: AgentChatProvider
     let project: ProjectId
     let surface = AgentPaneView()
+    /// What the connection declared, less any feature its backend refused as unsupported
+    /// since; see `withdrawCapability(after:)`.
     var capabilities: AgentCapabilities = .all
+    /// Composer actions the connection has no service for, whatever its capabilities.
+    var unbackedActions = Set<String>()
     var view: NSView { surface }
     var title: String {
-        snapshot?.items.first(where: { $0.kind == .user && !$0.isAutomaticTurn })?.text
+        if let named = snapshot?.providerTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !named.isEmpty {
+            return String(named.prefix(160))
+        }
+        return snapshot?.items.first(where: { $0.kind == .user && !$0.isAutomaticTurn })?.text
             .split(whereSeparator: \.isNewline).first.map { String($0.prefix(160)) } ?? "Agent"
     }
     /// The provider's logo, as a terminal running the same agent shows it.
@@ -102,6 +109,8 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
     var transitionAnnouncements = AgentTransitionAnnouncements()
     /// Speaks a transition; VoiceOver by default, tests record them.
     var announceTransition: ((AgentTransitionAnnouncements.Announcement) -> Void)?
+    /// The failure whose banner the person closed, by `failureKey`; the next failure has another key.
+    var dismissedFailure: String?
     private var refreshTask: Task<Void, Never>?
     var commandTask: Task<Void, Never>?
     private var helpTask: Task<Void, Never>?
@@ -157,7 +166,7 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
     private(set) var attachmentPreview: NSPopover?
     /// The draft attachment the preview shows.
     private var previewedAttachment: String?
-    private lazy var composerCoordinator = AgentComposerCoordinator(surface: surface)
+    lazy var composerCoordinator = AgentComposerCoordinator(surface: surface)
     var loadModelCatalog: ((AgentChatProvider, Bool) async throws -> [AgentModelDescriptor])?
     /// A provider's models as its menu offers them: the user's order, hidden ones left out.
     /// A `saved` reply came from disk while the backend refreshes; the menu then joins
@@ -179,8 +188,31 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
     /// Whether the backend's provider list has been loaded at least once.
     private var providersLoaded = false
     private var providerSettingsObserver: NSObjectProtocol?
+    /// Follows the backend's provider changes, such as a sign-in finished in Terminal while settings are closed.
+    private var providerChanges: Task<Void, Never>?
     /// What each provider's last check found, by provider ID.
-    private var providerHealth: [String: AgentProviderHealth] = [:]
+    private(set) var providerHealth: [String: AgentProviderHealth] = [:]
+    /// Opens a link in the host's browser, such as a provider's install guide.
+    var openBrowser: ((URL) throws -> Void)?
+    /// The failed prompt `compactAndRetry` sends again once its compaction ends, by item ID.
+    var retryAfterCompact: String?
+    /// Redraws a usage limit's countdown when its text next changes, while it shows.
+    var resetTicker: Task<Void, Never>?
+    /// When `resetTicker` wakes.
+    var resetTickerFires: Date?
+    /// The revision last marked seen, and the request doing it.
+    var markedSeenRevision: UInt64?
+    var markSeenTask: Task<Void, Never>?
+    var markSeenUnsupported = false
+    var visibilityObservers: [NSObjectProtocol] = []
+    /// Replaces the window checks of `conversationIsSeen`, for tests and hosts that know better.
+    var isVisibleToPerson: (() -> Bool)?
+    /// The backend answered that it can't stop one background task.
+    var stopTaskUnsupported = false
+    /// A native permission mode being sent.
+    var nativeModeTask: Task<Void, Never>?
+    /// Why the backend would refuse a native permission mode now; see `AgentConnection`.
+    var nativePermissionModeUnavailable: (@Sendable (AgentNativePermissionMode) -> String?)?
     /// The unavailable provider and reason the composer last warned about, so it warns once.
     private var announcedUnavailable: String?
     /// Each provider's models, by provider ID.
@@ -188,8 +220,18 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
     private var modelCatalogTask: Task<Void, Never>?
     private var modelCatalogTaskID = UUID()
     private var modelCatalogLoadedAt = Date.distantPast
+    /// Each provider's failed or empty discoveries in a row; the retry waits 5 s, 10 s, ...
+    /// up to a minute for the provider that failed most, so one that works doesn't reset
+    /// the backoff of one that keeps failing.
+    private(set) var modelCatalogFailures: [String: Int] = [:]
+    /// Providers whose failure this refresh already counted.
+    private var modelCatalogFailureNoted = Set<String>()
     private var unavailableModelCatalogs = Set<String>()
     private var modelMenuOpen = false
+    /// The waits the notice shows: providers being set up, the first read, the agent starting.
+    let progress = AgentPaneProgress()
+    /// The start of the turn whose starting wake-ups are scheduled, so each is scheduled once.
+    var scheduledStartingWakeUps: TimeInterval?
 
     func restorePreferences(defaults: AgentComposerPreferences?, draft: AgentComposerPreferences?,
                             save: @escaping (AgentComposerPreferences?) -> Void) {
@@ -250,6 +292,9 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         surface.stop.onPress = { [weak self] in try? self?.surface.actions.interrupt() }
         surface.retry.onPress = { [weak self] in self?.refresh() }
         surface.retryTurn.onPress = { [weak self] in self?.retryLastTurn() }
+        surface.recover.onPress = { [weak self] in self?.performRecovery() }
+        surface.subagents.onStop = { [weak self] agent in self?.stopBackgroundTask(agent) }
+        observeVisibility()
         surface.resumeAtReset.onPress = { [weak self] in self?.toggleResumeAtReset() }
         surface.onEditPrompt = { [weak self] item in self?.chooseEdit(item) }
         surface.onRetryCheckpoint = { [weak self] turn in self?.retryCheckpoint(turn) }
@@ -260,7 +305,9 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         surface.newConversation.onPress = { [weak self] in self?.onNewConversation?() }
         surface.dismissNotice.onPress = { [weak self] in
             guard let self else { return }
-            if self.preparingAttachments > 0 { self.cancelAttachmentPreparation() } else { self.dismissNotice() }
+            if self.preparingAttachments > 0 { self.cancelAttachmentPreparation() }
+            else if self.notice == nil, self.failureBanner != nil { self.dismissFailureBanner() }
+            else { self.dismissNotice() }
         }
         surface.onOpenToolDiff = { [weak self] id, activity in
             guard let self else { return }
@@ -356,6 +403,16 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         voice.onText = { [weak self] text in self?.placeDictation(text, final: true) }
         surface.microphone.onPress = { [weak self] in self?.voice.toggleDictation() }
         updateControls()
+        // Whoever changes the agent settings, the conversation reads its providers again.
+        providerSettingsObserver = NotificationCenter.default.addObserver(
+            forName: .agentProviderSettingsDidChange, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.providerSettingsChanged() }
+        }
+        // The first read says it is opening the conversation only once it takes a moment.
+        progress.schedule(after: progress.revealDelay) { [weak self] in
+            guard let self, !self.disposed, self.snapshot == nil else { return }
+            self.updateControls()
+        }
     }
 
     /// A shortcut's key from the keymap, for tooltips that name it.
@@ -375,13 +432,27 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         return true
     }
 
-    /// Allows or denies the oldest pending approval from the keyboard.
-    func performApprovalShortcut(allow: Bool) -> Bool {
+    /// The oldest approval still waiting, which Allow and Deny from the keyboard or the menu
+    /// act on. Questions are answered in their form, not by these.
+    var shortcutApproval: AgentChatItem? {
+        snapshot?.items.first(where: { $0.kind == .approval && !$0.isComplete && $0.questionnaire == nil })
+    }
+
+    /// Whether a shortcut can `allow` (or deny) `item`: with offered decisions only when its
+    /// exact action was offered once, so a key never picks between look-alike choices.
+    static func shortcutDecides(_ item: AgentChatItem, allow: Bool) -> Bool {
+        guard let interaction = item.interaction else { return true }
+        return interaction.only(allow ? .allowOnce : .decline) != nil
+    }
+
+    /// Allows or denies the oldest pending approval from the keyboard. With `approval`, only
+    /// when that is still the oldest pending one, so a menu item enabled for one request never
+    /// answers another that replaced it.
+    func performApprovalShortcut(allow: Bool, approval: String? = nil) -> Bool {
         guard !disposed, !needsAuthoritativeSnapshot, !approvalInFlight, commandTask == nil,
-              let pending = snapshot?.items.first(where: { $0.kind == .approval && !$0.isComplete && $0.questionnaire == nil }) else {
+              let pending = shortcutApproval, approval == nil || approval == pending.id else {
             return false
         }
-        // With offered decisions, a shortcut acts only when its exact action was offered.
         if let interaction = pending.interaction {
             guard let decision = interaction.only(allow ? .allowOnce : .decline) else { return false }
             decide(pending.id, decision: decision.id)
@@ -412,6 +483,13 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
             run(.retryTurn(session: session, turn: item.id))
             return
         }
+        resend(item)
+    }
+
+    /// Sends `item`'s prompt again as a new prompt, attachments and all, to the provider
+    /// and model chosen now (`providerID` included).
+    func resend(_ item: AgentChatItem) {
+        guard !disposed, retryTask == nil, commandTask == nil, created, canSend else { return }
         let descriptors = item.attachments ?? []
         guard descriptors.isEmpty || capabilities.contains(.attachments) else {
             showComposerError(Self.attachmentsUnavailable + " Its attachments can't be sent again."); return
@@ -435,8 +513,8 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
             guard let self, !Task.isCancelled, !self.disposed else { return }
             self.retryTask = nil
             let prompt = AgentPrompt(text: item.text, model: self.selection.model, effort: self.reasoningEffort,
-                                     provider: self.selection.provider, planMode: self.snapshot?.planMode == true,
-                                     attachments: attachments)
+                                     provider: self.selection.provider, providerID: self.selection.providerKey,
+                                     planMode: self.snapshot?.planMode == true, attachments: attachments)
             self.composerCoordinator.dismiss()
             self.surface.scrollToEnd()
             self.run(.submit(session: self.session, prompt: prompt))
@@ -517,13 +595,18 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
             guard let self, await self.confirm("Revert \(files)?",
                 "Puts \(count == 1 ? "it" : "them") back as \(count == 1 ? "it was" : "they were") before this turn. Nothing else in the project changes.",
                 "Revert"), !self.disposed else { return }
+            // A large checkpoint takes a while to put back; the outcome replaces this.
+            self.showNotice("Reverting \(files)…", kind: .progress)
             do {
                 var reply = try await Self.revertReply(request, .revert(session: session, checkpoint: checkpoint.id, paths: paths, force: false))
                 if !reply.conflicts.isEmpty {
                     let list = reply.conflicts.prefix(8).joined(separator: "\n") + (reply.conflicts.count > 8 ? "\n…" : "")
                     guard !self.disposed, await self.confirm(
                         reply.conflicts.count == 1 ? "1 file changed after this turn" : "\(reply.conflicts.count) files changed after this turn",
-                        "\(list)\n\nReverting discards those later changes too.", "Revert Anyway"), !self.disposed else { return }
+                        "\(list)\n\nReverting discards those later changes too.", "Revert Anyway"), !self.disposed else {
+                        if !self.disposed, self.notice?.kind == .progress { self.dismissNotice() }
+                        return
+                    }
                     reply = try await Self.revertReply(request, .revert(session: session, checkpoint: checkpoint.id, paths: paths, force: true))
                 }
                 guard !self.disposed else { return }
@@ -547,7 +630,7 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
     func compactConversation() {
         guard !disposed, commandTask == nil, created, canSend, composerCoordinator.providerCommands.contains("compact") else { return }
         let prompt = AgentPrompt(text: "/compact", model: selection.model, effort: reasoningEffort,
-                                 provider: selection.provider, planMode: snapshot?.planMode == true)
+                                 provider: selection.provider, providerID: selection.providerKey, planMode: snapshot?.planMode == true)
         run(.submit(session: session, prompt: prompt))
     }
 
@@ -1006,7 +1089,7 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
     func focusContent() {
         view.window?.makeFirstResponder(surface.composer)
     }
-    func didShow() { refresh() }
+    func didShow() { refresh(); markSeenIfVisible() }
     func didHide() { voice.stop() } // Keep the draft and scroll position when switching projects.
 
     func willClose() async -> Bool {
@@ -1035,8 +1118,11 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
 
     func dispose() {
         surface.rememberPosition()
+        stopObservingVisibility()
         if let providerSettingsObserver { NotificationCenter.default.removeObserver(providerSettingsObserver) }
         providerSettingsObserver = nil
+        providerChanges?.cancel()
+        providerChanges = nil
         voice.stop()
         historyPicker?.close()
         helpPicker?.close()
@@ -1082,6 +1168,7 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         composerCoordinator.invalidate()
         modelCatalogTask?.cancel()
         noticeExpiry?.cancel()
+        progress.cancel()
     }
 
     func connectionChanged() {
@@ -1094,6 +1181,7 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         modelCatalogTask?.cancel()
         modelCatalogTask = nil
         modelCatalogLoadedAt = .distantPast
+        modelCatalogFailures = [:]
         modelCatalogs = [:]
         unavailableModelCatalogs = []
         discoveredCommands = [:]
@@ -1203,7 +1291,8 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
             let provider = selection.provider
             let names = composerCoordinator.providerCommands + composerCoordinator.providerDescriptors.flatMap(\.names)
             if let error = command.validationError(provider: provider, commands: names,
-                                                    hasAttachments: !draftAttachments.isEmpty, descriptors: composerCoordinator.providerDescriptors) {
+                                                    hasAttachments: !draftAttachments.isEmpty, descriptors: composerCoordinator.providerDescriptors,
+                                                    unavailable: composerCoordinator.hostUnavailableCommands) {
                 showComposerError(error); return
             }
             if snapshot?.status == .working || snapshot?.status == .waiting || hasActiveQueue {
@@ -1856,6 +1945,8 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
                 guard !Task.isCancelled, !self.disposed, generation == self.connectionGeneration else { return }
                 if case .clear = command, agentErrorCode(error) == .unsupported {
                     self.showComposerError(self.backendAdvice.clear + " Your conversation is unchanged.")
+                } else if agentErrorCode(error) == .unsupported, self.withdrawCapability(after: command) {
+                    return
                 } else { self.showError(error) }
             }
         }
@@ -1928,8 +2019,10 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         }
         updateControls()
         if stopRequested && (result.status == .working || result.status == .waiting || hasActiveQueue) { stop() }
+        resumeRetryAfterCompact(result)
         titleDidChange?()
         onTitleChange?(title)
+        markSeenIfVisible()
     }
 
     func showError(_ error: Error) {
@@ -1954,6 +2047,9 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         let composer = surface.composer
         let walking = recall.map { composer.string == $0.text } ?? false
         guard walking || (older && composer.string.isEmpty && draftAttachments.isEmpty) else { recall = nil; return false }
+        // A recalled prompt of several lines: the arrow moves the caret until it is on the
+        // first (Up) or last (Down) line, and only then walks the history.
+        if walking, !caretIsOnEdgeLine(of: composer, first: older) { return false }
         let prompts = (snapshot?.items ?? []).reversed().filter { $0.kind == .user && !$0.isAutomaticTurn && !$0.text.isEmpty }.map(\.text)
         let next = (recall?.index ?? -1) + (older ? 1 : -1)
         if next < 0 {
@@ -1971,18 +2067,68 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         return true
     }
 
+    /// Whether the caret is on the first (`first`) or the last line of the composer's text.
+    private func caretIsOnEdgeLine(of composer: NSTextView, first: Bool) -> Bool {
+        guard let manager = composer.layoutManager, let container = composer.textContainer else { return true }
+        manager.ensureLayout(for: container)
+        let length = (composer.string as NSString).length
+        guard length > 0, manager.numberOfGlyphs > 0 else { return true }
+        let selection = composer.selectedRange()
+        let location = first ? selection.location : NSMaxRange(selection)
+        let extra = manager.extraLineFragmentRect
+        let lastY = extra.isEmpty ? manager.lineFragmentRect(forGlyphAt: manager.numberOfGlyphs - 1, effectiveRange: nil).minY : extra.minY
+        let caretY: CGFloat
+        if location >= length {
+            caretY = lastY
+        } else {
+            let glyph = manager.glyphIndexForCharacter(at: location)
+            caretY = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).minY
+        }
+        let firstY = manager.lineFragmentRect(forGlyphAt: 0, effectiveRange: nil).minY
+        return first ? caretY <= firstY : caretY >= lastY
+    }
+
     /// Why a conversation that hasn't started has no provider to start with; nil once one
     /// can, or when the host offers no settings to add one in.
     private var providerGap: AgentPaneView.ProviderGap? {
-        guard providersLoaded, openAgentSettings != nil, snapshot?.providerSession == nil else { return nil }
+        guard providersLoaded, openAgentSettings != nil, let snapshot, snapshot.providerSession == nil else { return nil }
         if providers.isEmpty { return .noneAdded }
-        return providers.contains(where: \.enabled) ? nil : .allOff
+        let enabled = providers.filter(\.enabled)
+        if enabled.isEmpty { return .allOff }
+        return Self.providerSetup(enabled, health: providerHealth).map { .unusable($0) }
     }
 
-    /// The Add Provider form when none is added, else the agent settings.
+    /// The first-run guidance when every enabled provider was checked and none can run;
+    /// nil while one can, or hasn't been checked. Not installed anywhere: which agents
+    /// AgentKit supports and where to install them. Installed but signed out: how to sign in.
+    static func providerSetup(_ enabled: [AgentProviderConfig], health: [String: AgentProviderHealth]) -> AgentPaneView.ProviderSetup? {
+        let blocked = enabled.compactMap { config in AgentProviderUnavailability(config, health: health[config.id]).map { (config, $0) } }
+        guard !enabled.isEmpty, blocked.count == enabled.count else { return nil }
+        if blocked.allSatisfy({ health[$0.0.id]?.installed == false }) {
+            var seen = Set<String>()
+            let names = blocked.map(\.0.kind.spec.name).filter { seen.insert($0).inserted }
+            let list = names.count <= 1 ? names.joined() : names.dropLast().joined(separator: ", ") + " or " + (names.last ?? "")
+            return .init(title: "Install a coding agent to start",
+                         detail: "AgentKit works with \(list). Install one from Agent Settings, then sign in.",
+                         action: "Open Agent Settings…", provider: blocked.first?.0.id)
+        }
+        if let (config, reason) = blocked.first(where: { health[$0.0.id]?.auth == .signedOut && health[$0.0.id]?.installed == true }) {
+            let command = reason.signInCommand.map { " or run \($0) in Terminal" } ?? ""
+            return .init(title: "Sign in to \(config.title)", detail: "Sign in from Agent Settings\(command), then start a conversation.",
+                         action: "Sign In…", provider: config.id)
+        }
+        let first = blocked.first
+        return .init(title: "No agent can run right now", detail: first?.1.detail ?? "Check your providers in Agent Settings.",
+                     action: "Open Agent Settings…", provider: first?.0.id)
+    }
+
+    /// The Add Provider form when none is added, the page of the provider to set up when
+    /// none can run, else the agent settings.
     private func setUpProviders() {
         if providers.isEmpty || providerGap == .noneAdded, let addAgentProvider {
             addAgentProvider()
+        } else if case .unusable(let setup)? = providerGap {
+            openAgentSettings?(setup.provider)
         } else {
             openAgentSettings?(nil)
         }
@@ -2008,6 +2154,7 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         if !capabilities.contains(.providerCommands) { composerCoordinator.providerCommands = []; composerCoordinator.providerDescriptors = [] }
         let interactionsEnabled = !disposed && !needsAuthoritativeSnapshot && commandTask == nil && !approvalInFlight
         surface.promptQueue.update(snapshot?.queuedPrompts ?? [], paused: snapshot?.queuePaused == true, enabled: interactionsEnabled)
+        surface.subagents.canStop = canStopTasks
         surface.subagents.update(snapshot?.subagents ?? [])
         surface.questions.update(snapshot?.items.first { $0.questionnaire != nil && !$0.isComplete }, enabled: interactionsEnabled)
         surface.questions.restore(questionDrafts)
@@ -2023,21 +2170,27 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         surface.composer.isEditable = !disposed && !restoringDraft
         surface.attach.isHidden = !capabilities.contains(.attachments)
         surface.modelPicker.isHidden = !capabilities.contains(.modelSelection)
+        surface.modelPicker.permissionsTitle = nativePermissionModes.isEmpty ? nil : snapshot?.nativePermissionMode?.title
         surface.attach.isEnabled = capabilities.contains(.attachments) && !disposed && !restoringDraft
         surface.microphone.isEnabled = !disposed && !restoringDraft && snapshot?.status != .closed
         surface.microphone.toolTip = voice.state == .idle ? "Dictate a message on this Mac" : "Finish dictation"
         surface.dictating = voice.state != .idle
         surface.send.isEnabled = canSendDraft
+        surface.composer.situationHints = composerSituationHints
         surface.stop.isEnabled = !disposed && !needsAuthoritativeSnapshot && stopTask == nil && !stopRequested &&
             (submitting || snapshot?.status == .working || snapshot?.status == .waiting || hasActiveQueue)
-        surface.stop.toolTip = "Stop this turn" + (keyDisplay?(.stopAgent).map { " (\($0))" } ?? "")
+        surface.stop.stopping = stopTask != nil || stopRequested
+        surface.stop.toolTip = surface.stop.stopping ? "Stopping…" : "Stop this turn" + (keyDisplay?(.stopAgent).map { " (\($0))" } ?? "")
         let busy = submitting || snapshot?.status == .working || snapshot?.status == .waiting || hasActiveQueue
-        surface.send.toolTip = busy && capabilities.contains(.promptQueue)
+        surface.send.toolTip = sendUnavailableReason ?? (busy && capabilities.contains(.promptQueue)
             ? "Queue this prompt for the next response"
-            : "Send message"
+            : "Send message")
+        surface.send.setAccessibilityHelp(surface.send.toolTip)
         surface.model.isEnabled = canEditSelection && !needsAuthoritativeSnapshot
         surface.effort.isEnabled = surface.model.isEnabled && !supportedEfforts.isEmpty
-        surface.providerGap = providerGap
+        surface.providerGap = progress.providerSetupShown && providerGap != nil
+            ? .settingUp(progress.providerSetupStatus ?? "Setting up providers…") : providerGap
+        scheduleProgressWakeUps(for: snapshot)
         surface.contextIndicator.update(usedTokens: snapshot?.contextUsage?.usedTokens,
                                         contextWindow: snapshot?.contextUsage?.contextWindow)
         let canCompact = composerCoordinator.providerCommands.contains("compact") && snapshot?.status == .idle && commandTask == nil
@@ -2045,17 +2198,19 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         surface.setActivity(status: snapshot?.status ?? .idle, submitting: submitting)
         updateSelectionMenus()
         surface.setApprovalsEnabled(!approvalInFlight && commandTask == nil && !disposed && !needsAuthoritativeSnapshot)
-        surface.feedback.stringValue = errorMessage ?? notice?.text ?? statusText
+        let feedbackText = errorMessage ?? notice?.text ?? statusText
+        surface.noticeMessage = feedbackText
         surface.noticeTone = noticeTone
         surface.feedback.toolTip = surface.feedback.stringValue
         surface.feedback.setAccessibilityValue(surface.feedback.stringValue)
         surface.retry.isHidden = errorMessage == nil
-        surface.dismissNotice.isHidden = errorMessage != nil || (notice == nil && preparingAttachments == 0)
+        surface.dismissNotice.isHidden = errorMessage != nil
+            || (notice == nil && preparingAttachments == 0 && failureBanner == nil)
         let cancelsPreparation = notice == nil && preparingAttachments > 0
         surface.dismissNotice.toolTip = cancelsPreparation ? "Stop preparing attachments" : "Dismiss message"
         surface.dismissNotice.setAccessibilityLabel(cancelsPreparation ? "Stop preparing attachments" : "Dismiss message")
         let retryable = retryableTurnItem
-        surface.retryTurn.isHidden = errorMessage != nil || notice != nil || retryable == nil
+        surface.retryTurn.isHidden = errorMessage != nil || notice != nil || retryable == nil || failureBannerClosed
         let blockedRetry = retryable.flatMap { item in
             if item.attachments?.isEmpty == false, !capabilities.contains(.attachments) {
                 return Self.attachmentsUnavailable + " Its attachments can't be sent again."
@@ -2064,6 +2219,12 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         }
         surface.retryTurn.isEnabled = retryTask == nil && commandTask == nil && canSend && blockedRetry == nil
         surface.retryTurn.toolTip = blockedRetry ?? "Send that prompt again as a new message"
+        // A typed failure's recovery leads the notice; Retry follows it when there's room.
+        let recovery = failureAction
+        let providerTitle = snapshot.map { providerConfig(Self.providerKey($0), kind: $0.provider).title } ?? selection.provider.name
+        surface.setRecovery(recovery?.title, help: recovery?.help(provider: providerTitle))
+        surface.recover.isEnabled = commandTask == nil && retryTask == nil && !disposed
+            && (recovery != .compactAndRetry || (canSend && blockedRetry == nil))
         let limit = usageLimit
         surface.resumeAtReset.isHidden = surface.retryTurn.isHidden || limit?.resetsAt == nil
         surface.resumeAtReset.title = limit?.retryAt == nil ? "Resume at Reset" : "Cancel Scheduled Retry"
@@ -2071,6 +2232,7 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         surface.resumeAtReset.toolTip = limit?.retryAt == nil ? "Send that prompt again by itself when the usage limit resets"
             : "Don't send that prompt again by itself"
         surface.newConversation.isHidden = errorMessage != nil || notice != nil || snapshot?.status != .closed || onNewConversation == nil
+        updateResetCountdown()
         surface.refreshComposer()
         surface.needsLayout = true
     }
@@ -2107,15 +2269,22 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
             switch notice.kind {
             case .warning: return .warning
             case .info: return .info
+            case .progress: return .progress
             }
         }
         if voice.state == .authorizing || preparingAttachments > 0 || historyTask != nil || needsAuthoritativeSnapshot { return .progress }
         if voice.state == .listening { return .info }
+        if progressStatus != nil { return .progress }
         switch snapshot?.status {
         case nil: return .progress
         case .failed:
             if usageLimit != nil { return .warning }
             return snapshot?.turns?.last?.outcome == .interrupted ? .warning : .danger
+        case .idle where latestFailure != nil:
+            // A failure the conversation recovered from, such as a lost session, reads as one.
+            return usageLimit != nil || latestFailure?.kind == .cancelled ? .warning : .danger
+        case .idle where retryableTurnItem != nil && snapshot?.turns?.last?.outcome == .failed:
+            return .danger
         default: return .info
         }
     }
@@ -2129,20 +2298,26 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         if preparingAttachments > 0 { return composerWork.preparation ?? "Preparing attachments…" }
         if historyTask != nil { return "Looking through past conversations…" }
         if needsAuthoritativeSnapshot { return "Reconnecting… Your transcript and draft are kept here." }
+        if let progress = progressStatus { return progress }
         if submitting { return "" }
         switch snapshot?.status {
         case .working, .waiting: return ""
         case .closed: return "This conversation has ended."
         // A turn cut short by a server restart says so in the conversation; it didn't fail.
         case .failed:
-            if let limit = usageLimit {
-                let reset = limit.resetsAt.map { " · Resets at " + Self.moment($0) } ?? " · Reset time unknown"
-                let scheduled = limit.retryAt.map { " · Sends again at " + Self.moment($0) } ?? ""
-                return "Usage limit reached" + reset + scheduled
-            }
+            if let limit = usageLimit { return usageLimitStatus(limit) }
+            // A typed failure says what went wrong in a sentence; its card has the details.
+            if latestFailure != nil { return failureBanner ?? "" }
             return snapshot?.turns?.last?.outcome == .interrupted ? "Interrupted" : "Turn failed · Change the model or try again"
-        case .idle: return retryableTurnItem != nil ? "Stopped" : ""
-        case nil: return "Connecting…"
+        case .idle:
+            if let limit = usageLimit { return usageLimitStatus(limit) }
+            if latestFailure != nil { return failureBanner ?? "" }
+            // A turn that failed without a typed failure, as an older backend reports one,
+            // says it failed, not that it was stopped.
+            guard retryableTurnItem != nil else { return "" }
+            return snapshot?.turns?.last?.outcome == .failed ? "Turn failed · Change the model or try again" : "Stopped"
+        // The first read: `progressStatus` says so once it takes a moment.
+        case nil: return ""
         }
     }
 
@@ -2151,6 +2326,28 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         formatter.timeStyle = .short
         formatter.dateStyle = Calendar.current.isDateInToday(date) ? .none : .short
         return formatter.string(from: date)
+    }
+
+    /// Why a written draft can't be sent now, for Send's help; nil when it can, or only
+    /// lacks text.
+    var sendUnavailableReason: String? {
+        guard !canSend || preparingAttachments > 0 || commandTask != nil || approvalInFlight else { return nil }
+        if preparingAttachments > 0 { return "Sends once the attachments are ready" }
+        if snapshot?.status == .closed { return "This conversation has ended. Start a new one to keep going." }
+        if needsAuthoritativeSnapshot { return "Sends once the conversation reconnects" }
+        if snapshot == nil || restoringDraft { return "Sends once the conversation has opened" }
+        if providerGap != nil { return "Add or turn on a provider in Agent Settings first" }
+        if commandTask != nil || approvalInFlight { return "Sends once the last request is answered" }
+        return "Wait for this response to finish, then send"
+    }
+
+    /// What sending does now, when it isn't the usual: queuing while the agent works, or
+    /// nothing in a conversation that ended.
+    private var composerSituationHints: [String]? {
+        if snapshot?.status == .closed { return ["This conversation has ended", "Conversation ended"] }
+        let busy = submitting || snapshot?.status == .working || snapshot?.status == .waiting || hasActiveQueue
+        guard busy, capabilities.contains(.promptQueue) else { return nil }
+        return ["Queue a message for after this response", "Queue a message"]
     }
 
     var canSendDraft: Bool {
@@ -2189,9 +2386,14 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
     }
 
     /// Reloads the providers and their models, as after they change in the agent settings.
+    /// The conversation says it is setting them up until the new ones' models are listed;
+    /// a read already under way started before the change, so it starts again.
     func providerSettingsChanged() {
         modelCatalogLoadedAt = .distantPast
-        refreshModelCatalog(force: false)
+        modelCatalogFailures = [:]
+        guard modelCatalogLoader != nil || loadProviders != nil else { return }
+        beginProviderSetup()
+        refreshModelCatalog(reload: true)
     }
 
     private var modelCatalogLoader: ((AgentProviderConfig, Bool) async throws -> AgentModelCatalogReply)? {
@@ -2199,8 +2401,9 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
             ?? loadModelCatalog.map { fn in { config, force in AgentModelCatalogReply(models: try await fn(config.kind, force)) } }
     }
 
-    private func refreshModelCatalog(force: Bool = false) {
-        if force {
+    /// `force` asks each CLI anew; `reload` only reads again now, as after the settings changed.
+    private func refreshModelCatalog(force: Bool = false, reload: Bool = false) {
+        if force || reload {
             modelCatalogTask?.cancel()
             modelCatalogTask = nil
         } else {
@@ -2208,6 +2411,7 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         }
         guard modelCatalogLoader != nil || loadProviders != nil else { return }
         modelCatalogLoadedAt = Date()
+        beginCountingModelCatalogFailures()
         let generation = connectionGeneration
         let taskID = UUID()
         modelCatalogTaskID = taskID
@@ -2218,8 +2422,9 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
                     self.modelCatalogTask = nil
                 }
             }
-            if let state = try? await self.loadProviders?() {
-                guard !Task.isCancelled, !self.disposed, generation == self.connectionGeneration else { return }
+            let state = try? await self.loadProviders?()
+            guard !Task.isCancelled, !self.disposed, generation == self.connectionGeneration else { return }
+            if let state {
                 self.providersLoaded = true
                 // A host without settings to add providers in keeps offering the built-in kinds.
                 self.providers = state.settings.providers.isEmpty && self.openAgentSettings == nil
@@ -2236,6 +2441,9 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
                 self.warnIfUnavailable()
             }
             let providers = self.menuProviders
+            let settingUp = self.progress.settingUpProviders
+            self.providersReadDuringSetup(pending: providers.filter { self.modelCatalogs[$0.id] == nil },
+                                          gap: self.providerGap != nil || (state == nil && self.loadProviders != nil))
             await withTaskGroup(of: Void.self) { group in
                 for provider in providers {
                     group.addTask { @MainActor [weak self] in
@@ -2243,7 +2451,38 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
                     }
                 }
             }
+            // A provider just added is checked while its models are listed; read its sign-in
+            // and version once that is done, as nothing else says when its check ends.
+            guard settingUp, !Task.isCancelled, !self.disposed, generation == self.connectionGeneration,
+                  providers.contains(where: { self.providerHealth[$0.id] == nil }),
+                  let later = try? await self.loadProviders?(),
+                  !Task.isCancelled, !self.disposed, generation == self.connectionGeneration else { return }
+            self.providerHealth = Dictionary(later.health.map { ($0.provider, $0) }, uniquingKeysWith: { _, last in last })
+            self.menuState = nil
+            self.updateControls()
+            self.warnIfUnavailable()
         }
+    }
+
+    /// Lets the next refresh run after a growing delay instead of on every streamed update.
+    func noteModelCatalogFailure(providerID: String) {
+        if modelCatalogFailureNoted.insert(providerID).inserted { modelCatalogFailures[providerID, default: 0] += 1 }
+        modelCatalogLoadedAt = Date().addingTimeInterval(modelCatalogRetryDelay - 60)
+    }
+
+    /// A refresh began: each provider's next failure counts once in it.
+    func beginCountingModelCatalogFailures() { modelCatalogFailureNoted = [] }
+
+    /// A provider's discovery worked: its failures no longer count toward the backoff.
+    func noteModelCatalogSuccess(providerID: String) {
+        modelCatalogFailures[providerID] = nil
+    }
+
+    /// How long after a failed discovery the next refresh waits: 5 s, doubling per failure
+    /// in a row of the provider that failed most, up to a minute.
+    var modelCatalogRetryDelay: TimeInterval {
+        let failures = modelCatalogFailures.values.max() ?? 0
+        return min(60, 5 * pow(2, Double(min(8, max(0, failures - 1)))))
     }
 
     private func fetchModelCatalog(provider: AgentProviderConfig, force: Bool, generation: UInt64) async {
@@ -2252,12 +2491,14 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
             let reply = try await loader(provider, force)
             guard !Task.isCancelled, !disposed, generation == connectionGeneration else { return }
             // An empty reply is a discovery that failed, not a provider without models:
-            // the next refresh asks again instead of waiting out the minute.
-            if reply.models.isEmpty && provider.enabled { modelCatalogLoadedAt = .distantPast }
+            // the next refresh asks again sooner than a minute, but backs off.
+            if reply.models.isEmpty && provider.enabled { noteModelCatalogFailure(providerID: provider.id) }
+            else if !reply.models.isEmpty { noteModelCatalogSuccess(providerID: provider.id) }
             modelCatalogs[provider.id] = reply.models
             unavailableModelCatalogs.remove(provider.id)
             menuState = nil
             updateControls()
+            modelsArrivedDuringSetup(provider, failed: reply.models.isEmpty && provider.enabled)
             // A saved reply came back at once while the backend refreshes; join that live
             // refresh so stale models are replaced once it finishes.
             if !force, reply.source == "saved", let live = try? await loader(provider, true) {
@@ -2270,10 +2511,11 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
             }
         } catch {
             guard !Task.isCancelled, !disposed, generation == connectionGeneration else { return }
-            modelCatalogLoadedAt = .distantPast
+            noteModelCatalogFailure(providerID: provider.id)
             unavailableModelCatalogs.insert(provider.id)
             menuState = nil
             updateControls()
+            modelsArrivedDuringSetup(provider, failed: true)
         }
     }
 
@@ -2297,7 +2539,8 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
     /// conversation would otherwise fail only after a prompt is sent.
     private func warnIfUnavailable() {
         let config = providerConfig(selection.providerKey, kind: selection.provider)
-        guard snapshot?.providerSession == nil || !isCurrentProvider(config.id),
+        // With no provider able to run, the empty conversation explains it instead.
+        guard providerGap == nil, snapshot?.providerSession == nil || !isCurrentProvider(config.id),
               let reason = unavailability(config) else { return }
         let key = config.id + "\n" + reason.detail
         guard announcedUnavailable != key else { return }
@@ -2309,8 +2552,11 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         providers.first { $0.id == key && $0.kind == kind } ?? .builtIn(kind)
     }
 
+    /// A configured provider's name, such as “Claude Code” or “Work”.
+    func providerTitle(_ key: String, kind: AgentChatProvider) -> String { providerConfig(key, kind: kind).title }
+
     /// The conversation's provider ID, a built-in one's being its kind's name.
-    private static func providerKey(_ snapshot: AgentChatSnapshot) -> String {
+    static func providerKey(_ snapshot: AgentChatSnapshot) -> String {
         snapshot.providerID ?? snapshot.provider.rawValue
     }
 
@@ -2333,15 +2579,20 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         !disposed && commandTask == nil && snapshot != nil && snapshot?.status != .closed
     }
 
-    /// Agents still running in Claude's process, which a model or effort change ends.
+    /// Agents still running in the provider's process, which `/clear` would orphan.
     private var runningSubagents: Int { snapshot?.subagents?.filter { $0.status == .running }.count ?? 0 }
 
-    /// Asks before a choice that restarts Claude while it runs agents; nil asks with a sheet.
+    /// Asks before a change that restarts the provider while it runs agents in the
+    /// background, which stops them; nil asks with a sheet.
     var confirmAgentRestart: ((Int) async -> Bool)?
 
-    private func confirmingRestart(_ apply: @escaping () -> Void) {
+    /// Applies a change, first asking when it restarts the provider while agents run. Model
+    /// and effort changes apply in place on every provider (Claude's through control requests,
+    /// Codex's with each turn, ACP agents' through session options), so only another provider
+    /// taking over, or Claude's effort going back to its default, restarts one.
+    private func confirmingRestart(_ restarts: Bool, _ apply: @escaping () -> Void) {
         let running = runningSubagents
-        guard running > 0, snapshot?.provider == .claude, snapshot?.providerSession != nil else { apply(); return }
+        guard restarts, running > 0 else { apply(); return }
         Task { [weak self] in
             guard let self else { return }
             let confirmed = await (self.confirmAgentRestart ?? self.presentRestartConfirmation)(running)
@@ -2354,12 +2605,15 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         guard let window = surface.window else { return true }
         let alert = NSAlert()
         alert.messageText = running == 1 ? "Stop the running agent?" : "Stop \(running) running agents?"
-        alert.informativeText = "Claude restarts with the new model or reasoning effort on your next message, which stops the agents it is running in the background."
+        alert.informativeText = "This change restarts the agent on your next message, which stops the agents it is running in the background."
         alert.addButton(withTitle: "Change and Stop Agents")
         alert.addButton(withTitle: "Cancel")
         return await present(alert, on: window) == .alertFirstButtonReturn
     }
 
+    /// A model or effort change applies to the next message without restarting the
+    /// provider, so agents running in the background carry on and nothing asks first;
+    /// another provider taking over asks, as it stops them.
     func selectModel(provider: AgentChatProvider, providerID: String? = nil, model: String?) {
         // A picker opened while idle can finish during reconnection. Keep that
         // choice as a local draft until an authoritative snapshot arrives.
@@ -2368,15 +2622,16 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         let trimmed = model?.trimmingCharacters(in: .whitespacesAndNewlines)
         let chosen = AgentModelSelection(provider: provider, providerID: key, model: trimmed?.isEmpty == false ? trimmed : nil)
         guard chosen != selection else { return applyModel(chosen) }
+        let restarts = snapshot != nil && !isCurrentProvider(key)
         guard switchingHandsOff, !isCurrentProvider(key), key != selection.providerKey else {
-            return confirmingRestart { [weak self] in self?.applyModel(chosen) }
+            return confirmingRestart(restarts) { [weak self] in self?.applyModel(chosen) }
         }
         Task { [weak self] in
             guard let self else { return }
             let config = self.providerConfig(key, kind: provider)
             let confirmed = await (self.confirmProviderHandoff ?? self.presentHandoffConfirmation)(config.title)
             guard confirmed, !self.disposed else { self.menuState = nil; self.updateControls(); return }
-            self.confirmingRestart { [weak self] in self?.applyModel(chosen) }
+            self.confirmingRestart(restarts) { [weak self] in self?.applyModel(chosen) }
         }
     }
 
@@ -2410,8 +2665,9 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
     func selectEffort(_ effort: AgentReasoningEffort?) {
         guard surface.effort.isEnabled else { return }
         if let effort, !supportedEfforts.contains(effort) { return }
-        guard effort != reasoningEffort else { return applyEffort(effort) }
-        confirmingRestart { [weak self] in self?.applyEffort(effort) }
+        // Claude takes a new effort in place but goes back to its default only by restarting.
+        let restarts = effort == nil && snapshot?.provider == .claude && snapshot?.reasoningEffort != nil
+        confirmingRestart(restarts) { [weak self] in self?.applyEffort(effort) }
     }
 
     private func applyEffort(_ effort: AgentReasoningEffort?) {
@@ -2528,7 +2784,10 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
         surface.model.providerLogo = noProvider ? nil : selection.provider
         surface.model.providerConfig = providerConfig(selection.providerKey, kind: selection.provider)
         surface.model.select(nil)
-        surface.model.displayedTitle = noProvider ? "No Provider" : modelTitle(displayedSelection)
+        // Before its models are known, the configured provider's own name, such as an account's.
+        surface.model.displayedTitle = noProvider ? "No Provider"
+            : displayedSelection.model == nil ? providerConfig(selection.providerKey, kind: selection.provider).title
+            : modelTitle(displayedSelection)
         surface.model.icon = selection.provider == .claude ? .sparkles : .cpu
         surface.model.toolTip = noProvider
             ? (providers.isEmpty ? "Add a provider in Agent Settings to choose a model." : "Turn a provider on in Agent Settings to choose a model.")
@@ -2560,6 +2819,10 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
             surface.scrollTranscriptPage(up: pagesUp)
             return true
         }
+        if commandSelector == #selector(NSResponder.insertBacktab(_:)), capabilities.contains(.planMode), !textView.hasMarkedText() {
+            togglePlanMode()
+            return true
+        }
         if commandSelector == #selector(NSResponder.moveUp(_:)) || commandSelector == #selector(NSResponder.moveDown(_:)),
            !textView.hasMarkedText(), recallPrompt(older: commandSelector == #selector(NSResponder.moveUp(_:))) { return true }
         guard commandSelector == #selector(NSResponder.insertNewline(_:)) else { return false }
@@ -2573,7 +2836,8 @@ final class AgentPaneController: NSObject, NSTextViewDelegate, NSMenuDelegate {
 /// A composer message with its own lifetime: snapshots leave it alone, the user can
 /// dismiss it, and an informational one goes away by itself.
 struct AgentComposerNotice: Equatable {
-    enum Kind: Equatable { case warning, info }
+    /// `progress` says what is under way, with a spinner, until the work replaces it.
+    enum Kind: Equatable { case warning, info, progress }
     var text: String
     var kind: Kind
 }
@@ -2643,6 +2907,15 @@ extension AgentPaneController {
         draftRevision &+= 1
         try await store.write(captureDraft(), revision: draftRevision)
     }
+    /// `flushDraft()` without waiting for anything, for an app that is terminating. A draft
+    /// still being restored is left as it was saved.
+    func saveDraftNow() throws {
+        voice.stop()
+        guard !restoringDraft, let store = draftStore else { return }
+        draftSaveTask?.cancel()
+        draftRevision &+= 1
+        try store.writeNow(captureDraft(), revision: draftRevision)
+    }
 
     private func deliverQueued(_ prompt: AgentQueuedPrompt) {
         guard commandTask == nil else { return }
@@ -2662,20 +2935,50 @@ extension AgentPaneController {
 
 
 extension AgentPaneController {
-    func bind(_ connection: AgentConnection, host: AgentHostServices, theme: AgentTheme) {
-        capabilities = connection.capabilities
-        backendAdvice = connection.backendAdvice
+    /// Shows only the composer controls and actions `capabilities` backs.
+    func applyCapabilities() {
         surface.composer.setAccessibilityHelp(capabilities.contains(.planMode)
             ? "Ask anything. Return sends; Shift-Return adds a new line; Shift-Tab toggles plan mode."
             : "Ask anything. Return sends; Shift-Return adds a new line.")
-        var disabled = Set<String>()
+        var disabled = unbackedActions
         if !capabilities.contains(.modelSelection) { disabled.formUnion(["model", "effort"]) }
         if !capabilities.contains(.planMode) { disabled.insert("plan") }
         if !capabilities.contains(.attachments) { disabled.insert("attach") }
-        if connection.history == nil, connection.library == nil { disabled.insert("resume") }
-        if connection.composerContext == nil { disabled.insert("skills") }
-        if connection.draftURL == nil { disabled.formUnion(["stash", "stashes"]) }
         composerCoordinator.disabledActions = disabled
+    }
+
+    /// Stops offering the feature `request` needs, for this conversation, once its backend
+    /// answered it as unsupported. `AgentCapabilities.all` is a connection's default, so a
+    /// transport that never declared what it supports claims features it lacks; without
+    /// this, the control would stay and fail the same way on every use. True when a
+    /// feature was withdrawn, so the caller says so instead of a generic failure.
+    @discardableResult
+    func withdrawCapability(after request: AgentChatRequest) -> Bool {
+        let refused: AgentCapabilities
+        switch request {
+        case .setPlan: refused = .planMode
+        case .deliverQueued where snapshot?.status == .working: refused = .steering
+        default: return false
+        }
+        guard capabilities.contains(refused) else { return false }
+        capabilities.remove(refused)
+        applyCapabilities()
+        updateControls()
+        titleDidChange?()
+        let feature = refused == .planMode ? "Plan mode" : "Sending a queued message during a response"
+        showNotice("\(feature) isn't available in this conversation, so it is no longer offered.", kind: .info)
+        return true
+    }
+
+    func bind(_ connection: AgentConnection, host: AgentHostServices, theme: AgentTheme) {
+        capabilities = connection.capabilities
+        backendAdvice = connection.backendAdvice
+        var unbacked = Set<String>()
+        if connection.history == nil, connection.library == nil { unbacked.insert("resume") }
+        if connection.composerContext == nil { unbacked.insert("skills") }
+        if connection.draftURL == nil { unbacked.formUnion(["stash", "stashes"]) }
+        unbackedActions = unbacked
+        applyCapabilities()
         updateForkAvailability()
         surface.theme = theme
         surface.themeDidChange()
@@ -2697,6 +3000,7 @@ extension AgentPaneController {
         }
         surface.onRunShellCommand = host.runCommand
         composerCoordinator.loadFiles = host.loadFiles
+        composerCoordinator.hostUnavailableCommands = host.unavailableSlashCommands
         if let loadThreads = host.loadThreads {
             composerCoordinator.loadThreads = { [weak self] in
                 let threads = try await loadThreads()
@@ -2729,16 +3033,18 @@ extension AgentPaneController {
             }
         }
         loadProviders = connection.providers
+        providerChanges?.cancel()
+        providerChanges = connection.providerManagement?.changes.map { changes in
+            let stream = changes()
+            return Task { [weak self] in
+                for await _ in stream { self?.providerSettingsChanged() }
+            }
+        }
         openTerminal = host.runCommand
+        openBrowser = host.openBrowser
         openAgentSettings = host.openAgentSettings
         addAgentProvider = host.addAgentProvider
         presentHistory = host.presentHistory
-        if providerSettingsObserver == nil {
-            providerSettingsObserver = NotificationCenter.default.addObserver(
-                forName: .agentProviderSettingsDidChange, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.providerSettingsChanged() }
-            }
-        }
         if let providerID = connection.providerID {
             selection = AgentModelSelection(provider: connection.provider, providerID: providerID, model: selection.model)
         }
@@ -2747,6 +3053,8 @@ extension AgentPaneController {
         library = connection.library
         loadCheckpoint = connection.checkpoint
         conversationRequest = connection.conversation
+        nativePermissionModeUnavailable = connection.nativePermissionModeUnavailable
+        surface.modelPicker.permissionsItem = { [weak self] theme in self?.nativePermissionMenuItem(theme: theme) }
         if let url = connection.draftURL { configureDraftStore(url); configureStash(draftURL: url) }
         if let fetch = connection.attachment {
             attachmentCache.fetch = { item, attachment in

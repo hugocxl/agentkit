@@ -142,10 +142,21 @@ final class AgentInlineHTMLTests: XCTestCase {
         XCTAssertEqual(text.string, "safe text!")
     }
 
-    func testIframesAndUnknownTagsKeepOnlyText() {
+    func testIframesAndHTMLTagsKeepOnlyTextWhileUnknownTagsStayLiteral() {
         let text = html("<iframe src=\"https://evil.test\">fallback</iframe> <custom-tag data-x=1>kept</custom-tag> <div onmouseover=\"x()\">div</div>")
-        XCTAssertEqual(text.string, "fallback kept div")
+        XCTAssertEqual(text.string, "fallback <custom-tag data-x=1>kept</custom-tag> div")
         XCTAssertNil(attribute(.link, of: "fallback", in: text))
+    }
+
+    func testAngleBracketPlaceholdersAndGenericsStayVisible() {
+        XCTAssertEqual(html("run git checkout <branch> then push").string, "run git checkout <branch> then push")
+        XCTAssertEqual(html("returns a Promise<void> or an Array<T>").string, "returns a Promise<void> or an Array<T>")
+        XCTAssertEqual(html("Press <Enter>, then paste <your-token> into <title>.").string,
+                       "Press <Enter>, then paste <your-token> into <title>.")
+        XCTAssertEqual(html("<b>bold</b> and <branch>").string, "bold and <branch>", "Known tags still format around placeholders")
+        XCTAssertEqual(html("a<title>Page</title>b <link rel=x> c").string, "ab c", "Written as HTML, the same names are still HTML")
+        let generic = html("a `Map<K, V>` and Map<K, V>")
+        XCTAssertTrue(generic.string.hasSuffix("Map<K, V>"), generic.string)
     }
 
     func testEventAttributesNeverReachOutput() {

@@ -57,16 +57,17 @@ final class AgentToolCallVisibilityTests: XCTestCase {
         var snapshot = AgentChatSnapshot(session: SessionId(), project: ProjectId(), provider: .claude, status: .working, items: items)
         snapshot.turns = turns
         pane.render(snapshot)
-        XCTAssertNotNil(pane.transcript.entryID(showing: "read"))
+        func shows(_ id: String) -> Bool { pane.transcript.accessibilityEntries.contains { $0.items.contains { $0.id == id } } }
+        XCTAssertTrue(shows("read"))
         AgentToolCallVisibility.current = .hideAll
         XCTAssertEqual(AgentToolCallVisibility.defaults.string(forKey: AgentToolCallVisibility.key), "hideAll")
         XCTAssertEqual(pane.toolCallVisibility, .hideAll)
-        XCTAssertNil(pane.transcript.entryID(showing: "running"))
+        XCTAssertFalse(shows("running"))
 
         XCTAssertTrue(pane.performFind(.open))
-        XCTAssertNotNil(pane.transcript.entryID(showing: "running"), "Find shows hidden work so every match has a row")
+        XCTAssertTrue(shows("running"), "Find shows hidden work so every match has a place")
         XCTAssertTrue(pane.performFind(.close))
-        XCTAssertNil(pane.transcript.entryID(showing: "running"))
+        XCTAssertFalse(shows("running"))
 
         let menu = try XCTUnwrap(pane.conversationMenuItems().first { $0.title == "Tool Calls" }?.submenu)
         XCTAssertEqual(menu.items.map(\.title), ["Show All", "Hide Successful", "Hide All", "Zen"])

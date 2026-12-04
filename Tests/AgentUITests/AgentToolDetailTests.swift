@@ -60,7 +60,7 @@ final class AgentToolDetailTests: XCTestCase {
         row.grouped = true
         XCTAssertEqual(row.captureState().toolExpandedIDs, state.toolExpandedIDs)
         row.restoreState(AgentTimelineRowState())
-        XCTAssertEqual(row.preferredHeight(for: 400), 30)
+        XCTAssertEqual(row.preferredHeight(for: 400), 26, "A step under a line of work is a compact row")
         row.update([.init(id: "undated", kind: .tool, text: "Read", detail: "Output")])
         XCTAssertNil(header.timestampTooltip, "Reused tool rows must clear a previous activity's timestamp")
     }
@@ -158,25 +158,41 @@ final class AgentToolDetailTests: XCTestCase {
         done.status = .completed
         done.completedAt = start.addingTimeInterval(75)
         shown = try header(.init(id: "t", kind: .tool, text: "Bash", tool: done))
-        XCTAssertEqual(shown.suffix, "1m, 15s")
+        XCTAssertEqual(shown.suffix, "1m 15s")
     }
 
-    func testFoldSummaryCountsCallsAndFailuresNotThinkingOrCards() throws {
-        let row = AgentCompletedWorkRow(frame: .zero)
-        row.update([
-            .init(id: "think", kind: .tool, text: "Thinking", detail: "Hmm", workContext: .init(itemType: "reasoning")),
-            .init(id: "todo", kind: .tool, text: "TodoWrite", detail: "{}", tool: .init(name: "TodoWrite"), workContext: .init(itemType: "todo_list")),
+    private func workSummary(_ items: [AgentChatItem], duration: TimeInterval? = nil, width: CGFloat = .greatestFiniteMagnitude,
+                             turnEnded: Bool = true) -> NSAttributedString {
+        let steps = items.map { AgentWorkPresentation.step($0, root: "/repo", turnEnded: turnEnded) }
+        let style = AgentWorkPresentation.Style(font: .systemFont(ofSize: 13), code: .monospacedSystemFont(ofSize: 12, weight: .regular),
+                                                digits: .monospacedDigitSystemFont(ofSize: 12, weight: .regular), text: .gray, strong: .black,
+                                                danger: .red, added: .green, removed: .orange)
+        return AgentWorkPresentation.summary(steps, tools: items.filter(AgentWorkPresentation.isToolCall).compactMap(\.tool),
+                                             duration: duration, width: width, style: style)
+    }
+
+    func testWorkSummaryCountsCallsAndLeadsWithWhatFailed() throws {
+        let items: [AgentChatItem] = [
+            .init(id: "think", kind: .tool, text: "Thinking", detail: "Hmm", isComplete: true, workContext: .init(itemType: "reasoning")),
             .init(id: "ok", kind: .tool, text: "Read", tool: .init(category: .read, status: .completed)),
-            .init(id: "bad", kind: .tool, text: "Bash", tool: .init(category: .command, status: .completed, exitCode: 1)),
-            .init(id: "stopped", kind: .tool, text: "Bash", tool: .init(category: .command, status: .interrupted)),
-            .init(id: "note", kind: .assistant, text: "Looking"),
-        ])
-        XCTAssertEqual(row.summary, "Read 1 file, ran 2 commands, 1 message · 1 failed", "Actions read in the order the work first did each")
+            .init(id: "bad", kind: .tool, text: "Bash", tool: .init(name: "Bash", category: .command, input: #"{"command":"swift test"}"#,
+                                                                     status: .completed, exitCode: 1)),
+            .init(id: "more", kind: .tool, text: "Bash", tool: .init(name: "Bash", category: .command, input: #"{"command":"ls"}"#, status: .completed)),
+        ]
+        let summary = workSummary(items, duration: 32)
+        XCTAssertEqual(summary.string, "swift test failed · Ran 2 commands, read 1 file · 32s",
+                       "The failure leads; thinking counts in the time, not as an action; commands outrank reads")
+        let failure = (summary.string as NSString).range(of: "failed")
+        XCTAssertEqual(summary.attribute(.foregroundColor, at: failure.location, effectiveRange: nil) as? NSColor, .red)
+        for width: CGFloat in [160, 120, 60] {
+            let narrow = workSummary(items, duration: 32, width: width)
+            XCTAssertTrue(narrow.string.contains("failed"), "Any width keeps the failure: \(narrow.string)")
+            XCTAssertFalse(narrow.string.hasSuffix("…"))
+        }
     }
 
-    func testFoldSummarySaysWhatTheWorkDidAndCountsChangedLines() throws {
-        let row = AgentCompletedWorkRow(frame: .zero)
-        row.update([
+    func testWorkSummarySaysWhatTheWorkDidAndCountsChangedLines() throws {
+        let items: [AgentChatItem] = [
             .init(id: "r1", kind: .tool, text: "Read", tool: .init(category: .read, status: .completed, filePaths: ["a.swift"])),
             .init(id: "r2", kind: .tool, text: "Read", tool: .init(category: .read, status: .completed, filePaths: ["b.swift"])),
             .init(id: "e1", kind: .tool, text: "Edit", tool: .init(category: .edit, status: .completed,
@@ -184,14 +200,77 @@ final class AgentToolDetailTests: XCTestCase {
             .init(id: "e2", kind: .tool, text: "Edit", tool: .init(category: .edit, status: .completed,
                 fileChanges: [.init(path: "a.swift", diff: "+three")])),
             .init(id: "s", kind: .tool, text: "Grep", tool: .init(category: .search, status: .completed)),
-        ])
-        XCTAssertEqual(row.summary, "Read 2 files, edited 1 file, searched once", "Edits of one file count it once")
-        XCTAssertEqual(row.lines?.added, 3)
-        XCTAssertEqual(row.lines?.removed, 1)
-        XCTAssertEqual(AgentCompletedWorkRow.compactCount(999), "999")
-        XCTAssertEqual(AgentCompletedWorkRow.compactCount(1_234), "1.2k")
-        XCTAssertEqual(AgentCompletedWorkRow.compactCount(12_000), "12k")
-        XCTAssertEqual(AgentCompletedWorkRow.compactCount(2_000_000), "2m")
+        ]
+        XCTAssertEqual(workSummary(items).string, "Edited 1 file, read 2 files and 1 more  +3 −1", "Edits of one file count it once")
+        let lines = try XCTUnwrap(AgentWorkPresentation.changedLines(items.compactMap(\.tool)))
+        XCTAssertEqual(lines.added, 3)
+        XCTAssertEqual(lines.removed, 1)
+        XCTAssertEqual(AgentWorkPresentation.compactCount(999), "999")
+        XCTAssertEqual(AgentWorkPresentation.compactCount(1_234), "1.2k")
+        XCTAssertEqual(AgentWorkPresentation.compactCount(12_000), "12k")
+        XCTAssertEqual(AgentWorkPresentation.compactCount(2_000_000), "2m")
+    }
+
+    func testWorkSummaryChoosesItsFormByWidth() throws {
+        let items: [AgentChatItem] = ["a", "b", "c"].map {
+            .init(id: $0, kind: .tool, text: "Read", tool: .init(category: .read, status: .completed, filePaths: [$0 + ".swift"]))
+        } + [.init(id: "x", kind: .tool, text: "Bash", tool: .init(name: "Bash", category: .command, input: #"{"command":"make"}"#, status: .completed)),
+             .init(id: "w", kind: .tool, text: "WebFetch", tool: .init(name: "WebFetch", category: .web, status: .completed, urls: ["https://example.com"]))]
+        var forms: [String] = []
+        for width: CGFloat in [1000, 300, 230, 150, 80] {
+            let summary = workSummary(items, duration: 95, width: width)
+            if width < 1000 { XCTAssertLessThanOrEqual(ceil(summary.size().width), width, summary.string) }
+            forms.append(summary.string)
+        }
+        XCTAssertEqual(forms, ["Ran 1 command, browsed 1 page and 3 more · 1m 35s",
+                               "Ran 1 command, browsed 1 page and 3 more",
+                               "Ran 1 command and 4 more · 1m 35s",
+                               "5 steps · 1m 35s",
+                               "5 steps"], "What the work did gives way last, after its time")
+    }
+
+    func testOneStepSummaryNamesItAndShortensItsTargetInTheMiddle() throws {
+        let command = "swift test --filter AgentUITests --parallel --num-workers 8"
+        let item = AgentChatItem(id: "b", kind: .tool, text: "Bash",
+                                 tool: .init(name: "Bash", category: .command, input: "{\"command\":\"\(command)\"}", status: .completed))
+        XCTAssertEqual(workSummary([item], duration: 12).string, "Ran " + command + " · 12s")
+        let narrow = workSummary([item], duration: 12, width: 220).string
+        XCTAssertTrue(narrow.hasPrefix("Ran swift test"), narrow)
+        XCTAssertTrue(narrow.contains("…"), narrow)
+        XCTAssertTrue(narrow.hasSuffix(" · 12s"), "The time survives; the target gives way in the middle: \(narrow)")
+        let thought = AgentChatItem(id: "t", kind: .tool, text: "Thinking", detail: "x", isComplete: true, workContext: .init(itemType: "reasoning"))
+        XCTAssertEqual(workSummary([thought], duration: 23).string, "Thought for 23s")
+        let stopped = AgentChatItem(id: "s", kind: .tool, text: "Bash", isComplete: false,
+                                    tool: .init(name: "Bash", category: .command, input: #"{"command":"swift build"}"#, status: .running))
+        XCTAssertEqual(workSummary([stopped]).string, "swift build interrupted",
+                       "A step a finished turn left running was cut off, and says so")
+    }
+
+    func testLiveLineSaysWhatTheAgentIsDoingNow() throws {
+        func live(_ items: [AgentChatItem]) -> String {
+            AgentWorkPresentation.live(items.map { AgentWorkPresentation.step($0, root: "/repo", turnEnded: false) }).plain
+        }
+        let thinking = AgentChatItem(id: "t", kind: .tool, text: "Thinking", detail: "**Planning the fix**\n\nFirst", isComplete: false,
+                                     workContext: .init(itemType: "reasoning"))
+        XCTAssertEqual(live([thinking]), "Planning the fix", "A thought's heading is what it is about")
+        let read = AgentChatItem(id: "r", kind: .tool, text: "Read", isComplete: false,
+                                 tool: .init(name: "Read", category: .read, input: #"{"file_path":"/repo/Sources/Pane.swift"}"#, status: .running))
+        XCTAssertEqual(live([thinking, read]), "Reading Pane.swift")
+        let grep = AgentChatItem(id: "g", kind: .tool, text: "Grep", isComplete: false,
+                                 tool: .init(name: "Grep", category: .search, input: #"{"pattern":"declineAlways"}"#, status: .running))
+        XCTAssertEqual(live([grep]), "Searching for declineAlways")
+        var reads = (1...3).map { index -> AgentChatItem in
+            var copy = read
+            copy.id = "r\(index)"
+            return copy
+        }
+        XCTAssertEqual(live(reads), "Reading 3 files")
+        reads.append(grep)
+        XCTAssertEqual(live(reads), "Running 4 steps")
+        var finished = read
+        finished.isComplete = true
+        finished.tool?.status = .completed
+        XCTAssertEqual(live([finished]), "Reading Pane.swift", "Between steps the newest stays, so the line doesn't flicker")
     }
 
     func testEditsAreTitledByWhatTheyDidAndCountTheirLines() throws {
@@ -279,7 +358,7 @@ final class AgentToolDetailTests: XCTestCase {
 
     func testFailureIconUsesSelectedAppDangerColorWithQuietOpacity() throws {
         for dark in [false, true] {
-            let scheme = ColorScheme(background: RGBColor(dark ? 0x102030 : 0xF0E0D0), foreground: RGBColor(dark ? 0xD0E0F0 : 0x203040), palette: [1: RGBColor(0xAA3377)])
+            let scheme = AgentColorScheme(background: RGBColor(dark ? 0x102030 : 0xF0E0D0), foreground: RGBColor(dark ? 0xD0E0F0 : 0x203040), palette: [1: RGBColor(0xAA3377)])
             let theme = AgentTheme(catalog: ThemeCatalog(entries: [ThemeEntry(name: "Custom", scheme: scheme)]), darkTheme: "Custom", lightTheme: "Custom", systemIsDark: dark)
             XCTAssertEqual(AgentToolRowPresentation.failureIconColor(theme: theme), theme.danger.withAlphaComponent(0.28))
         }

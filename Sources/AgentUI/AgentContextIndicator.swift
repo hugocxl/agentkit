@@ -63,7 +63,7 @@ final class AgentContextIndicator: AgentComposerButton {
                 from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
             return
         }
-        chatTheme.fg.withAlphaComponent(0.18).setStroke()
+        chatTheme.fg(alpha: 0.18).setStroke()
         let track = NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2))
         track.lineWidth = 2.5
         track.stroke()

@@ -43,11 +43,25 @@ final class AgentPaneView: ThemedView {
     /// Closes a composer notice; errors offer Refresh instead.
     let dismissNotice = AgentIconButton(icon: .close, label: "Dismiss message", iconSize: 12)
     let feedback = NSTextField(wrappingLabelWithString: "")
+    /// The notice's message, with `code` in backticks shown as code. A message longer than
+    /// the card shows folds behind More, which opens it in full.
+    var noticeMessage = "" {
+        didSet {
+            guard noticeMessage != oldValue else { return }
+            noticeExpanded = false
+            renderNotice()
+            needsLayout = true
+        }
+    }
+    /// Whether a long notice shows in full.
+    private(set) var noticeExpanded = false
+    /// Opens a long notice in full, or folds it again.
+    let noticeMore = PillButton("More", style: .plain)
     /// How the notice card reads: its icon and how strongly its text shows.
     enum NoticeTone: Equatable { case info, progress, warning, danger }
     var noticeTone: NoticeTone = .info { didSet { if noticeTone != oldValue { applyNoticeTone() } } }
     private let noticeIcon = NoticeIcon()
-    let transcriptScroll = NSScrollView()
+    let transcriptScroll = AgentTranscriptScrollView()
     let composerScroll = NSScrollView()
     let transcript = AgentTranscriptDocument()
     /// The find bar, created the first time Find opens; hidden while closed.
@@ -93,15 +107,57 @@ final class AgentPaneView: ThemedView {
     let mediaLoader = AgentMediaLoader()
 
     private let composerCard = AgentSurfaceCard(.composer)
+    /// Whether the composer gives way to the empty conversation's provider guidance.
+    var composerHidden: Bool { composerCard.isHidden }
+    /// Whether the empty conversation's greeting is out of sight.
+    var greetingHidden: Bool { emptyTitle.isHidden }
     /// Errors and status notes, in a glass card just above the composer.
     private let notice = AgentSurfaceCard(.panel)
     private let emptyTitle = makeLabel("What can I help with?", font: AppFont.system(21, weight: .medium))
     private let emptyDetail = makeLabel("Ask a question or make something new.", font: AppFont.body)
+    /// The host's view in place of the greeting; see `AgentConversationViewController.emptyStateView`.
+    var emptyStateView: NSView? {
+        didSet {
+            guard oldValue !== emptyStateView else { return }
+            oldValue?.removeFromSuperview()
+            if let emptyStateView { addSubview(emptyStateView) }
+            needsLayout = true
+        }
+    }
     /// Why a new conversation has no provider to start with: none added in the agent settings, or every one turned off.
-    enum ProviderGap: Equatable { case noneAdded, allOff }
+    enum ProviderGap: Equatable {
+        case noneAdded, allOff
+        /// Every enabled provider was checked and none can run: not installed, signed out
+        /// or too old. The guidance names what to do and the button does it.
+        case unusable(ProviderSetup)
+        /// The agent settings just changed and the providers are being read again: what the
+        /// gap said may no longer hold, so this says what is under way instead, with no button.
+        case settingUp(String)
+    }
+    /// What a new conversation shows when no provider it has can run.
+    struct ProviderSetup: Equatable {
+        var title: String
+        var detail: String
+        var action: String
+        /// The provider whose settings page the action opens.
+        var provider: String?
+    }
     /// Shown, with its button, in place of the composer of a new conversation that has no provider to start with.
     var providerGap: ProviderGap? { didSet { if providerGap != oldValue { needsLayout = true } } }
+    /// Whether the empty conversation's own block says providers are being set up, so the
+    /// notice above the composer needn't.
+    var providerGapShowsProgress: Bool { if case .settingUp? = providerGap { true } else { false } }
     let configureProviders = PillButton("Add Provider…", style: .primary)
+    /// Spins in the button's place while providers are being set up.
+    private let providerProgress: NSProgressIndicator = {
+        let spinner = NSProgressIndicator()
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isDisplayedWhenStopped = false
+        spinner.translatesAutoresizingMaskIntoConstraints = true
+        spinner.setAccessibilityElement(false)
+        return spinner
+    }()
     /// What the agent waits for; pressing it scrolls to the request.
     private let activity = AgentPanelLine(accessibilityLabel: "Agent activity")
     private var busy = false
@@ -136,6 +192,10 @@ final class AgentPaneView: ThemedView {
     private var sessionShownAt = Date.distantPast
     private var pendingEndButton: DispatchWorkItem?
     private var scrollMutationDepth = 0
+    /// Where the view was last scrolled to, so a move up shows the reader let go of the end.
+    private var lastScrollOriginY: CGFloat = 0
+    /// The reader began scrolling up (wheel, page key) and the view hasn't reported it yet.
+    private var userScrollIntent = false
     private var boundsObserver: NSObjectProtocol?
     private let endButton = AgentEndButton()
     private var paneDropActive = false
@@ -184,6 +244,18 @@ final class AgentPaneView: ThemedView {
     let retryTurn = PillButton("Retry", style: .plain)
     /// Asks the owning backend to send a usage-limited turn's prompt again at the reset time, or cancels that.
     let resumeAtReset = PillButton("Resume at Reset", style: .plain)
+    /// The recovery a typed failure suggests, such as Sign In… or Compact and Retry; Retry
+    /// follows it when there's room.
+    let recover = PillButton("", style: .plain)
+    /// Shows `title` on the recovery button, or hides it for nil.
+    func setRecovery(_ title: String?, help: String? = nil) {
+        recover.isHidden = title == nil
+        guard let title else { return }
+        if recover.title != title { recover.title = title }
+        recover.setTitleColor(theme.fg)
+        recover.toolTip = help
+        recover.setAccessibilityHelp(help)
+    }
     static var readableWidth: CGFloat { AgentStyle.current.spacing.readableWidth }
 
     override init(frame frameRect: NSRect) {
@@ -198,6 +270,8 @@ final class AgentPaneView: ThemedView {
         transcriptScroll.scrollerStyle = .overlay
         transcriptScroll.documentView = transcript
         transcriptScroll.contentView.postsBoundsChangedNotifications = true
+        transcriptScroll.onUserScrollUp = { [weak self] in self?.userScrolledUp() }
+        transcriptScroll.onScrollGestureEnded = { [weak self] in self?.scrollGestureEnded() }
         boundsObserver = NotificationCenter.default.addObserver(
             forName: NSView.boundsDidChangeNotification, object: transcriptScroll.contentView, queue: .main
         ) { [weak self] _ in
@@ -213,6 +287,14 @@ final class AgentPaneView: ThemedView {
             return try await self.actions.writeProjectFile(path, contents: contents, cwd: cwd)
         }
         transcript.onOpenCitation = { [weak self] citation in self?.openCitation(citation) }
+        transcript.onAccessibilityReveal = { [weak self] in
+            guard let self else { return }
+            // VoiceOver moved the view to what it found: stay there, as a reader's scroll would.
+            self.followingEnd = false
+            self.releasePromptAnchor()
+            self.lastScrollOriginY = self.transcriptScroll.contentView.bounds.minY
+            self.updateEndButton()
+        }
         transcript.onDisclosure = { [weak self] in
             guard let self else { return }
             // A disclosure is deliberate navigation, not a reason to jump to the end.
@@ -253,6 +335,8 @@ final class AgentPaneView: ThemedView {
         composerScroll.hasVerticalScroller = true
         composerScroll.autohidesScrollers = true
         composerScroll.scrollerStyle = .overlay
+        composerScroll.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(composerDidScroll), name: NSView.boundsDidChangeNotification, object: composerScroll.contentView)
         plan.isHidden = true
         plan.setAccessibilityLabel("Disable plan mode")
         plan.toolTip = "Plan mode · Shift-Tab to toggle"
@@ -267,6 +351,7 @@ final class AgentPaneView: ThemedView {
             child.translatesAutoresizingMaskIntoConstraints = true
         }
         stop.isHidden = true
+        stop.onStoppingChange = { [weak self] stopping in self?.transcript.stopping = stopping }
         model.toolTip = "Choose the provider and model for the next message"
         effort.toolTip = "Choose the reasoning effort for the next message"
         activity.onPress = { [weak self] in self?.revealPendingRequest() }
@@ -274,12 +359,15 @@ final class AgentPaneView: ThemedView {
         NotificationCenter.default.addObserver(self, selector: #selector(toolCallVisibilityDidChange), name: .agentToolCallVisibilityDidChange, object: nil)
         feedback.font = AppFont.body
         feedback.isSelectable = true
-        // Wraps, then truncates its last line; the tooltip keeps the whole message.
+        // Wraps, then folds behind More; the tooltip keeps the whole message too.
         feedback.maximumNumberOfLines = Self.noticeMaximumLines
         feedback.lineBreakMode = .byWordWrapping
         feedback.cell?.truncatesLastVisibleLine = true
         noticeIcon.glyphSize = AgentPanelMetrics.glyphSize
-        for child in [noticeIcon, feedback, retry, retryTurn, resumeAtReset, newConversation, dismissNotice] as [NSView] {
+        noticeMore.font = AppFont.footnote
+        noticeMore.isHidden = true
+        noticeMore.onPress = { [weak self] in self?.toggleNoticeExpanded() }
+        for child in [noticeIcon, feedback, noticeMore, retry, recover, retryTurn, resumeAtReset, newConversation, dismissNotice] as [NSView] {
             notice.addSubview(child)
             child.translatesAutoresizingMaskIntoConstraints = true
         }
@@ -288,14 +376,17 @@ final class AgentPaneView: ThemedView {
             label.alignment = .center
             label.translatesAutoresizingMaskIntoConstraints = true
         }
+        emptyTitle.maximumNumberOfLines = 2
+        emptyTitle.lineBreakMode = .byWordWrapping
+        emptyTitle.cell?.wraps = true
         emptyDetail.maximumNumberOfLines = 3
         emptyDetail.lineBreakMode = .byWordWrapping
         emptyDetail.cell?.wraps = true
         configureProviders.translatesAutoresizingMaskIntoConstraints = true
         configureProviders.isHidden = true
-        // Suggestions sit behind the composer card so their lower edge tucks under it.
-        // The transcript scrolls under everything that floats over its lower edge.
-        for child in [transcriptScroll, emptyTitle, emptyDetail, configureProviders, endButton, suggestions, composerCard, notice, panelScroll, activity] {
+        // The transcript scrolls under everything that floats over its lower edge; the
+        // suggestions popover, transient, floats over the panels too.
+        for child in [transcriptScroll, emptyTitle, emptyDetail, configureProviders, providerProgress, endButton, composerCard, notice, panelScroll, activity, suggestions] {
             addSubview(child)
         }
         panelScroll.documentView = panelDocument
@@ -315,6 +406,7 @@ final class AgentPaneView: ThemedView {
         retry.isHidden = true
         retryTurn.isHidden = true
         resumeAtReset.isHidden = true
+        recover.isHidden = true
         newConversation.isHidden = true
         dismissNotice.isHidden = true
         suggestions.isHidden = true
@@ -351,7 +443,8 @@ final class AgentPaneView: ThemedView {
         let usedHeight = composer.layoutManager.flatMap { manager in
             composer.textContainer.map { manager.usedRect(for: $0).height }
         } ?? 0
-        let editorHeight = min(questions.isHidden ? 164 : 80, max(44, ceil(usedHeight) + 12))
+        let editorHeight = Self.editorHeight(used: usedHeight, paneHeight: bounds.height, questionsShown: !questions.isHidden,
+                                             lineBottoms: composerLineBottoms())
         let attachmentHeight: CGFloat = attachmentStrip.hasAttachments ? 76 : 0
         let editorTop: CGFloat = attachmentHeight > 0 ? 10 + attachmentHeight : 10
         let controlsTop = editorTop + editorHeight + 2
@@ -370,27 +463,35 @@ final class AgentPaneView: ThemedView {
         attachmentStrip.isHidden = attachmentHeight == 0
         composerScroll.frame = NSRect(x: editorX, y: editorTop, width: editorWidth, height: editorHeight)
         composer.frame.size.height = max(editorHeight, ceil(usedHeight) + 12)
-        emptyTitle.isHidden = !empty
-        emptyDetail.isHidden = !empty
-        configureProviders.isHidden = !showNoProviders
+        updateComposerFade()
+        // Before the first read the conversation may well have messages: no greeting yet.
+        emptyTitle.isHidden = !empty || snapshot == nil
+        emptyDetail.isHidden = !empty || snapshot == nil
+        let settingUp = providerGapShowsProgress
+        configureProviders.isHidden = !showNoProviders || settingUp
+        if showNoProviders && settingUp { providerProgress.startAnimation(nil) } else { providerProgress.stopAnimation(nil) }
         if showNoProviders {
-            let none = providerGap == .noneAdded
-            let title = none ? "Add a coding agent to get started" : "Every provider is off"
-            let detail = none ? "Connect Claude Code, Codex or another agent, with as many accounts as you need."
-                : "Turn one on in Agent Settings to start a conversation."
-            let action = none ? "Add Provider…" : "Open Agent Settings…"
+            let (title, detail, action): (String, String, String) = switch providerGap {
+            case .unusable(let setup)?: (setup.title, setup.detail, setup.action)
+            case .settingUp(let status)?: (status, "Reading your providers and listing their models.", "")
+            case .allOff?: ("Every provider is off", "Turn one on in Agent Settings to start a conversation.", "Open Agent Settings…")
+            default: ("Add a coding agent to get started",
+                      "Connect Claude Code, Codex or another agent, with as many accounts as you need.", "Add Provider…")
+            }
             if configureProviders.title != action { configureProviders.title = action }
             if emptyTitle.stringValue != title { emptyTitle.stringValue = title }
             if emptyDetail.stringValue != detail { emptyDetail.stringValue = detail }
             emptyDetail.toolTip = nil
-            let buttonSize = configureProviders.fittingSize
+            let buttonSize = settingUp ? NSSize(width: 16, height: 16) : configureProviders.fittingSize
             let detailHeight = min(60, max(20, ceil(emptyDetail.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: 60)).height ?? 20)))
-            let blockHeight: CGFloat = 28 + 8 + detailHeight + 18 + buttonSize.height
+            let titleHeight = emptyTitleHeight(width: width)
+            let blockHeight: CGFloat = titleHeight + 8 + detailHeight + 18 + buttonSize.height
             let blockTop = floor((bounds.height - blockHeight) / 2)
-            emptyTitle.frame = NSRect(x: left, y: blockTop, width: width, height: 28)
-            emptyDetail.frame = NSRect(x: left, y: blockTop + 36, width: width, height: detailHeight)
+            emptyTitle.frame = NSRect(x: left, y: blockTop, width: width, height: titleHeight)
+            emptyDetail.frame = NSRect(x: left, y: emptyTitle.frame.maxY + 8, width: width, height: detailHeight)
             configureProviders.frame = NSRect(x: floor((bounds.width - buttonSize.width) / 2),
                                               y: emptyDetail.frame.maxY + 18, width: buttonSize.width, height: buttonSize.height)
+            providerProgress.frame = configureProviders.frame
         } else {
             if empty {
                 let title = "What can I help with?"
@@ -402,7 +503,18 @@ final class AgentPaneView: ThemedView {
             }
             let detailHeight = min(60, max(20, ceil(emptyDetail.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: 60)).height ?? 20)))
             emptyDetail.frame = NSRect(x: left, y: composerCard.frame.minY - 28 - detailHeight, width: width, height: detailHeight)
-            emptyTitle.frame = NSRect(x: left, y: emptyDetail.frame.minY - 34, width: width, height: 28)
+            let titleHeight = emptyTitleHeight(width: width)
+            emptyTitle.frame = NSRect(x: left, y: emptyDetail.frame.minY - 6 - titleHeight, width: width, height: titleHeight)
+        }
+        if let emptyStateView {
+            // The host's view takes the greeting's place and the room above the composer.
+            let shows = empty && !showNoProviders && snapshot != nil
+            emptyStateView.isHidden = !shows
+            if shows {
+                emptyTitle.isHidden = true
+                emptyDetail.isHidden = true
+                emptyStateView.frame = NSRect(x: left, y: 12, width: width, height: max(0, composerCard.frame.minY - 28))
+            }
         }
 
         // Glass cards stack above the composer, each the composer's width: a notice,
@@ -410,11 +522,13 @@ final class AgentPaneView: ThemedView {
         // what the agent waits for.
         let gap = AgentPanelMetrics.gap
         var top = composerCard.frame.minY
-        let noticeText = feedback.stringValue
-        notice.isHidden = noticeText.isEmpty && retry.isHidden && retryTurn.isHidden && newConversation.isHidden
+        let noticeText = noticeMessage
+        notice.isHidden = noticeText.isEmpty && retry.isHidden && retryTurn.isHidden && recover.isHidden && newConversation.isHidden
         if !notice.isHidden {
             top -= gap + layoutNotice(text: noticeText, width: width)
             notice.frame.origin = NSPoint(x: left, y: top)
+        } else {
+            feedback.isHidden = true
         }
         let activityHeight: CGFloat = activity.isHidden ? 0 : AgentPanelMetrics.compactHeight
         let panelBudget = max(0, top - activityHeight - 64)
@@ -444,6 +558,14 @@ final class AgentPaneView: ThemedView {
             top -= gap + activityHeight
             activity.frame = NSRect(x: left, y: top, width: width, height: activityHeight)
         }
+        // A notice or panel over an empty conversation's composer pushes the greeting up
+        // rather than covering it.
+        if empty, !showNoProviders, top < composerCard.frame.minY {
+            let lift = composerCard.frame.minY - top
+            emptyTitle.frame.origin.y -= lift
+            emptyDetail.frame.origin.y -= lift
+            if let emptyStateView, !emptyStateView.isHidden { emptyStateView.frame.size.height = max(0, top - 28) }
+        }
         // The conversation runs under the floating cards and ends where the composer does;
         // its last row can scroll clear of the topmost card.
         let transcriptHeight = empty ? bounds.height : composerCard.frame.maxY
@@ -459,13 +581,24 @@ final class AgentPaneView: ThemedView {
         findBar?.frame = NSRect(x: 0, y: 0, width: bounds.width, height: AgentConversationFindBar.height)
         endButton.frame = NSRect(x: floor((bounds.width - 126) / 2), y: max(0, top - 40), width: 126, height: 28)
         updateEndButton()
-        let suggestionTop = max(0, composerCard.frame.minY + AgentComposerSuggestionsView.tuck - suggestions.preferredHeight)
-        let suggestionWidth = floor(width * 0.9)
-        suggestions.frame = NSRect(x: left + floor((width - suggestionWidth) / 2), y: suggestionTop,
-                                   width: suggestionWidth, height: composerCard.frame.minY + AgentComposerSuggestionsView.tuck - suggestionTop)
+        // The popover floats just above the composer and shows only whole rows that fit
+        // below the pane's top; in a narrow column it takes the composer's full width, so
+        // nothing of the transcript peeks out beside it.
+        let suggestionBottom = composerCard.frame.minY - AgentComposerSuggestionsView.gap
+        let suggestionHeight = min(suggestions.preferredHeight, suggestions.height(fitting: suggestionBottom - 8))
+        let suggestionWidth = width < AgentTranscriptDocument.narrowWidth ? width : floor(width * 0.9)
+        suggestions.frame = NSRect(x: left + floor((width - suggestionWidth) / 2), y: max(0, suggestionBottom - suggestionHeight),
+                                   width: suggestionWidth, height: suggestionHeight)
         lastViewportWidth = bounds.width
         restorePendingPosition()
+        refreshWaitingLine()
         super.layout()
+    }
+
+    /// The greeting's height at `width`: one line, or two when it wraps in a narrow column.
+    private func emptyTitleHeight(width: CGFloat) -> CGFloat {
+        let measured = emptyTitle.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: 80)).height ?? 28
+        return min(64, max(28, ceil(measured)))
     }
 
     /// Whether the last layout drew the empty conversation, to tell when the composer moves
@@ -479,7 +612,7 @@ final class AgentPaneView: ThemedView {
         let style = theme.interface.animationStyle
         guard window != nil, previous.width > 0, !isSettlingSession else { return }
         InterfaceMotion.animate(composerCard, from: previous, style: style)
-        for label in [emptyTitle, emptyDetail] {
+        for label in emptyStateView.map({ [$0] }) ?? [emptyTitle, emptyDetail] {
             if toEmpty { InterfaceMotion.animate(label, from: nil, style: style) }
             else {
                 // The labels hide in this layout; a snapshot of them fades in their place.
@@ -513,32 +646,89 @@ final class AgentPaneView: ThemedView {
         }
     }
 
+    /// The draft's height: its text, up to a cap of about a third of the pane (less while
+    /// questions share the column), snapped to whole lines so a long draft never shows a
+    /// line cut in half above the control row.
+    static func editorHeight(used: CGFloat, paneHeight: CGFloat, questionsShown: Bool, lineBottoms: [CGFloat]) -> CGFloat {
+        let inset: CGFloat = 12
+        let natural = max(44, ceil(used) + inset)
+        let cap = max(44, questionsShown ? 80 : min(164, floor(paneHeight * 0.3)))
+        guard natural > cap else { return natural }
+        // The lowest line that ends inside the cap sets the height; the rest scrolls.
+        guard let bottom = lineBottoms.last(where: { $0 + inset <= cap }) else { return cap }
+        return ceil(bottom) + inset
+    }
+
+    /// Where each of the draft's laid-out lines ends, from the top of its text.
+    private func composerLineBottoms() -> [CGFloat] {
+        guard let manager = composer.layoutManager, let container = composer.textContainer else { return [] }
+        var bottoms: [CGFloat] = []
+        let glyphs = manager.glyphRange(for: container)
+        manager.enumerateLineFragments(forGlyphRange: glyphs) { rect, _, _, _, stop in
+            bottoms.append(rect.maxY)
+            if bottoms.count > 400 { stop.pointee = true }
+        }
+        return bottoms
+    }
+
+    @objc private func composerDidScroll() { updateComposerFade() }
+
+    /// Fades the draft's last visible line while more of it lies below, so the edge reads
+    /// as one that scrolls.
+    func updateComposerFade() {
+        let clip = composerScroll.contentView
+        let more = composer.frame.height > clip.bounds.height + 1 && clip.bounds.maxY < composer.frame.height - 1
+        composerScroll.wantsLayer = true
+        guard more, composerScroll.bounds.height > 40 else { composerScroll.layer?.mask = nil; return }
+        let mask = (composerScroll.layer?.mask as? CAGradientLayer) ?? CAGradientLayer()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        mask.frame = composerScroll.bounds
+        // The scroll view's layer is unflipped: the gradient starts at its bottom edge.
+        mask.colors = [NSColor.black.withAlphaComponent(0.15).cgColor, NSColor.black.cgColor, NSColor.black.cgColor]
+        mask.locations = [0, NSNumber(value: Double(14 / composerScroll.bounds.height)), 1]
+        composerScroll.layer?.mask = mask
+        CATransaction.commit()
+    }
+
     private static let controlSize = AgentComposerMetrics.controlHeight
-    /// The notice wraps to this many lines before truncating; its tooltip keeps the rest.
-    private static let noticeMaximumLines = 3
+    /// Below this composer width the control row drops words it can show as icons.
+    static let compactControlsWidth: CGFloat = 340
+    /// The notice wraps to this many lines before it folds the rest behind More.
+    static let noticeMaximumLines = 4
+    /// The most lines an opened notice shows; its tooltip keeps anything past them.
+    private static let noticeExpandedLines = 24
     private static let noticeMinimumHeight = AgentPanelMetrics.compactHeight
     private static let noticeIconSide = AgentPanelMetrics.iconSide
     /// The notice's icon sits in the other panels' icon column.
     private static let noticeInset = AgentPanelMetrics.inset + AgentPanelMetrics.iconX
     private static let noticeControlHeight: CGFloat = 24
+    /// The least text width the notice keeps beside an optional second button.
+    private static let noticeReadableText: CGFloat = 170
     /// The height of one line of the notice's text, as its label lays it out.
     private static let noticeLineHeight = ceil(NSLayoutManager().defaultLineHeight(for: AppFont.body))
 
     /// Lays out the notice card's contents for `width`, sizes the card and returns its height.
     /// The icon sits on the first line; the buttons stay centered however many lines wrap.
     private func layoutNotice(text: String, width: CGFloat) -> CGFloat {
-        // One action at a time: Refresh for errors, else Retry for a failed turn, else New Conversation.
-        let action = !retry.isHidden ? retry : !retryTurn.isHidden ? retryTurn : newConversation
-        let resumes = action === retryTurn && !action.isHidden && !resumeAtReset.isHidden
+        // One action leads: Refresh for errors, else a failure's recovery, else Retry for a
+        // failed turn, else New Conversation.
+        let action = !retry.isHidden ? retry : !recover.isHidden ? recover : !retryTurn.isHidden ? retryTurn : newConversation
+        // One optional button may follow it: Retry after a recovery, or Resume at Reset after Retry.
+        let optional: PillButton? = action === recover && !retryTurn.isHidden ? retryTurn
+            : action === retryTurn && !action.isHidden && !resumeAtReset.isHidden ? resumeAtReset : nil
         let controlGap: CGFloat = 6
         var controls: [(view: NSView, width: CGFloat)] = []
         if !dismissNotice.isHidden { controls.append((dismissNotice, Self.noticeControlHeight)) }
         if !action.isHidden { controls.append((action, ceil(action.fittingSize.width))) }
-        // Resume at Reset is the one optional button: it goes when it would push past the card.
-        let resumeWidth = resumes ? ceil(resumeAtReset.fittingSize.width) : 0
-        let required = controls.reduce(8 + Self.noticeInset) { $0 + $1.width + controlGap }
-        if resumes, required + resumeWidth + controlGap <= width { controls.append((resumeAtReset, resumeWidth)) }
-        else { resumeAtReset.frame = .zero }
+        for button in [recover, retryTurn, resumeAtReset] where button !== action && button !== optional { button.frame = .zero }
+        // The optional button goes when it would leave the text too little room.
+        if let optional {
+            let optionalWidth = ceil(optional.fittingSize.width)
+            let required = controls.reduce(8 + Self.noticeInset) { $0 + $1.width + controlGap }
+            if required + optionalWidth + controlGap + Self.noticeReadableText <= width { controls.append((optional, optionalWidth)) }
+            else { optional.frame = .zero }
+        }
         // Buttons line up from the trailing edge; text keeps a wider gap from them than
         // they keep from each other, and the card's own inset when nothing follows it.
         var trailing = width - 8
@@ -547,25 +737,39 @@ final class AgentPaneView: ThemedView {
             control.view.frame = NSRect(x: trailing, y: 0, width: control.width, height: Self.noticeControlHeight)
             trailing -= controlGap
         }
-        let textRight = controls.isEmpty ? width - Self.noticeInset : trailing + controlGap - 12
-        let font = AppFont.body
-        let lineHeight = Self.noticeLineHeight
         let textX = AgentPanelMetrics.inset + AgentPanelMetrics.textX
+        // Buttons that would leave the text less than a readable width move to a row of
+        // their own under it, so a long recovery such as Compact and Retry never squeezes
+        // the message to a word per line.
+        let stacked = !controls.isEmpty && !text.isEmpty && trailing + controlGap - 12 - textX < Self.noticeReadableText
+        let textRight = controls.isEmpty || stacked ? width - Self.noticeInset : trailing + controlGap - 12
+        let lineHeight = Self.noticeLineHeight
         let textWidth = max(0, textRight - textX)
-        var lines = 0
+        var lines = 0, folds = false
         if !text.isEmpty, textWidth >= 24 {
-            let measured = (text as NSString).boundingRect(
+            let measured = feedback.attributedStringValue.boundingRect(
                 with: NSSize(width: textWidth, height: .greatestFiniteMagnitude),
-                options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font]).height
-            lines = min(Self.noticeMaximumLines, max(1, Int((measured / lineHeight).rounded())))
+                options: [.usesLineFragmentOrigin, .usesFontLeading]).height
+            let natural = max(1, Int((measured / lineHeight).rounded()))
+            folds = natural > Self.noticeMaximumLines
+            lines = min(noticeExpanded ? Self.noticeExpandedLines : Self.noticeMaximumLines, natural)
         }
         // Too narrow for any text, the card keeps its buttons and the tooltip keeps the message.
         feedback.isHidden = lines == 0
         noticeIcon.isHidden = lines == 0
+        feedback.maximumNumberOfLines = lines
+        noticeMore.isHidden = !folds
+        noticeMore.title = noticeExpanded ? "Less" : "More"
+        noticeMore.setAccessibilityLabel(noticeExpanded ? "Show less of the message" : "Show the whole message")
+        noticeMore.setTitleColor(theme.accent)
+        let moreSize = noticeMore.fittingSize
         let textHeight = CGFloat(max(lines, 1)) * lineHeight
-        let height = max(Self.noticeMinimumHeight, textHeight + 24)
+        let buttonRow = stacked ? Self.noticeControlHeight + 6 : 0
+        // More sits under the text, or, when the buttons have a row of their own, leads it.
+        let moreRow = folds && !stacked ? Self.noticeControlHeight : 0
+        let height = max(Self.noticeMinimumHeight, textHeight + 24 + buttonRow + moreRow)
         notice.frame.size = NSSize(width: width, height: height)
-        let textY = floor((height - textHeight) / 2)
+        let textY = floor((height - buttonRow - moreRow - textHeight) / 2)
         // A label's cell insets its text by 2 points on each side, as the other panels'
         // labels do, so the text lines up with theirs; the frame keeps the measured width.
         feedback.frame = NSRect(x: textX, y: textY, width: textWidth + 4, height: textHeight)
@@ -573,12 +777,53 @@ final class AgentPaneView: ThemedView {
         let firstLineMid = textY + lineHeight / 2
         noticeIcon.frame = NSRect(x: Self.noticeInset, y: round(firstLineMid - Self.noticeIconSide / 2),
                                   width: Self.noticeIconSide, height: Self.noticeIconSide)
-        // On one line the buttons center with the icon; once the text wraps, on the card.
-        let controlMid = lines > 1 ? height / 2 : firstLineMid
+        // On one line the buttons center with the icon; once the text wraps, on the card;
+        // stacked, on their own row at the card's foot.
+        let controlMid = stacked ? height - 10 - Self.noticeControlHeight / 2 : lines > 1 ? height / 2 : firstLineMid
         for control in controls {
             control.view.frame.origin.y = round(controlMid - Self.noticeControlHeight / 2)
         }
+        if folds {
+            // The plain button's title lines up with the text above it.
+            let moreY = stacked ? round(controlMid - Self.noticeControlHeight / 2) : textY + textHeight
+            noticeMore.frame = NSRect(x: textX - 6, y: moreY, width: ceil(moreSize.width), height: Self.noticeControlHeight)
+        }
         return height
+    }
+
+    /// Opens a long notice in full, or folds it again.
+    func toggleNoticeExpanded() {
+        noticeExpanded.toggle()
+        needsLayout = true
+    }
+
+    /// Sets the notice's text in its tone, with backticked spans as code, as Markdown would.
+    private func renderNotice() {
+        let color = noticeTone == .warning || noticeTone == .danger ? theme.fg : theme.fgMuted
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byWordWrapping
+        let base: [NSAttributedString.Key: Any] = [.font: AppFont.body, .foregroundColor: color, .paragraphStyle: paragraph]
+        var code = base
+        code[.font] = AppFont.mono(AppFont.body.pointSize - 1)
+        code[.backgroundColor] = theme.fg(alpha: 0.07)
+        let text = NSMutableAttributedString()
+        for (index, span) in Self.noticeSpans(noticeMessage).enumerated() {
+            text.append(NSAttributedString(string: span, attributes: index % 2 == 1 ? code : base))
+        }
+        feedback.attributedStringValue = text
+    }
+
+    /// `message` split at its backticks: prose, then code, alternately. A backtick without a
+    /// partner stays as written.
+    static func noticeSpans(_ message: String) -> [String] {
+        var spans = message.components(separatedBy: "`")
+        guard spans.count > 1 else { return spans }
+        if spans.count % 2 == 0 {
+            // An odd number of backticks: the last one has no partner and is kept.
+            let last = spans.removeLast()
+            spans[spans.count - 1] += "`" + last
+        }
+        return spans
     }
 
     /// The notice's icon and text color follow its tone: errors and warnings read at full strength.
@@ -597,7 +842,7 @@ final class AgentPaneView: ThemedView {
             noticeIcon.icon = .icon(.circleAlert)
             noticeIcon.color = theme.danger
         }
-        feedback.textColor = noticeTone == .warning || noticeTone == .danger ? theme.fg : theme.fgMuted
+        renderNotice()
     }
 
     /// Nothing sent, queued or running yet: the composer sits centered under a greeting.
@@ -608,11 +853,28 @@ final class AgentPaneView: ThemedView {
     /// One action at a time: dictating offers only finishing it; a draft offers only Send
     /// (it queues while the agent works), so stopping first takes sending or clearing the
     /// draft; then Stop while the agent works, else Dictate.
+    private var shownPrimaryAction: AgentRoundButton.Kind?
+    /// How long the control that just took the slot ignores presses: long enough to absorb
+    /// a double-click's second click, short enough that a deliberate press soon after works.
+    static let slotChangeClickGuard: TimeInterval = 0.4
+    /// The time the slot's guard is measured from; tests set it instead of waiting.
+    var clock: () -> Date = Date.init {
+        didSet { for button in [send, stop, microphone] { button.clock = { [weak self] in self?.clock() ?? Date() } } }
+    }
     func updatePrimaryAction() {
         let hasDraft = !composer.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || attachmentStrip.hasAttachments
         // While a submission is in flight its draft is still shown, but the slot offers Stop.
         let showSend = hasDraft && !dictating && !submitting
         let showStop = busy && !dictating && !showSend
+        let shown: AgentRoundButton.Kind = showSend ? .send : showStop ? .stop : .dictate
+        // Whichever control newly takes the slot ignores presses briefly, so a repeat click
+        // aimed at the one that was there can't reach it: a double-click on Send can't stop
+        // the turn it just sent, and one on Stop can't send or dictate.
+        if let previous = shownPrimaryAction, previous != shown {
+            let button = shown == .send ? send : shown == .stop ? stop : microphone
+            button.ignoresPressesUntil = clock().addingTimeInterval(Self.slotChangeClickGuard)
+        }
+        shownPrimaryAction = shown
         send.isHidden = !showSend
         stop.isHidden = !showStop
         microphone.isHidden = showSend || showStop
@@ -636,6 +898,8 @@ final class AgentPaneView: ThemedView {
             contextIndicator.frame = NSRect(x: right, y: top, width: usageWidth, height: size)
         }
         var x = padding
+        // In an inspector-narrow composer the plan chip gives its word to the model's name.
+        plan.compact = width < Self.compactControlsWidth
         attach.frame = NSRect(x: x, y: top, width: size, height: size)
         if !attach.isHidden { x += size + gap }
         if !plan.isHidden {
@@ -710,12 +974,46 @@ final class AgentPaneView: ThemedView {
         // Only a wait on the user earns a card; sending and working show in the
         // conversation and the stop button, so a send never flashes one.
         let hidden = activity.isHidden
-        let answering = snapshot?.items.contains { $0.questionnaire != nil && !$0.isComplete } == true
-        activity.show(status != .waiting ? nil : answering ? "Waiting for your answers" : "Waiting for approval",
-                      detail: status != .waiting ? nil : answering ? "The questions are below" : "Click to see the request",
-                      icon: .icon(.hand), tone: .accent)
+        updateWaitingLine()
         guard changed || hidden != activity.isHidden else { return }
         needsLayout = true
+    }
+
+    /// What the agent waits for, as a line above the composer only while the request
+    /// itself is out of sight: a question's form is docked right there, and an approval
+    /// card on screen already asks, so a strip repeating it would only crowd the column.
+    private func updateWaitingLine() {
+        guard activityStatus == .waiting else {
+            activity.show(nil, icon: .icon(.hand), tone: .accent)
+            return
+        }
+        let answering = snapshot?.items.contains { $0.questionnaire != nil && !$0.isComplete } == true
+        let pending = snapshot?.items.first { $0.kind == .approval && !$0.isComplete && $0.questionnaire == nil }
+        if answering || pending.map(isRequestInView) == true {
+            activity.show(nil, icon: .icon(.hand), tone: .accent)
+            return
+        }
+        activity.show(answering ? "Waiting for your answers" : "Waiting for approval",
+                      detail: pending == nil ? nil : "Show request", icon: .icon(.hand), tone: .accent)
+    }
+
+    /// Whether most of the request's card shows between the transcript's top and the
+    /// floating cards over its lower edge.
+    private func isRequestInView(_ item: AgentChatItem) -> Bool {
+        guard let frame = transcript.frameForEntry(item.id), frame.height > 0 else { return false }
+        var visible = transcriptScroll.contentView.bounds
+        visible.size.height = max(0, visible.height - transcript.bottomInset)
+        let shown = frame.intersection(visible)
+        return !shown.isNull && shown.height >= min(frame.height, visible.height) * 0.5
+    }
+
+    /// Re-checks the waiting line after a scroll or layout moved the request, laying out
+    /// again only when it appears or goes.
+    private func refreshWaitingLine() {
+        guard activityStatus == .waiting else { return }
+        let hidden = activity.isHidden
+        updateWaitingLine()
+        if hidden != activity.isHidden { needsLayout = true }
     }
 
     /// Binds assistant link enrichments to this conversation's actions.
@@ -797,6 +1095,12 @@ final class AgentPaneView: ThemedView {
             anchoredPromptID = prompt
             followingEnd = false
         }
+        // Once the turn starts working (tools, thinking, a request), its live end matters more
+        // than where the prompt sat: follow it.
+        if let prompt = anchoredPromptID, hasWorkActivity(after: prompt, in: shown) {
+            releasePromptAnchor()
+            followingEnd = true
+        }
         self.snapshot = snapshot
         taskProgress.update(snapshot)
         let progressHidden = taskProgressLine.isHidden
@@ -827,13 +1131,14 @@ final class AgentPaneView: ThemedView {
                 self.renderedOmitted = omitted
             }
             self.setActivity(status: snapshot.status, submitting: self.submitting)
-            self.layoutSubtreeIfNeeded()
             self.transcript.reflow(viewportWidth: self.transcriptScroll.contentSize.width)
         }
         rendering = false
         restorePendingPosition()
         if findModel != nil { findTranscriptDidChange() }
-        refreshComposer()
+        // A streamed update leaves the composer alone: only a switch between the empty
+        // and the running layout, or another conversation, moves it.
+        if !sameSession || laidOutEmpty != isEmptyConversation || laidOutEmpty == nil { refreshComposer() } else { composer.needsDisplay = true }
     }
 
     /// Where a conversation was left: the row at the top of the view and the disclosures open
@@ -891,6 +1196,29 @@ final class AgentPaneView: ThemedView {
         guard (1...3).contains(added), let prompt = items.suffix(added).last(where: { $0.kind == .user }),
               !renderedItems.contains(where: { $0.id == prompt.id }) else { return nil }
         return prompt.id
+    }
+
+    /// Whether the turn that began at `promptID` has work to watch: a tool call, thinking or
+    /// a request waiting for an answer. A prose answer alone keeps the prompt held.
+    private func hasWorkActivity(after promptID: String, in items: [AgentChatItem]) -> Bool {
+        guard let index = items.lastIndex(where: { $0.id == promptID }) else { return false }
+        return items[(index + 1)...].contains { item in
+            switch item.kind {
+            case .tool: return AgentWorkPresentation.isToolCall(item) || item.workContext?.itemType == "reasoning"
+            case .approval: return !item.isComplete
+            default: return false
+            }
+        }
+    }
+
+    /// The reader scrolls up: stop following the end before the view moves, so streaming
+    /// text can't pull it back. Scrolling back to the end follows again.
+    func userScrolledUp() {
+        guard transcript.bounds.height > transcriptScroll.contentSize.height else { return }
+        userScrollIntent = true
+        anchoredPromptID = nil
+        followingEnd = false
+        updateEndButton()
     }
 
     /// Lets go of a held prompt and the room below it.
@@ -991,6 +1319,7 @@ final class AgentPaneView: ThemedView {
         let page = max(40, clip.bounds.height - 40)
         let maxY = max(0, transcript.bounds.height - clip.bounds.height)
         let y = min(maxY, max(0, clip.bounds.minY + (up ? -page : page)))
+        if up { userScrolledUp() }
         clip.scroll(to: NSPoint(x: clip.bounds.minX, y: y))
         transcriptScroll.reflectScrolledClipView(clip)
     }
@@ -1030,6 +1359,33 @@ final class AgentPaneView: ThemedView {
 
     /// Escape with the keyboard in the transcript (outside a text view, which asks the
     /// selection host itself) hides the selection toolbar, else closes the find bar.
+    /// Typing with the keyboard in the transcript, as after selecting text there, goes to
+    /// the composer: it takes focus and the key as if it had been pressed there.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if redirectTypingToComposer(event) { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    @discardableResult
+    func redirectTypingToComposer(_ event: NSEvent) -> Bool {
+        // A hidden composer, as while no provider is set up, takes no typing it wouldn't show.
+        guard event.type == .keyDown, let window, composer.isEditable, composer.window === window,
+              !composer.isHiddenOrHasHiddenAncestor,
+              let responder = window.firstResponder as? NSView, responder !== composer,
+              responder.isDescendant(of: transcriptScroll),
+              !((responder as? NSTextView)?.isEditable ?? false), !(responder is NSTextField),
+              event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+              let characters = event.characters, !characters.isEmpty, characters != " ",
+              characters.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) && !(0xF700...0xF8FF).contains($0.value) })
+        else { return false }
+        window.makeFirstResponder(composer)
+        // AppKit switches input contexts on the next event; switch now so an input method
+        // (Japanese, Chinese, Korean…) composes this first key too instead of passing it raw.
+        composer.inputContext?.activate()
+        composer.keyDown(with: event)
+        return true
+    }
+
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53, transcriptDidPressEscape() { return }
         super.keyDown(with: event)
@@ -1053,8 +1409,13 @@ final class AgentPaneView: ThemedView {
 
     /// Hides at once; shows at once too, except just after a conversation opened, when
     /// the view may pass through positions off the end while it settles.
+    /// Whether the transcript's end is on screen: followed, scrolled to, or all of it fits.
+    var showsEnd: Bool { followingEnd || isAtBottom || transcript.bounds.height <= transcriptScroll.contentSize.height }
+    /// Called after the reader scrolls, for what depends on the end being in view.
+    var onScroll: (() -> Void)?
+
     private func updateEndButton() {
-        let hidden = followingEnd || isAtBottom || transcript.bounds.height <= transcriptScroll.contentSize.height
+        let hidden = showsEnd
         pendingEndButton?.cancel()
         pendingEndButton = nil
         guard !hidden, endButton.isHidden, isSettlingSession else {
@@ -1074,18 +1435,64 @@ final class AgentPaneView: ThemedView {
     /// which shouldn't animate or flash controls.
     private var isSettlingSession: Bool { Date().timeIntervalSince(sessionShownAt) < Self.endButtonSettle }
 
+    /// Input that moves the view while the pointer or keys are down: the reader's own scroll.
+    /// Replaceable in tests, which can't post real wheel events.
+    var isReaderScrollEvent: () -> Bool = {
+        AgentPaneView.isReaderScroll(type: NSApp.currentEvent?.type, timestamp: NSApp.currentEvent?.timestamp ?? 0,
+                                     now: ProcessInfo.processInfo.systemUptime)
+    }
+
+    /// Whether an event of `type` sent at `timestamp` is the reader moving the view now.
+    /// `NSApp.currentEvent` keeps the last event after it is handled, so one that is not
+    /// recent is stale: a rubber band settling or VoiceOver scrolling later on the run loop.
+    nonisolated static func isReaderScroll(type: NSEvent.EventType?, timestamp: TimeInterval, now: TimeInterval) -> Bool {
+        switch type {
+        case .scrollWheel?, .leftMouseDown?, .leftMouseDragged?, .otherMouseDragged?, .keyDown?: return now - timestamp < 0.25
+        default: return false
+        }
+    }
+
+    /// Whether the view moved up from `last` to `origin`. Past the end, where an elastic
+    /// fling overshoots, positions count as the end, so springing back isn't a move up.
+    nonisolated static func movedUp(from last: CGFloat, to origin: CGFloat, maxY: CGFloat) -> Bool {
+        min(origin, maxY) < min(last, maxY) - 0.5
+    }
+
+    /// The reader's scroll gesture or its momentum ended. Resting at the very end, or past
+    /// it in a bounce, follows again; a reader who stopped a few points up keeps their place.
+    func scrollGestureEnded() {
+        guard scrollMutationDepth == 0, !followingEnd, paddedHeight == nil,
+              transcript.bounds.height - transcript.endSpace - transcriptScroll.contentView.bounds.maxY <= 1 else { return }
+        followingEnd = true
+        updateEndButton()
+    }
+
+    var endButtonIsHidden: Bool { endButton.isHidden }
+
     private func didScroll() {
+        let originY = transcriptScroll.contentView.bounds.minY
+        let maxY = max(0, transcript.bounds.height - transcriptScroll.contentView.bounds.height)
+        let movedUp = Self.movedUp(from: lastScrollOriginY, to: originY, maxY: maxY)
+        lastScrollOriginY = originY
         if scrollMutationDepth == 0 { navigationPromptID = nil }
         hideSelectionToolbar()
+        refreshWaitingLine()
         guard scrollMutationDepth == 0, !transcript.isUpdatingViewport else { return }
         // Scrolling lets go of a held prompt; the room below it stays until the answer fills
         // it, so letting go never moves the text under the pointer.
         anchoredPromptID = nil
-        followingEnd = isAtBottom && paddedHeight == nil
+        if movedUp && (userScrollIntent || isReaderScrollEvent()) {
+            // Intent, not position: a slow scroll up stays within the end band.
+            followingEnd = false
+        } else {
+            followingEnd = isAtBottom && paddedHeight == nil
+        }
+        userScrollIntent = false
         scrollMutationDepth += 1
         defer { scrollMutationDepth -= 1 }
         settleViewport(at: transcriptScroll.contentView.bounds.minY)
         updateEndButton()
+        onScroll?()
     }
 
     private func captureScrollAnchor() -> AgentTranscriptAnchor {
@@ -1106,7 +1513,8 @@ final class AgentPaneView: ThemedView {
         transcriptScroll.reflectScrolledClipView(transcriptScroll.contentView)
     }
 
-    private func preserveScroll(_ changes: () -> Void) {
+    func preserveScroll(_ changes: () -> Void) {
+        userScrollIntent = false
         let anchor = captureScrollAnchor()
         scrollMutationDepth += 1
         defer { scrollMutationDepth -= 1 }
@@ -1135,13 +1543,14 @@ final class AgentPaneView: ThemedView {
 
     override func themeDidChange() {
         taskProgressLine.theme = theme
-        appearance = theme.nsAppearance
+        appearance = theme.followsHostAppearance ? nil : theme.nsAppearance
         attach.chatTheme = theme
         modelPicker.chatTheme = theme
         microphone.chatTheme = theme
         retry.setTitleColor(theme.fg)
         retryTurn.setTitleColor(theme.fg)
         resumeAtReset.setTitleColor(theme.fg)
+        if !recover.title.isEmpty { recover.setTitleColor(theme.fg) }
         newConversation.setTitleColor(theme.fg)
         dismissNotice.chatTheme = theme
         notice.theme = theme
@@ -1203,4 +1612,24 @@ extension AgentPaneView: AgentRemoteImageScope {
     /// This conversation's remote-image setting as it is whenever asked, for windows
     /// showing its content.
     var remoteImages: () -> RemoteImagePolicy { { [weak mediaLoader] in mediaLoader?.remotePolicy() ?? .never } }
+}
+
+/// The transcript's scroll view; reports an upward wheel scroll before the view moves.
+final class AgentTranscriptScrollView: NSScrollView {
+    var onUserScrollUp: (() -> Void)?
+    /// A gesture's last event: its fingers lifted with no momentum, or its momentum stopped.
+    var onScrollGestureEnded: (() -> Void)?
+
+    override func scrollWheel(with event: NSEvent) {
+        // Momentum carries on what the gesture began; only a live gesture says "up".
+        if event.momentumPhase.isEmpty, event.scrollingDeltaY > 0, abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX) { onUserScrollUp?() }
+        super.scrollWheel(with: event)
+        if Self.endsGesture(phase: event.phase, momentumPhase: event.momentumPhase) { onScrollGestureEnded?() }
+    }
+
+    /// Whether an event with these phases is the last of a scroll.
+    nonisolated static func endsGesture(phase: NSEvent.Phase, momentumPhase: NSEvent.Phase) -> Bool {
+        !momentumPhase.intersection([.ended, .cancelled]).isEmpty
+            || (momentumPhase.isEmpty && !phase.intersection([.ended, .cancelled]).isEmpty)
+    }
 }

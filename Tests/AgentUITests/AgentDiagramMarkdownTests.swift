@@ -60,11 +60,11 @@ final class AgentDiagramMarkdownTests: XCTestCase {
     }
 
     func testUnsupportedKindIsAnError() {
-        guard case .failure(let error) = AgentDiagramCache.parseUncached("erDiagram\nA ||--o{ B : has") else {
+        guard case .failure(let error) = AgentDiagramCache.parseUncached("gitGraph\ncommit") else {
             return XCTFail("Unsupported kinds can't be drawn")
         }
         XCTAssertEqual(error.line, 1)
-        XCTAssertTrue(error.message.contains("erDiagram"))
+        XCTAssertTrue(error.message.contains("gitGraph"))
     }
 
     // MARK: Cache

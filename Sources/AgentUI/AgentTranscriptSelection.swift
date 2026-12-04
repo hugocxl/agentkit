@@ -30,9 +30,11 @@ extension AgentTextSelectionHost {
 }
 
 /// The rendered plain text of one message: its text views in reading order, joined by a
-/// blank line (`"\n\n"`). Citations, citation highlights and Copy as Markdown address this
-/// string, which is what the user sees and what the composer chip shows, rather than the
-/// Markdown source. Offsets are UTF-16, like `NSString` and the selector.
+/// blank line (`"\n\n"`), or by one line break where a long answer's prose goes on in the
+/// next section, so the text reads as it did before it was cut. Citations, citation
+/// highlights and Copy as Markdown address this string, which is what the user sees and
+/// what the composer chip shows, rather than the Markdown source. Offsets are UTF-16, like
+/// `NSString` and the selector.
 @MainActor
 struct AgentMessageTextMap {
     struct Segment {
@@ -40,9 +42,12 @@ struct AgentMessageTextMap {
         /// The view's first character in `plainText`.
         let offset: Int
         let length: Int
+        var end: Int { offset + length }
     }
 
     nonisolated static let separator = "\n\n"
+    /// Between the prose sections of one long run of paragraphs.
+    nonisolated static let continuation = "\n"
     let plainText: String
     let segments: [Segment]
 
@@ -53,8 +58,9 @@ struct AgentMessageTextMap {
             let length = (view.string as NSString).length
             guard length > 0 else { continue }
             if !segments.isEmpty {
-                text += Self.separator
-                offset += (Self.separator as NSString).length
+                let separator = view.continuesPreviousText ? Self.continuation : Self.separator
+                text += separator
+                offset += (separator as NSString).length
             }
             segments.append(Segment(view: view, offset: offset, length: length))
             text += view.string
@@ -93,22 +99,38 @@ struct AgentMessageTextMap {
         }
     }
 
-    /// Every non-empty selection of every text view, in reading order.
+    /// Every non-empty selection of every text view, in reading order. A selection that runs
+    /// from one view's end on into the next view's start is one range, with what joins them.
     var selectedRanges: [NSRange] {
-        segments.flatMap { segment in
-            segment.view.selectedRanges.map(\.rangeValue).filter { $0.length > 0 && NSMaxRange($0) <= segment.length }
-                .map { NSRange(location: segment.offset + $0.location, length: $0.length) }
+        var result: [NSRange] = []
+        for (index, segment) in segments.enumerated() {
+            for range in segment.view.selectedRanges.map(\.rangeValue) where range.length > 0 && NSMaxRange(range) <= segment.length {
+                let mapped = NSRange(location: segment.offset + range.location, length: range.length)
+                if range.location == 0, index > 0, let last = result.last, NSMaxRange(last) == segments[index - 1].end {
+                    result[result.count - 1] = NSUnionRange(last, mapped)
+                } else { result.append(mapped) }
+            }
         }
+        return result
     }
 
-    /// The selected attributed text of each text view, joined like `plainText`.
+    /// The selected attributed text of each text view, joined like `selectedRanges`: a
+    /// selection running on into the next view keeps the text between them; separate
+    /// selections are joined by a blank line.
     var selectedAttributedText: NSAttributedString {
         let result = NSMutableAttributedString()
-        for segment in segments {
+        var previousEnd: Int?
+        for (index, segment) in segments.enumerated() {
             guard let storage = segment.view.textStorage else { continue }
             for range in segment.view.selectedRanges.map(\.rangeValue) where range.length > 0 && NSMaxRange(range) <= storage.length {
-                if result.length > 0 { result.append(NSAttributedString(string: Self.separator)) }
+                if result.length > 0 {
+                    let gap = index > 0 ? NSRange(location: segments[index - 1].end, length: segment.offset - segments[index - 1].end) : nil
+                    if let gap, range.location == 0, previousEnd == gap.location {
+                        result.append(NSAttributedString(string: (plainText as NSString).substring(with: gap)))
+                    } else { result.append(NSAttributedString(string: Self.separator)) }
+                }
                 result.append(storage.attributedSubstring(from: range))
+                previousEnd = segment.offset + NSMaxRange(range)
             }
         }
         return result

@@ -110,9 +110,21 @@ final class AgentStreamingCompletionTests: XCTestCase {
     }
 
     func testUnclosedLinkDestinationShowsLabelOnly() {
-        XCTAssertEqual(complete("Read [the guide](https://exa"), "Read the guide")
         XCTAssertEqual(complete("Read [the guide]("), "Read the guide")
+        XCTAssertEqual(complete("Read [the guide](https://"), "Read the guide")
+        XCTAssertEqual(complete("Read [the guide](docs/gu"), "Read the guide")
         XCTAssertEqual(rendered("Read [the guide](https://exa").string, "Read the guide")
+    }
+
+    /// The link icon's room arrived with the closing parenthesis and wrapped the line again.
+    func testAWebLinkBeingWrittenKeepsItsIconRoomFromItsHost() {
+        XCTAssertEqual(complete("Read [the guide](https://exa"), "Read [the guide](<https://exa>)")
+        let partial = AgentMarkdown.inline(complete("Read [the guide](https://exa"), theme: theme)
+        let finished = AgentMarkdown.inline("Read [the guide](https://example.com/guide)", theme: theme)
+        let location = (partial.string as NSString).range(of: "the").location
+        XCTAssertNotNil(partial.attribute(.agentExternalLinkGroup, at: location, effectiveRange: nil))
+        XCTAssertEqual(partial.size().width + AgentExternalLinkLayout.additionalWidth(partial),
+                       finished.size().width + AgentExternalLinkLayout.additionalWidth(finished), accuracy: 0.5)
     }
 
     func testUnclosedImageIsHidden() {
@@ -290,5 +302,103 @@ final class AgentStreamingCompletionTests: XCTestCase {
         XCTAssertEqual(streaming.textViews.map(\.string), finished.textViews.map(\.string))
         XCTAssertEqual(code(AgentResponseParser.parse(AgentStreamingCompletion.holdingBackAmbiguousTail(source))),
                        "| not a table |\n| --- |\nplain\n```swift\nlet x = 1\n```\n| still code |\n-\n")
+    }
+    // MARK: Flicker
+
+    func testIntrawordStarIsArithmeticNotEmphasis() {
+        XCTAssertEqual(complete("so 2*x"), "so 2*x", "No italic x that the finished text lacks")
+        XCTAssertEqual(complete("a *word"), "a *word*", "A star before a word still opens")
+        XCTAssertEqual(complete("**bold"), "**bold**")
+    }
+
+    func testOnlyARecentBracketOnTheLastLineCanBeALink() {
+        XCTAssertEqual(complete("Ranges are half-open, [0, n), so the last index is n - 1 and the first index is zero, which is common in many languages"),
+                       "Ranges are half-open, [0, n), so the last index is n - 1 and the first index is zero, which is common in many languages")
+        XCTAssertEqual(complete("Read [the guide"), "Read the guide", "A label being written still hides its bracket")
+        XCTAssertEqual(complete("x [a\nmore text"), "x [a\nmore text", "A bracket on an earlier line was not a link")
+    }
+
+    func testATagStillArrivingIsHidden() {
+        XCTAssertEqual(complete("Press <b"), "Press ")
+        XCTAssertEqual(complete("Text </summ"), "Text ")
+        XCTAssertEqual(complete("Link <a href=\"https://exa"), "Link ")
+        XCTAssertEqual(complete("if a <b then"), "if a <b then", "A comparison is text")
+        XCTAssertEqual(complete("**bold <b"), "**bold**")
+    }
+
+    func testDigitsAloneAndFenceOpenersWaitForTheirLine() {
+        let hold = AgentStreamingCompletion.holdingBackAmbiguousTail
+        XCTAssertEqual(hold("Steps:\n12"), "Steps:\n", "A list number before its `.` arrives")
+        XCTAssertEqual(hold("Steps:\n12 apples"), "Steps:\n12 apples")
+        XCTAssertEqual(hold("Code:\n```py"), "Code:\n", "The language may still grow: py, pyt, python")
+        XCTAssertEqual(hold("Code:\n```python\n"), "Code:\n```python\n")
+        XCTAssertEqual(hold("```swift\nlet a = 1\n```"), "```swift\nlet a = 1\n```", "A closing fence is not held")
+        XCTAssertEqual(hold("<details>\n<summary>Mo"), "<details>\n", "The summary waits for its closing tag")
+        XCTAssertEqual(hold("<details><summary>More</summary>\nBody"), "<details><summary>More</summary>\nBody")
+        XCTAssertEqual(hold("Use the <summary> element"), "Use the <summary> element")
+    }
+
+    func testStreamingFenceLanguageNeverShowsAPartialName() throws {
+        _ = NSApplication.shared
+        let response = AgentResponseView(frame: .zero)
+        response.isStreaming = true
+        var languages: [String] = []
+        for prefix in ["Intro\n\n```p", "Intro\n\n```py", "Intro\n\n```pyth", "Intro\n\n```python", "Intro\n\n```python\n", "Intro\n\n```python\nprint(1)"] {
+            response.setContent(prefix, theme: theme)
+            if let code = response.sectionViews.compactMap({ $0 as? AgentResponseCode }).first { languages.append(code.language == .plain ? "plain" : "\(code.language)") }
+        }
+        XCTAssertEqual(Set(languages).count, 1, "The block appears once with its whole language: \(languages)")
+    }
+
+    // MARK: Nested and tabular repair
+
+    func testLastRichListItemAndTableCellAreRepairedWhileStreaming() throws {
+        _ = NSApplication.shared
+        let response = AgentResponseView(frame: NSRect(x: 0, y: 0, width: 500, height: 300))
+        response.isStreaming = true
+        let step = "1. Install the tool:\n\n   ```sh\n   brew install x\n   ```\n\n   Then **run `x init"
+        response.setContent(step, theme: theme)
+        let text = response.textViews.map(\.string).joined(separator: "|")
+        XCTAssertFalse(text.contains("**"), text)
+        XCTAssertFalse(text.contains("`"), text)
+        response.isStreaming = false
+        response.setContent(step, theme: theme)
+        XCTAssertTrue(response.textViews.map(\.string).joined().contains("**run"), "The finished message renders as written")
+
+        let table = AgentStreamingCompletion.completingLastBlock([.table(["A", "B"], [["one", "**tw"], ["thr", ""]], [.left, .left])])
+        XCTAssertEqual(table, [.table(["A", "B"], [["one", "**tw"], ["thr", ""]], [.left, .left])], "Only the last row's cell is being written")
+        let streamingCell = AgentStreamingCompletion.completingLastBlock([.table(["A", "B"], [["one", "`co"]], [.left, .left])])
+        XCTAssertEqual(streamingCell, [.table(["A", "B"], [["one", "`co`"]], [.left, .left])])
+    }
+
+    func testRichListItemsAreParsedOncePerChange() {
+        _ = NSApplication.shared
+        let steps = (1...20).map { "\($0). Step \($0):\n\n    ```sh\n    run \($0)\n    ```\n" }.joined(separator: "\n")
+        let response = AgentResponseView(frame: .zero)
+        response.isStreaming = true
+        response.setContent(steps, theme: theme)
+        let initial = response.nestedParses.parseCount
+        XCTAssertEqual(initial, 20)
+        for token in 1...10 {
+            response.setContent(steps + "\nTail" + String(repeating: " more", count: token), theme: theme)
+        }
+        XCTAssertEqual(response.nestedParses.parseCount, initial, "Unchanged steps are not parsed again on each token")
+    }
+
+    // MARK: Tildes
+
+    func testSingleTildeNeverStrikesThrough() {
+        for source in ["approx~2x faster vs~3x", "takes ~5 min~ or so", "~/path and ~user~"] {
+            let text = AgentMarkdown.inline(source, theme: theme)
+            XCTAssertEqual(text.string, source)
+            var struck = false
+            text.enumerateAttribute(.strikethroughStyle, in: NSRange(location: 0, length: text.length)) { value, _, _ in if value != nil { struck = true } }
+            XCTAssertFalse(struck, source)
+        }
+        let double = AgentMarkdown.inline("a ~~gone~~ b", theme: theme)
+        XCTAssertEqual(double.string, "a gone b")
+        XCTAssertNotNil(double.attribute(.strikethroughStyle, at: 2, effectiveRange: nil))
+        XCTAssertEqual(AgentMarkdown.inline("`a~b` and [x](https://e.com/~u) and <https://e.com/~v>", theme: theme).string,
+                       "a~b and x and https://e.com/~v")
     }
 }

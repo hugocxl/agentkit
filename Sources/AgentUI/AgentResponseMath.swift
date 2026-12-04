@@ -29,7 +29,8 @@ final class AgentResponseMath: AgentResponseSection {
     }
 
     override func height(for width: CGFloat) -> CGFloat {
-        ceil(max(0, equation.intrinsicContentSize.height)) + Self.padding * 2
+        let size = equation.intrinsicContentSize
+        return ceil(max(0, size.height)) + Self.padding * 2 + (size.width > width + 0.5 ? AgentMathView.overflowCue : 0)
     }
 
     override func layoutSection(width: CGFloat) {

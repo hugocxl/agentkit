@@ -11,6 +11,15 @@ final class AgentSubagentsView: ThemedView {
     var onOpen: ((AgentSubagent) -> Void)?
     /// Reveals the transcript's tool row that started an agent.
     var onReveal: ((String) -> Void)?
+    /// Stops one running agent or background task, leaving the conversation running.
+    var onStop: ((AgentSubagent) -> Void)?
+    /// Whether the provider can stop one task; running rows offer Stop only then.
+    var canStop = false {
+        didSet { if oldValue != canStop { for row in rowViews.values { row.canStop = canStop } } }
+    }
+    /// Agents whose Stop was pressed and that still run, so their rows say "Stopping…"
+    /// before the snapshot marks them `stopRequested`.
+    private(set) var stopping: Set<String> = []
     private static let inset = AgentPanelMetrics.inset
     private static let rowHeight = AgentPanelMetrics.rowHeight
     private static let visibleRows = 3
@@ -50,6 +59,7 @@ final class AgentSubagentsView: ThemedView {
         latest = subagents
         // A server that predates finished agents sends running ones only.
         dismissed.formIntersection(subagents.map(\.id))
+        stopping.formIntersection(subagents.filter { $0.status == .running && $0.stopRequested != true }.map(\.id))
         let visible = subagents.filter { $0.status == .running } + subagents.filter { $0.status != .running && !dismissed.contains($0.id) }
         guard visible != self.subagents else { return }
         let structureChanged = visible.map(\.id) != self.subagents.map(\.id)
@@ -65,9 +75,26 @@ final class AgentSubagentsView: ThemedView {
             let row = rowViews[subagent.id] ?? makeRow()
             rowViews[subagent.id] = row
             if row.superview == nil { rows.addSubview(row) }
+            row.stopping = stopping.contains(subagent.id)
             row.show(subagent)
         }
         if structureChanged { needsLayout = true }
+    }
+
+    /// Asks to stop `id`, showing "Stopping…" at once.
+    func stop(_ id: String) {
+        guard canStop, let agent = latest.first(where: { $0.id == id }), agent.status == .running,
+              agent.stopRequested != true, !stopping.contains(id) else { return }
+        stopping.insert(id)
+        if let row = rowViews[id] { row.stopping = true; row.show(agent) }
+        onStop?(agent)
+    }
+
+    /// The stop request failed: the row offers Stop again.
+    func stopFailed(_ id: String) {
+        guard stopping.remove(id) != nil, let row = rowViews[id], let agent = row.subagent else { return }
+        row.stopping = false
+        row.show(agent)
     }
 
     func dismiss(_ id: String) {
@@ -82,6 +109,8 @@ final class AgentSubagentsView: ThemedView {
         row.onOpen = { [weak self] agent in self?.onOpen?(agent) }
         row.onPress = { [weak self] id in self?.onReveal?(id) }
         row.onDismiss = { [weak self] id in self?.dismiss(id) }
+        row.onStop = { [weak self] id in self?.stop(id) }
+        row.canStop = canStop
         row.apply(theme)
         return row
     }
@@ -119,12 +148,26 @@ final class AgentSubagentRow: NSView {
     /// Reveals the tool row that started the agent.
     var onPress: ((String) -> Void)?
     var onDismiss: ((String) -> Void)?
+    /// Asks to stop the running agent, by its ID.
+    var onStop: ((String) -> Void)?
+    /// Whether its provider can stop one agent; running rows offer Stop only then.
+    var canStop = false { didSet { if oldValue != canStop, let subagent { show(subagent) } } }
+    /// Stop was pressed; the agent hasn't been marked `stopRequested` yet.
+    var stopping = false
+    private static func width(of text: String, like label: NSTextField) -> CGFloat {
+        ceil((text as NSString).size(withAttributes: [.font: label.font ?? AgentPanelMetrics.detailFont]).width) + 4
+    }
+
+    /// Below this, the activity hides rather than show a word and an ellipsis.
+    static let minimumActivityWidth: CGFloat = 56
     /// A spinning ring while it runs, then its outcome, as the notice's icon draws them.
     private let icon = NoticeIcon()
     private let title = makeLabel("", font: AgentPanelMetrics.titleFont)
     private let activity = makeLabel("", font: AgentPanelMetrics.detailFont)
     private let stats = makeLabel("", font: AgentPanelMetrics.metaFont)
     private let close = AgentIconButton(icon: .close, label: "Dismiss", iconSize: 13)
+    /// Stops a running agent; the same button the queue's and finished rows end with.
+    let stopButton = AgentIconButton(icon: .square, label: "Stop", iconSize: 10)
     private(set) var subagent: AgentSubagent?
     private var theme: AgentTheme = .shared
     private var hovered = false { didSet { if hovered != oldValue { updateHover() } } }
@@ -145,7 +188,11 @@ final class AgentSubagentRow: NSView {
             guard let id = self?.subagent?.id else { return }
             self?.onDismiss?(id)
         }
-        for view in [icon, title, activity, stats, close] as [NSView] {
+        stopButton.onPress = { [weak self] in
+            guard let id = self?.subagent?.id else { return }
+            self?.onStop?(id)
+        }
+        for view in [icon, title, activity, stats, close, stopButton] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = true
             addSubview(view)
         }
@@ -154,6 +201,8 @@ final class AgentSubagentRow: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     private var running: Bool { subagent?.status == .running }
+    /// Stop was asked for, here or by the snapshot, and the agent still runs.
+    var isStopping: Bool { running && (stopping || subagent?.stopRequested == true) }
 
     func show(_ subagent: AgentSubagent) {
         self.subagent = subagent
@@ -167,6 +216,12 @@ final class AgentSubagentRow: NSView {
         case .stopped: activity.stringValue = type + "Stopped"
         }
         close.isHidden = running
+        // A running agent offers Stop where its provider can stop one; once asked, the
+        // row says "Stopping…" until the provider reports it ended.
+        stopButton.isHidden = !running || !canStop || onStop == nil
+        stopButton.isEnabled = !isStopping
+        stopButton.toolTip = isStopping ? "Stopping…" : "Stop this \(subagent.agentType == "Shell" ? "task" : "agent"); the conversation keeps going"
+        stopButton.setAccessibilityLabel(isStopping ? "Stopping" : "Stop \(subagent.description)")
         refreshStats()
         updateTicking()
         toolTip = [subagent.agentType.map { "\($0) agent" }, subagent.description, subagent.activity,
@@ -182,19 +237,31 @@ final class AgentSubagentRow: NSView {
     private func refreshStats() {
         guard let subagent else { return }
         var parts: [String] = []
-        // "Working in the background" already says so while it has nothing newer to report.
-        if subagent.background, !(running && subagent.activity == nil) { parts.append("Background") }
-        if let uses = subagent.toolUses, uses > 0 { parts.append(uses == 1 ? "1 tool" : "\(uses) tools") }
-        if let tokens = subagent.tokens, tokens > 0 { parts.append(Self.tokens(tokens)) }
+        // Stopping takes the place of the stats, which stay readable at any width.
+        if isStopping { parts.append("Stopping…") } else {
+            // "Working in the background" already says so while it has nothing newer to report.
+            if subagent.background, !(running && subagent.activity == nil) { parts.append("Background") }
+            if let uses = subagent.toolUses, uses > 0 { parts.append(uses == 1 ? "1 tool" : "\(uses) tools") }
+            if let tokens = subagent.tokens, tokens > 0 { parts.append(Self.tokens(tokens)) }
+        }
         if let started = subagent.startedAt {
             let end = subagent.status == .running ? Date() : subagent.finishedAt ?? Date()
             parts.append(AgentTurnTime.seconds(end.timeIntervalSince(started)))
         }
         let text = parts.joined(separator: " · ")
-        guard stats.stringValue != text else { return }
-        stats.stringValue = text
+        // In a narrow row the time alone stays, leaving the task's name the room.
+        statsTime = parts.last ?? ""
+        fullStats = text
+        let shown = compactStats ? statsTime : text
+        guard stats.stringValue != shown else { return }
+        stats.stringValue = shown
         needsLayout = true
     }
+
+    private var fullStats = ""
+    private var statsTime = ""
+    /// The stats show only the time: the full line would squeeze the task's name.
+    private var compactStats = false
 
     private func updateTicking() {
         let wants = running && subagent?.startedAt != nil && window != nil
@@ -221,6 +288,8 @@ final class AgentSubagentRow: NSView {
         activity.textColor = failed ? theme.danger : theme.fgDim
         stats.textColor = theme.fgMuted
         close.chatTheme = theme
+        stopButton.chatTheme = theme
+        stopButton.alphaValue = isStopping ? 0.4 : 1
         icon.theme = theme
         switch subagent?.status {
         case .completed: (icon.icon, icon.color) = (.icon(.circleCheck), theme.success)
@@ -272,6 +341,9 @@ final class AgentSubagentRow: NSView {
         }
         if subagent.status != .running {
             menu.addItem(ClosureMenuItem("Dismiss") { [weak self] in self?.onDismiss?(subagent.id) })
+        } else if !stopButton.isHidden, !isStopping {
+            menu.addItem(.separator())
+            menu.addItem(ClosureMenuItem("Stop") { [weak self] in self?.onStop?(subagent.id) })
         }
         return menu
     }
@@ -287,7 +359,7 @@ final class AgentSubagentRow: NSView {
     }
 
     private func updateHover() {
-        layer?.backgroundColor = hovered && subagent != nil ? theme.fg.withAlphaComponent(0.05).cgColor : nil
+        layer?.backgroundColor = hovered && subagent != nil ? theme.fg(alpha: 0.05).cgColor : nil
     }
 
     override func layout() {
@@ -296,11 +368,18 @@ final class AgentSubagentRow: NSView {
         func centered(_ label: NSTextField) -> CGFloat { floor((bounds.height - ceil(label.intrinsicContentSize.height)) / 2) }
         icon.frame = NSRect(x: metrics.iconX, y: floor((bounds.height - metrics.iconSide) / 2), width: metrics.iconSide, height: metrics.iconSide)
         var right = bounds.width - metrics.iconX
-        if !close.isHidden {
+        for button in [close, stopButton] where !button.isHidden {
             // The same button the queue's rows end with.
             right = bounds.width - 3 - 26
-            close.frame = NSRect(x: right, y: floor((bounds.height - 26) / 2), width: 26, height: 26)
+            button.frame = NSRect(x: right, y: floor((bounds.height - 26) / 2), width: 26, height: 26)
             right -= 6
+        }
+        // Full stats when the task's name still fits beside them, else the time alone.
+        let titleRoom = right - metrics.textX - metrics.textGap
+        let compact = fullStats != statsTime && titleRoom - Self.width(of: fullStats, like: stats) < min(title.singleLineWidth, titleRoom * 0.6)
+        if compact != compactStats {
+            compactStats = compact
+            stats.stringValue = compact ? statsTime : fullStats
         }
         stats.isHidden = stats.stringValue.isEmpty
         if !stats.isHidden {
@@ -310,11 +389,15 @@ final class AgentSubagentRow: NSView {
             right -= metrics.textGap
         }
         let x = metrics.textX
-        // The task keeps at least half the room; what it's doing now takes the rest.
+        // The task names the row, so it keeps its whole width first; what the agent is doing
+        // takes what's left, and goes (to the tooltip) when too little is left to read.
+        // A failed agent's status keeps a readable share, since it says what went wrong.
         let available = max(0, right - x)
-        let titleWidth = min(title.singleLineWidth, max(available / 2, available - activity.singleLineWidth - metrics.textGap))
+        let failed = subagent?.status == .failed
+        let titleWidth = min(title.singleLineWidth, failed ? max(available * 0.5, available - activity.singleLineWidth - metrics.textGap) : available)
         title.frame = NSRect(x: x, y: centered(title), width: titleWidth, height: ceil(title.intrinsicContentSize.height))
         let activityX = x + titleWidth + metrics.textGap
+        activity.isHidden = right - activityX < Self.minimumActivityWidth
         activity.frame = NSRect(x: activityX, y: centered(activity), width: max(0, right - activityX),
                                 height: ceil(activity.intrinsicContentSize.height))
     }

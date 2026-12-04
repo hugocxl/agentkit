@@ -201,7 +201,7 @@ private final class AgentReasoningRow: NSButton {
                                 withAttributes: [.font: font, .foregroundColor: ink, .paragraphStyle: paragraph])
         if isDefault {
             let badge = NSRect(x: min(36 + titleWidth + 8, 143), y: 9, width: 48, height: 17)
-            theme.fg.withAlphaComponent(0.07).setFill()
+            theme.fg(alpha: 0.07).setFill()
             NSBezierPath(roundedRect: badge, xRadius: 4, yRadius: 4).fill()
             ("Default" as NSString).draw(at: NSPoint(x: badge.minX + 6, y: badge.minY + 2),
                                        withAttributes: [.font: AppFont.system(10, weight: .medium), .foregroundColor: theme.fgMuted])

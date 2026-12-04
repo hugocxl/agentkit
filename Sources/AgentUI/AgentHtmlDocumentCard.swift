@@ -99,7 +99,7 @@ final class AgentHtmlDocumentCard: ThemedView {
 
     override func themeDidChange() {
         AgentMediaStyle.applyCard(to: self, theme: theme)
-        if !isAvailable { layer?.backgroundColor = theme.fg.withAlphaComponent(0.03).cgColor }
+        if !isAvailable { layer?.backgroundColor = theme.fg(alpha: 0.03).cgColor }
         needsDisplay = true
         icon.image = FileIcon.image(for: "document.html", theme: theme, size: 16)
         icon.alphaValue = isAvailable ? 1 : 0.5

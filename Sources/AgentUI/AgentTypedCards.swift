@@ -104,6 +104,16 @@ final class AgentPlanCardRow: AgentCardRow {
     let downloadButton = PillButton("", style: .plain)
     let saveButton = PillButton("", style: .plain)
     private var bodyHeight: CGFloat = 0
+    /// A long plan shows this much until "Show full plan".
+    static let collapsedHeight: CGFloat = 240
+    /// The bottom of a folded plan that fades out.
+    static let collapsedFade: CGFloat = 40
+    private let expandPlan = PillButton("Show full plan", style: .plain)
+    private let bodyFade = CAGradientLayer()
+    private var planExpanded = false
+    /// Whether the plan is long enough to fold: opening it must at least show half as much again.
+    private(set) var folds = false
+    var isFolded: Bool { folds && !planExpanded }
     private var copyReset: Task<Void, Never>?
     private(set) var feedbackText: String?
     private(set) var feedbackIsFailure = false
@@ -141,6 +151,11 @@ final class AgentPlanCardRow: AgentCardRow {
             button.setAccessibilityLabel(label)
             addSubview(button)
         }
+        expandPlan.translatesAutoresizingMaskIntoConstraints = true
+        expandPlan.font = AppFont.footnote
+        expandPlan.isHidden = true
+        expandPlan.onPress = { [weak self] in self?.togglePlan() }
+        addSubview(expandPlan)
         copyButton.onPress = { [weak self] in self?.copyPlan() }
         downloadButton.onPress = { [weak self] in Task { await self?.downloadPlan() } }
         saveButton.onPress = { [weak self] in Task { await self?.savePlan() } }
@@ -148,8 +163,8 @@ final class AgentPlanCardRow: AgentCardRow {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
-    override var cardFill: NSColor? { theme.fg.withAlphaComponent(0.025) }
-    override var cardBorder: NSColor? { theme.fg.withAlphaComponent(0.1) }
+    override var cardFill: NSColor? { theme.fg(alpha: 0.025) }
+    override var cardBorder: NSColor? { theme.fg(alpha: 0.1) }
 
     override func render() {
         guard let item else { return }
@@ -174,7 +189,27 @@ final class AgentPlanCardRow: AgentCardRow {
 
     override func preferredHeight(for width: CGFloat) -> CGFloat {
         bodyHeight = body.height(for: max(1, width - 2 * padding))
-        return headerHeight + bodyHeight + padding + (feedback.isHidden ? 0 : 22)
+        // A plan still being written stays open; one that is long folds once it is done.
+        folds = !isStreaming && bodyHeight > Self.collapsedHeight * 1.5
+        expandPlan.isHidden = !folds
+        expandPlan.title = planExpanded ? "Show less" : "Show full plan"
+        expandPlan.setTitleColor(theme.fgDim)
+        if isFolded { bodyHeight = Self.collapsedHeight }
+        return headerHeight + bodyHeight + padding + (folds ? 26 : 0) + (feedback.isHidden ? 0 : 22)
+    }
+
+    func togglePlan() {
+        planExpanded.toggle()
+        onDisclosure?()
+    }
+
+    /// Find opens a folded plan to show a match.
+    override func revealFindText(_ view: AgentRichTextView, range: NSRange) -> Bool {
+        let opened = super.revealFindText(view, range: range)
+        guard isFolded else { return opened }
+        planExpanded = true
+        onDisclosure?()
+        return true
     }
 
     override func layoutRow(width: CGFloat) {
@@ -189,7 +224,18 @@ final class AgentPlanCardRow: AgentCardRow {
         }
         body.frame = NSRect(x: padding, y: headerHeight, width: max(1, width - 2 * padding), height: bodyHeight)
         body.layoutSubtreeIfNeeded()
-        feedback.frame = NSRect(x: padding, y: body.frame.maxY + 2, width: max(1, width - 2 * padding), height: 16)
+        body.wantsLayer = true
+        body.layer?.masksToBounds = true
+        if isFolded {
+            bodyFade.frame = body.bounds
+            bodyFade.colors = [NSColor.black.cgColor, NSColor.black.cgColor, NSColor.clear.cgColor]
+            bodyFade.locations = [0, NSNumber(value: Double(max(0, 1 - Self.collapsedFade / max(1, bodyHeight)))), 1]
+            bodyFade.startPoint = CGPoint(x: 0.5, y: 0)
+            bodyFade.endPoint = CGPoint(x: 0.5, y: 1)
+            body.layer?.mask = bodyFade
+        } else { body.layer?.mask = nil }
+        expandPlan.frame = NSRect(x: padding - 6, y: body.frame.maxY + 2, width: ceil(expandPlan.fittingSize.width) + 4, height: 24)
+        feedback.frame = NSRect(x: padding, y: body.frame.maxY + (folds ? 28 : 2), width: max(1, width - 2 * padding), height: 16)
     }
 
     func copyPlan() {
@@ -243,10 +289,11 @@ final class AgentPlanCardRow: AgentCardRow {
     }
 
     override func captureState() -> AgentTimelineRowState {
-        AgentTimelineRowState(responseState: body.captureState())
+        AgentTimelineRowState(expanded: planExpanded, responseState: body.captureState())
     }
 
     override func restoreState(_ state: AgentTimelineRowState) {
+        planExpanded = state.expanded
         if let response = state.responseState { body.restoreState(response) }
     }
 }
@@ -281,8 +328,8 @@ final class AgentTodoCardRow: AgentCardRow {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
-    override var cardFill: NSColor? { theme.fg.withAlphaComponent(0.025) }
-    override var cardBorder: NSColor? { theme.fg.withAlphaComponent(0.1) }
+    override var cardFill: NSColor? { theme.fg(alpha: 0.025) }
+    override var cardBorder: NSColor? { theme.fg(alpha: 0.1) }
 
     /// Rendered list text, for tests and accessibility checks.
     var stepsText: NSAttributedString { steps.attributedString() }
@@ -333,6 +380,10 @@ final class AgentTodoCardRow: AgentCardRow {
                 attributes[.font] = AppFont.system(14, weight: .medium)
             }
             line.append(NSAttributedString(string: "\t" + step.text, attributes: attributes))
+            // Only a high rank tells the reader something; medium and low would be noise.
+            if step.priority == "high", step.status != .completed {
+                line.append(NSAttributedString(string: "  High priority", attributes: [.font: AppFont.footnoteMedium, .foregroundColor: theme.danger]))
+            }
             line.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: line.length))
             if index < list.steps.count - 1 { line.append(NSAttributedString(string: "\n", attributes: [.paragraphStyle: paragraph])) }
             result.append(line)
@@ -403,7 +454,7 @@ final class AgentCompactionRow: AgentCardRow {
         header.labelColor = theme.fgDim
         header.iconColor = item?.workContext?.sourceStatus == "failed" ? AgentToolRowPresentation.failureIconColor(theme: theme) : theme.fgDim
         header.focusColor = theme.accent
-        header.plateColor = theme.fg.withAlphaComponent(0.06)
+        header.plateColor = theme.fg(alpha: 0.06)
         header.setAccessibilityLabel((hasSummary ? (expanded ? "Collapse " : "Expand ") : "") + title)
         header.needsDisplay = true
         summary.isHidden = !(expanded && hasSummary)
@@ -444,12 +495,22 @@ final class AgentCompactionRow: AgentCardRow {
 
 // MARK: Error
 
-/// A failed run: danger-tinted, never folded into completed work.
+/// A failed run: danger-tinted, never folded into completed work. A typed failure reads as
+/// its kind and short sentence, with the provider's redacted diagnostic behind "Show
+/// details"; an older, untyped one reads its JSON error as the message and a long log as
+/// its first lines, with the whole text a click away. The pane's notice above the composer
+/// carries the recovery, such as Sign In or Compact and Retry, for the latest failure.
 @MainActor
 final class AgentErrorCardRow: AgentCardRow {
     private let icon: NSImageView
     private let title: NSTextField
     private let body = AgentRichTextView(frame: .zero)
+    private let details = PillButton("Show details", style: .plain)
+    /// Copies the diagnostic, shown while the details are open.
+    let copyDetails = PillButton("Copy", style: .plain)
+    private var copyReset: Task<Void, Never>?
+    var pasteboard: NSPasteboard = .general
+    private var expanded = false
     private var bodyHeight: CGFloat = 0
     private let padding: CGFloat = 12
 
@@ -457,10 +518,22 @@ final class AgentErrorCardRow: AgentCardRow {
         icon = NSImageView()
         title = makeLabel("Agent failed", font: AppFont.header)
         super.init(frame: frameRect)
-        for view in [icon, title, body] as [NSView] {
+        title.lineBreakMode = .byTruncatingTail
+        for view in [icon, title, body, details, copyDetails] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = true
             addSubview(view)
         }
+        details.font = AppFont.footnote
+        details.onPress = { [weak self] in
+            guard let self else { return }
+            self.expanded.toggle()
+            self.render()
+            self.onDisclosure?()
+        }
+        copyDetails.font = AppFont.footnote
+        copyDetails.isHidden = true
+        copyDetails.toolTip = "Copy the message and its details"
+        copyDetails.onPress = { [weak self] in self?.copy() }
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
         setAccessibilityLabel("Agent failed")
@@ -471,66 +544,174 @@ final class AgentErrorCardRow: AgentCardRow {
     override var cardFill: NSColor? { theme.danger.withAlphaComponent(0.07) }
     override var cardBorder: NSColor? { theme.danger.withAlphaComponent(0.3) }
 
-    var message: String { AgentErrorPresentation.message(item?.text ?? "") }
-    var isMonospaced: Bool { AgentErrorPresentation.looksLikeStackTrace(message) }
+    /// The typed failure, when the notice carries one.
+    var failure: AgentTurnFailure? { item?.failure }
+    var message: String { AgentErrorPresentation.message(failure?.message ?? item?.text ?? "") }
+    /// The diagnostic "Show details" opens, when there is more than the message.
+    var detailText: String? {
+        if let failure { return AgentFailurePresentation.details(failure) }
+        return AgentErrorPresentation.readable(message).detail
+    }
+    /// What the card shows: the readable summary, or the whole message once opened.
+    var shownMessage: String {
+        if failure != nil { return expanded ? [message, detailText].compactMap { $0 }.joined(separator: "\n\n") : message }
+        let readable = AgentErrorPresentation.readable(message)
+        return expanded ? readable.detail ?? readable.summary : readable.summary
+    }
+    var isMonospaced: Bool { AgentErrorPresentation.looksLikeStackTrace(shownMessage) }
+    var titleText: String { title.stringValue }
     var bodyText: String { body.string }
     var bodyFont: NSFont? { body.textStorage?.length ?? 0 > 0 ? body.textStorage?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont : nil }
+    var showsDetailsButton: Bool { !details.isHidden }
+    /// Opens or closes the whole message, as "Show details" does.
+    func toggleDetails() { details.perform() }
 
     override func render() {
         guard item != nil else { return }
         icon.image = AppIcon.triangleAlert.image(size: 15, scale: AppIcon.inlineScale, color: theme.danger)
+        let heading = failure.map { AgentFailurePresentation.title($0.kind) } ?? "Agent failed"
+        if title.stringValue != heading { title.stringValue = heading }
         title.textColor = theme.danger
-        body.setContent(AgentMarkdown.plain(message, theme: theme, monospaced: isMonospaced))
+        setAccessibilityLabel(heading)
+        let text = shownMessage
+        if let failure, expanded, let detail = detailText {
+            // The sentence reads as prose; the diagnostic below it as the provider wrote it.
+            let content = NSMutableAttributedString(attributedString: AgentMarkdown.plain(failure.message, theme: theme))
+            content.append(AgentMarkdown.plain("\n\n", theme: theme))
+            content.append(AgentMarkdown.plain(detail, theme: theme, muted: true, monospaced: true))
+            body.setContent(content)
+        } else {
+            body.setContent(AgentMarkdown.plain(text, theme: theme, monospaced: isMonospaced || (expanded && text.contains("{"))))
+        }
         body.selectedTextAttributes = [.backgroundColor: theme.accent.withAlphaComponent(0.22)]
+        details.isHidden = detailText == nil
+        details.title = expanded ? "Hide details" : "Show details"
+        details.setTitleColor(theme.fgDim)
+        copyDetails.isHidden = details.isHidden || !expanded
+        copyDetails.setTitleColor(theme.fgDim)
+        setAccessibilityValue(text)
         needsDisplay = true
+    }
+
+    /// Copies the message with its diagnostic, for a bug report.
+    func copy() {
+        pasteboard.clearContents()
+        pasteboard.setString([title.stringValue, shownMessage].joined(separator: "\n"), forType: .string)
+        copyDetails.title = "Copied"
+        copyDetails.setTitleColor(theme.fgDim)
+        needsLayout = true
+        copyReset?.cancel()
+        copyReset = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled, let self else { return }
+            self.copyDetails.title = "Copy"
+            self.copyDetails.setTitleColor(self.theme.fgDim)
+            self.needsLayout = true
+        }
     }
 
     override func preferredHeight(for width: CGFloat) -> CGFloat {
         bodyHeight = body.height(for: max(1, width - 2 * padding))
-        return padding + 20 + 6 + bodyHeight + padding
+        return padding + 20 + 6 + bodyHeight + (details.isHidden ? 0 : 26) + padding
     }
 
     override func layoutRow(width: CGFloat) {
         icon.frame = NSRect(x: padding, y: padding + 2, width: 16, height: 16)
         title.frame = NSRect(x: padding + 24, y: padding + 1, width: max(1, width - 2 * padding - 24), height: 18)
         body.frame = NSRect(x: padding, y: padding + 26, width: max(1, width - 2 * padding), height: bodyHeight)
+        details.frame = NSRect(x: padding - 8, y: body.frame.maxY + 2, width: ceil(details.fittingSize.width) + 4, height: 24)
+        copyDetails.frame = NSRect(x: details.frame.maxX + 2, y: details.frame.minY, width: ceil(copyDetails.fittingSize.width) + 4, height: 24)
+    }
+
+    override func layout() {
+        super.layout()
+        if !copyDetails.isHidden { copyDetails.frame.size.width = ceil(copyDetails.fittingSize.width) + 4 }
+    }
+
+    override func captureState() -> AgentTimelineRowState { AgentTimelineRowState(expanded: expanded) }
+    override func restoreState(_ state: AgentTimelineRowState) {
+        guard expanded != state.expanded else { return }
+        expanded = state.expanded
+        render()
     }
 }
 
 // MARK: Notice
 
-/// An informational notice from the app or provider, quiet like the compaction row.
+/// An informational notice from the app or provider, quiet like the compaction row. A
+/// notice that reports an error reads in full contrast behind an alert icon, its JSON or
+/// long log summarized like the error card's.
 @MainActor
 final class AgentNoticeRow: AgentCardRow {
     private let icon: NSImageView
     private let body = AgentRichTextView(frame: .zero)
+    private let details = PillButton("Show details", style: .plain)
+    private var expanded = false
     private var bodyHeight: CGFloat = 0
+    /// The longest notice text shown, even opened.
+    static let limit = 8_192
 
     override init(frame frameRect: NSRect) {
         icon = NSImageView()
         super.init(frame: frameRect)
-        for view in [icon, body] as [NSView] {
+        for view in [icon, body, details] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = true
             addSubview(view)
+        }
+        details.font = AppFont.footnote
+        details.isHidden = true
+        details.onPress = { [weak self] in
+            guard let self else { return }
+            self.expanded.toggle()
+            self.render()
+            self.onDisclosure?()
         }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
+    /// Whether the notice reports a failure rather than informs.
+    static func reportsError(_ text: String) -> Bool {
+        let start = text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40).lowercased()
+        return start.hasPrefix("error") || start.hasPrefix("api error") || start.contains("failed") || start.hasPrefix("fatal")
+    }
+
+    var bodyText: String { body.string }
+
     override func render() {
         guard let item else { return }
-        icon.image = AppIcon.info.image(size: 16, scale: AppIcon.inlineScale, color: theme.fgDim)
-        body.setContent(AgentMarkdown.plain(item.text, theme: theme, muted: true))
+        let isError = Self.reportsError(item.text)
+        icon.image = (isError ? AppIcon.circleAlert : AppIcon.info).image(size: 16, scale: AppIcon.inlineScale, color: isError ? theme.danger : theme.fgDim)
+        let text = String(item.text.prefix(Self.limit))
+        let readable = AgentErrorPresentation.readable(text)
+        let shown = expanded ? readable.detail ?? readable.summary : readable.summary
+        let content = NSMutableAttributedString(attributedString: AgentMarkdown.plain(shown, theme: theme, muted: !isError,
+            monospaced: expanded && AgentErrorPresentation.looksLikeStackTrace(shown)))
+        if isError {
+            content.addAttribute(.foregroundColor, value: theme.fg(alpha: 0.88), range: NSRange(location: 0, length: content.length))
+        }
+        body.setContent(content)
         body.selectedTextAttributes = [.backgroundColor: theme.accent.withAlphaComponent(0.22)]
+        details.isHidden = readable.detail == nil
+        details.title = expanded ? "Hide details" : "Show details"
+        details.setTitleColor(theme.fgDim)
     }
 
     override func preferredHeight(for width: CGFloat) -> CGFloat {
         bodyHeight = body.height(for: max(1, width - 32))
-        return max(24, bodyHeight + 4)
+        return max(24, bodyHeight + 4) + (details.isHidden ? 0 : 26)
     }
 
     override func layoutRow(width: CGFloat) {
         icon.frame = NSRect(x: 6, y: 4, width: 16, height: 16)
         body.frame = NSRect(x: 32, y: 1, width: max(1, width - 32), height: bodyHeight)
+        details.frame = NSRect(x: 24, y: body.frame.maxY + 2, width: ceil(details.fittingSize.width) + 4, height: 24)
+    }
+
+    override func captureState() -> AgentTimelineRowState { AgentTimelineRowState(expanded: expanded) }
+    override func restoreState(_ state: AgentTimelineRowState) {
+        guard expanded != state.expanded else { return }
+        expanded = state.expanded
+        render()
     }
 }

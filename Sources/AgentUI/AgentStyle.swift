@@ -5,8 +5,9 @@ import AppKit
 /// corner radii, control sizes and color overrides, so an embedded
 /// conversation can match the app around it.
 ///
-/// Apply one with `AgentTheme.setStyle(_:)`. Typography, spacing and radii
-/// are app-wide: the last style set wins, so give every theme the same one.
+/// Apply one with `AgentTheme.setStyle(_:)`, or in SwiftUI with `.agentStyle(_:)`.
+/// Typography, spacing and radii are app-wide: the last style set wins, so give
+/// every theme and every conversation the same one.
 /// Color overrides belong to the theme they are set on. Set the style before
 /// building views; conversation text, its spacing and theme colors also
 /// update live, while chrome fonts and radii apply to views built afterwards.
@@ -25,14 +26,26 @@ public struct AgentStyle: Equatable, Sendable {
     public var radii: Radii
     public var controls: Controls
     public var colors: Colors
+    /// How a turn's tool calls and thinking show. Default `.grouped`.
+    public var toolCalls: ToolCalls
 
     public init(typography: Typography = Typography(), spacing: Spacing = Spacing(), radii: Radii = Radii(),
-                controls: Controls = Controls(), colors: Colors = Colors()) {
+                controls: Controls = Controls(), colors: Colors = Colors(), toolCalls: ToolCalls = .grouped) {
         self.typography = typography
         self.spacing = spacing
         self.radii = radii
         self.controls = controls
         self.colors = colors
+        self.toolCalls = toolCalls
+    }
+
+    /// How the work between two pieces of the agent's prose shows.
+    public enum ToolCalls: String, Equatable, Sendable, CaseIterable {
+        /// One line per stretch of work: what the agent is doing while it works, a short
+        /// summary once it is done, and the steps a click away.
+        case grouped
+        /// Every tool call and thought on its own row, for people who want to watch each one.
+        case expanded
     }
 
     /// Font families and sizes. Every size in the chrome scales with
@@ -177,6 +190,19 @@ public struct AgentStyle: Equatable, Sendable {
             let base = followsSystem ? palette.applying(.system(dark: dark ?? !palette.isLight)) : palette
             return base.applying(base.isLight ? light : self.dark)
         }
+    }
+
+    /// Tighter type, spacing and corners for a narrow column, such as a 300–400 pt
+    /// inspector beside a document. Like every style, it applies app-wide.
+    ///
+    /// ```swift
+    /// AgentChatView(folder: projectFolder)
+    ///     .agentStyle(.compact)
+    /// ```
+    public static var compact: AgentStyle {
+        AgentStyle(typography: Typography(conversationFontSize: 13),
+                   spacing: Spacing(gutter: 6, controlGap: 6, message: 18, paragraph: 8.8),
+                   radii: Radii(card: 8, composer: 14, panel: 12))
     }
 
     /// The style every view reads. Written on the main thread by

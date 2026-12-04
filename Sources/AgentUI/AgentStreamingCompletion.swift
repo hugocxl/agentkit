@@ -23,6 +23,8 @@ enum AgentStreamingCompletion {
         // Inside an open code fence, nothing is structure. The parser's own fence rules
         // decide: a tilde fence ignores backticks, a longer fence ignores shorter runs.
         guard AgentMarkdownFence.open(after: lines.dropLast()) == nil else { return source }
+        // A `<details>` summary still arriving would show in the body, then move to the header.
+        if let held = holdingBackOpenSummary(lines) { return held }
         if isTableLine(trimmed) {
             var start = lines.count - 1
             while start > 0, isTableLine(lines[start - 1].trimmingCharacters(in: .whitespaces)) { start -= 1 }
@@ -32,8 +34,9 @@ enum AgentStreamingCompletion {
             }
             return source
         }
-        // A finished line has decided what it is.
-        guard !endsLine, isAmbiguous(trimmed) else { return source }
+        // A finished line has decided what it is. An unfinished fence opener may still be
+        // naming its language: `py` would become `python` and highlight the block again.
+        guard !endsLine, isAmbiguous(trimmed) || AgentMarkdownFence.opening(last) != nil else { return source }
         return lines.dropLast().joined(separator: "\n") + (lines.count > 1 ? "\n" : "")
     }
 
@@ -43,7 +46,24 @@ enum AgentStreamingCompletion {
         if ["*", "+", ">", "`", "``"].contains(line) { return true }
         // A list number with nothing after it yet: `1.` or `12)`.
         if let mark = line.last, ".)".contains(mark), line.dropLast().allSatisfy(\.isNumber), line.count > 1 { return true }
+        // Its digits alone, before the `.` arrives.
+        if line.count <= 9, line.allSatisfy({ $0.isASCII && $0.isNumber }) { return true }
         return false
+    }
+
+    /// The lines up to an unclosed `<summary>` that opens a `<details>` near the end, or nil.
+    private static func holdingBackOpenSummary(_ lines: [String]) -> String? {
+        // A summary follows its `<details>` closely; look a few lines back at most.
+        for index in stride(from: lines.count - 1, through: max(0, lines.count - 6), by: -1) {
+            guard lines[index].trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("<details") else { continue }
+            let rest = lines[index...].joined(separator: "\n")
+            guard let summary = rest.range(of: "<summary", options: .caseInsensitive),
+                  rest.range(of: "</summary", options: .caseInsensitive, range: summary.upperBound..<rest.endIndex) == nil,
+                  let tagEnd = rest[..<summary.lowerBound].firstIndex(of: ">"),
+                  rest[rest.index(after: tagEnd)..<summary.lowerBound].allSatisfy(\.isWhitespace) else { return nil }
+            return lines[..<index].joined(separator: "\n") + (index > 0 ? "\n" : "") + String(rest[..<summary.lowerBound])
+        }
+        return nil
     }
 
     private static func isTableLine(_ line: String) -> Bool { line.hasPrefix("|") }
@@ -68,6 +88,11 @@ enum AgentStreamingCompletion {
         case .paragraph(let text): repaired = .paragraph(complete(text))
         case .heading(let level, let text): repaired = .heading(level, complete(text))
         case .list(let marker, let text, let depth, let structure): repaired = .list(marker, complete(text), depth, structure: structure)
+        case .table(let headers, var rows, let alignments):
+            // The cell being written is the last filled one of the last row.
+            guard let row = rows.indices.last, let cell = rows[row].lastIndex(where: { !$0.isEmpty }) else { return blocks }
+            rows[row][cell] = complete(rows[row][cell])
+            repaired = .table(headers, rows, alignments)
         default: return blocks
         }
         guard repaired != last else { return blocks }
@@ -84,7 +109,7 @@ enum AgentStreamingCompletion {
 
     /// `text` with its trailing unclosed inline syntax completed or removed.
     static func complete(_ text: String) -> String {
-        guard text.count <= maximumBlock, text.contains(where: { "*_~`[".contains($0) }) else { return text }
+        guard text.count <= maximumBlock, text.contains(where: { "*_~`[<$".contains($0) }) else { return text }
         let characters = Array(text)
         var delimiters: [Delimiter] = []
         var brackets: [(index: Int, image: Bool)] = []
@@ -114,6 +139,11 @@ enum AgentStreamingCompletion {
                     if characters[cursor] == "\\" { cursor += 1 }
                     cursor += 1
                 }
+                if cursor >= characters.count, isPartialMath(characters[(index + 1)...]) {
+                    // `$x^` still being written would show its LaTeX, then turn into math.
+                    removals.append(index..<characters.count)
+                    break scan
+                }
                 index = cursor < characters.count && characters[cursor] == "$" ? cursor + 1 : index + 1
             case "<":
                 // Tags and autolinks keep their attributes and URLs out of emphasis.
@@ -121,6 +151,11 @@ enum AgentStreamingCompletion {
                 if cursor < characters.count, characters[cursor].isLetter || characters[cursor] == "/" {
                     while cursor < characters.count, characters[cursor] != ">", !characters[cursor].isNewline, characters[cursor] != "<" { cursor += 1 }
                     if cursor < characters.count, characters[cursor] == ">" { index = cursor + 1; continue }
+                    if cursor == characters.count, isPartialTag(characters[(index + 1)...]) {
+                        // A tag still arriving shows raw, then vanishes once it closes.
+                        removals.append(index..<cursor)
+                        break scan
+                    }
                 }
                 index += 1
             case "h" where isURLStart(characters, at: index):
@@ -153,11 +188,15 @@ enum AgentStreamingCompletion {
                 let precededBySpace = before.map { $0.isWhitespace } ?? true
                 var canOpen = !followedBySpace
                 var canClose = !precededBySpace
+                let alphanumericBefore = before.map { $0.isLetter || $0.isNumber } ?? false
+                let alphanumericAfter = after.map { $0.isLetter || $0.isNumber } ?? false
                 if character == "_" {
-                    let alphanumericBefore = before.map { $0.isLetter || $0.isNumber } ?? false
-                    let alphanumericAfter = after.map { $0.isLetter || $0.isNumber } ?? false
                     canOpen = canOpen && !alphanumericBefore
                     canClose = canClose && !alphanumericAfter
+                } else if character == "*", count == 1, alphanumericBefore, alphanumericAfter {
+                    // `2*x` is far more often arithmetic than emphasis: closing it would show an
+                    // italic `x` that the finished message does not have.
+                    canOpen = false
                 }
                 if canClose, let match = delimiters.lastIndex(where: { $0.character == character }) {
                     let used = min(count, delimiters[match].count)
@@ -182,6 +221,16 @@ enum AgentStreamingCompletion {
             end = link.open
             if !link.image { tail = String(characters[(link.open + 1)..<link.close]) }
             delimiters.removeAll { $0.index >= link.open && link.image }
+            // Once a web destination has its host started, the label shows as the link it
+            // will be: its icon's room is kept from then on instead of arriving with the
+            // closing parenthesis and wrapping the line again.
+            let destination = String(characters[min(characters.count, link.close + 2)...])
+            let lowered = destination.lowercased()
+            if !link.image, !delimiters.contains(where: { $0.index >= link.open }),
+               let scheme = ["https://", "http://"].first(where: { lowered.hasPrefix($0) }), destination.count > scheme.count,
+               !destination.contains(where: { $0.isWhitespace || $0 == "<" || $0 == ">" }) {
+                tail = "[" + tail + "](<" + destination + ">)"
+            }
         } else if let code = openCode {
             let content = String(characters[(code.index + code.count)...])
             if content.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -191,8 +240,11 @@ enum AgentStreamingCompletion {
                 let fence = String(repeating: "`", count: code.count)
                 tail = fence + content + fence
             }
-        } else if let bracket = brackets.last {
+        } else if let bracket = brackets.last, !characters[bracket.index...].contains(where: \.isNewline),
+                  bracket.image || characters.count - bracket.index <= 64 {
             // `[label` without its closing bracket shows the label alone; an image waits.
+            // Only a bracket on the last line, shortly before the end, may still be a link:
+            // `[0, n)` in prose keeps its bracket.
             end = bracket.index
             if !bracket.image { tail = String(characters[(bracket.index + 1)...]) }
             if bracket.image { delimiters.removeAll { $0.index >= bracket.index } }
@@ -243,6 +295,29 @@ enum AgentStreamingCompletion {
             index += 1
         }
         return nil
+    }
+
+    /// Whether `text`, what follows an unclosed `$` at the very end, reads as LaTeX being
+    /// written rather than a price: `x^`, `\frac{a`, but not `5 and more`.
+    private static func isPartialMath(_ text: ArraySlice<Character>) -> Bool {
+        guard let first = text.first, !first.isWhitespace, text.count <= 64 else { return false }
+        return text.contains { "\\^_{".contains($0) }
+    }
+
+    private static let partialTagNames: Set<String> = ["a", "b", "br", "code", "del", "details", "div", "em", "i", "img", "ins", "kbd",
+                                                       "mark", "p", "s", "small", "span", "strong", "sub", "summary", "sup", "u"]
+
+    /// Whether `text`, what follows a `<` at the very end, is the start of an HTML tag: a bare
+    /// name, or a known element's name followed by attributes. `a <b` comparisons with words
+    /// after them are not.
+    private static func isPartialTag(_ text: ArraySlice<Character>) -> Bool {
+        let body = text.first == "/" ? text.dropFirst() : text
+        let name = body.prefix { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+        guard let first = name.first, first.isLetter, text.count <= 200 else { return false }
+        let rest = body.dropFirst(name.count)
+        if rest.isEmpty { return true }
+        return rest.first?.isWhitespace == true && partialTagNames.contains(String(name).lowercased())
+            && (rest.contains("=") || rest.allSatisfy(\.isWhitespace))
     }
 
     private static func isURLStart(_ characters: [Character], at index: Int) -> Bool {

@@ -182,7 +182,7 @@ final class AgentComposerSuggestionsViewTests: XCTestCase {
         view.update(suggestions(1000), theme: .shared)
         view.layoutSubtreeIfNeeded()
         XCTAssertEqual(view.tableView.numberOfRows, 1000)
-        XCTAssertEqual(view.preferredHeight, 224)
+        XCTAssertEqual(view.preferredHeight, CGFloat(AgentComposerSuggestionsView.maximumRows) * 26 + AgentComposerSuggestionsView.padding * 2)
         XCTAssertGreaterThan(view.tableView.frame.height, view.bounds.height)
         view.moveSelection(-1)
         XCTAssertEqual(view.selectedIndex, 999)

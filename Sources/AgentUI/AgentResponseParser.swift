@@ -31,6 +31,9 @@ enum AgentResponseParser {
         var blankBefore = false
         var commitLine: Int?
         var commitBlockCount = 0
+        // An HTML block whose closing tag may follow a blank line keeps everything after
+        // its opener uncommitted until that tag arrives, as far as either block may reach.
+        var pendingHTMLOpen: Int?
         var i = 0
         func flush() {
             if !paragraph.isEmpty { result.append(.paragraph(input.join(paragraph, startingAt: paragraphStart))) }
@@ -43,7 +46,7 @@ enum AgentResponseParser {
             if list(line) == nil { listContexts.removeAll(keepingCapacity: true) }
             // After a blank line, a completed non-indented line outside any active list
             // guarantees every earlier block is final and cannot be altered by later chunks.
-            if captureCommit, blankBefore, paragraph.isEmpty, listContexts.isEmpty,
+            if captureCommit, pendingHTMLOpen.map({ i - $0 > Self.htmlOpenerHoldLines }) ?? true, blankBefore, paragraph.isEmpty, listContexts.isEmpty,
                indentation(line) < 4, i > 0, i < lines.count - 1, !result.isEmpty {
                 commitLine = i
                 commitBlockCount = result.count
@@ -111,7 +114,9 @@ enum AgentResponseParser {
                     opening.range(of: #"\sopen(?:\s|=|>)"#, options: [.regularExpression, .caseInsensitive]) != nil))
                 continue
             }
+            if parseRawHTML, captureCommit, pendingHTMLOpen == nil, Self.opensBlankSpanningHTML(trimmed) { pendingHTMLOpen = i }
             if parseRawHTML, trimmed.hasPrefix("<"), let html = AgentInlineHTML.block(in: lines, at: i) {
+                if pendingHTMLOpen == i { pendingHTMLOpen = nil }
                 flush()
                 result.append(contentsOf: parse(html.markdown, parseRawHTML: true, listAncestors: listAncestors))
                 i += html.count
@@ -155,6 +160,7 @@ enum AgentResponseParser {
                 continue
             }
             if parseRawHTML, paragraph.isEmpty, trimmed.lowercased().hasPrefix("<table"), let table = htmlTable(lines, from: i) {
+                if pendingHTMLOpen == i { pendingHTMLOpen = nil }
                 flush()
                 result.append(.table(table.headers, table.rows, Array(repeating: .left, count: table.headers.count)))
                 i = table.end
@@ -191,11 +197,21 @@ enum AgentResponseParser {
                 flush()
                 var quoted: [String] = []
                 let quoteStart = i
+                var quoteFence: Fence?
                 while i < lines.count {
                     let next = lines[i].trimmingCharacters(in: .whitespaces)
-                    guard next.hasPrefix(">") else { break }
-                    let stripped = next.dropFirst()
-                    quoted.append(String(stripped.first == " " ? stripped.dropFirst() : stripped))
+                    if next.hasPrefix(">") {
+                        let stripped = next.dropFirst()
+                        let content = String(stripped.first == " " ? stripped.dropFirst() : stripped)
+                        if let fence = quoteFence { if closesFence(content, fence: fence) { quoteFence = nil } }
+                        else { quoteFence = openingFence(content) }
+                        quoted.append(content)
+                        i += 1
+                        continue
+                    }
+                    // A lazy continuation line: the quote's paragraph goes on without its `>`.
+                    guard quoteFence == nil, let last = quoted.last, Self.continuesLazily(last, with: next) else { break }
+                    quoted.append(next)
                     i += 1
                 }
                 result.append(.quote(input.join(quoted, startingAt: quoteStart)))
@@ -213,9 +229,10 @@ enum AgentResponseParser {
                 blankBefore = false
                 let number = listContexts[depth].nextNumber
                 if let number { listContexts[depth].nextNumber = number + 1; lastNumbers[context.id] = number }
-                var content = entry.text
+                let itemText = Self.escapingComparison(entry.text)
+                var content = itemText
                 let contentIndent = entry.contentIndent
-                var candidate = [entry.text]
+                var candidate = [itemText]
                 var end = i + 1
                 while end < lines.count {
                     if lines[end].trimmingCharacters(in: .whitespaces).isEmpty {
@@ -295,6 +312,38 @@ enum AgentResponseParser {
             commitUTF8Offset: commitLine.map(input.utf8Offset(ofLine:)) ?? 0,
             commitBlockCount: commitBlockCount
         )
+    }
+
+    /// Whether `next`, a line without `>`, goes on with the quoted paragraph ending in `last`:
+    /// CommonMark's lazy continuation. A blank line, or a line that starts a block of its own,
+    /// ends the quote; so does a quoted line that is not paragraph text.
+    static func continuesLazily(_ last: String, with next: String) -> Bool {
+        let previous = last.trimmingCharacters(in: .whitespaces)
+        guard !previous.isEmpty, !next.isEmpty, atxHeading(previous) == nil, !isRule(previous), openingFence(previous) == nil,
+              !previous.hasPrefix("|"), !previous.hasPrefix(">"), !previous.hasPrefix("<"), previous != "$$" else { return false }
+        return atxHeading(next) == nil && openingFence(next) == nil && list(next) == nil && !isRule(next)
+            && !next.hasPrefix("<") && !next.hasPrefix("|") && !next.hasPrefix("$$") && !next.hasPrefix("\\[")
+            && setextLevel(next) == nil && tableSeparator(next) == nil
+    }
+
+    /// A list item reading `> 25 ms` or `>= 2` states a comparison, not a quote.
+    static func escapingComparison(_ text: String) -> String {
+        text.range(of: #"^>=?\s*[-+~]?[0-9.]"#, options: .regularExpression) != nil ? "\\" + text : text
+    }
+
+    /// How many lines past an unclosed `<pre`/`<table` opener commits stay held back. A real block
+    /// closes soon; a stray opener must not make every streamed token re-parse the rest of the
+    /// message. A block that outlives this is re-parsed whole when the stream ends.
+    private static let htmlOpenerHoldLines = 120
+
+    /// Whether `line` opens `<pre>` or `<table>`, whose closing tag may follow blank lines.
+    private static func opensBlankSpanningHTML(_ line: String) -> Bool {
+        let lowered = line.prefix(7).lowercased()
+        for name in ["<pre", "<table"] where lowered.hasPrefix(name) {
+            let next = lowered.dropFirst(name.count).first
+            return next == nil || next == ">" || next == " " || next == "\t"
+        }
+        return false
     }
 
     private static func matches(_ expression: String, in source: String) -> Int {
@@ -522,7 +571,9 @@ final class AgentStreamingParser {
     }
 
     func parse(_ source: String, isStreaming: Bool, parseRawHTML: Bool) -> (blocks: [AgentMarkdown.Block], references: [String: String], completedTail: Bool) {
-        if self.parseRawHTML != parseRawHTML || !matchesCommittedPrefix(source) {
+        // A finished message is always parsed whole, as a fresh one is: nothing a stream
+        // committed may outlive it.
+        if self.parseRawHTML != parseRawHTML || !isStreaming || !matchesCommittedPrefix(source) {
             self.parseRawHTML = parseRawHTML
             reset()
         }

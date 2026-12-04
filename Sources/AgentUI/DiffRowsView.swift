@@ -1,7 +1,13 @@
 import AppKit
 import AgentCore
 final class DiffRowsView: ThemedView {
-    var document: DiffDocument? { didSet { reviewSelection = nil; reviewAnchor = nil; reviewHead = nil; markReviewedRows(); needsDisplay = true } }
+    var document: DiffDocument? {
+        didSet {
+            reviewSelection = nil; reviewAnchor = nil; reviewHead = nil
+            if oldValue != document { copySelection = nil; copyAnchor = nil }
+            markReviewedRows(); needsDisplay = true
+        }
+    }
     /// Saved review comments, drawn on the side and lines each was made on.
     var reviewMarks: [DiffReviewMark] = [] { didSet { if oldValue != reviewMarks { markReviewedRows(); needsDisplay = true } } }
     /// Rows a comment covers on their old or new side, by index into the document's rows.
@@ -13,6 +19,12 @@ final class DiffRowsView: ThemedView {
     private var reviewAnchor: Int?
     private var reviewHead: Int?
     var split = false { didSet { needsDisplay = true } }
+    /// Off in narrow inline previews, where the columns cost more than they tell.
+    var showsLineNumbers = true { didSet { if oldValue != showsLineNumbers { fitWidth(visibleWidth) } } }
+    /// Room below the last row.
+    var bottomInset: CGFloat = Metrics.gutter
+    /// The line number columns drawn: none when hidden.
+    private func numberColumns(_ document: DiffDocument) -> Int { showsLineNumbers ? document.numberColumns : 0 }
     var font: NSFont = AppFont.mono(12) {
         didSet {
             cell = NativeStyle.cell(font)
@@ -57,8 +69,91 @@ final class DiffRowsView: ThemedView {
         return (index, old)
     }
 
+    // MARK: Selecting and copying lines
+
+    /// Lines picked to copy, by visual row, when review comments are off.
+    var copySelection: ClosedRange<Int>? { didSet { if oldValue != copySelection { needsDisplay = true } } }
+    private var copyAnchor: Int?
+
+    /// The visual row under `point`, clamped to the rows drawn.
+    func visualRow(at point: NSPoint) -> Int? {
+        guard let document, cell.height > 0 else { return nil }
+        let count = document.rowCount(split: split)
+        guard count > 0 else { return nil }
+        return min(max(0, Int(floor(point.y / cell.height))), count - 1)
+    }
+
+    /// The document rows a visual row shows: one in unified order, up to two side by side.
+    private func documentRows(atVisual index: Int) -> [Int] {
+        guard let document else { return [] }
+        guard split else { return document.rows.indices.contains(index) ? [index] : [] }
+        guard document.split.indices.contains(index) else { return [] }
+        let pair = document.split[index]
+        return [pair.left, pair.right].compactMap { $0 }.reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
+    }
+
+    /// The diff lines of `rows` (all when nil) as a patch writes them: each line's `+`, `-`
+    /// or space and its text, without line numbers.
+    func copiedText(_ rows: ClosedRange<Int>? = nil) -> String {
+        guard let document, document.rowCount(split: split) > 0 else { return "" }
+        let visual = rows ?? 0...(document.rowCount(split: split) - 1)
+        // In document order, as a patch lists them, whichever way the rows are drawn.
+        let picked = Set(visual.flatMap(documentRows(atVisual:))).sorted()
+        return picked.map { document.rows[$0].text }.joined(separator: "\n")
+    }
+
+    @objc func copy(_ sender: Any?) {
+        var text = ""
+        if let copySelection { text = copiedText(copySelection) }
+        else if let selection = reviewSelection, let document {
+            text = selection.rows.filter { document.rows.indices.contains($0) }.map { document.rows[$0].text }.joined(separator: "\n")
+        }
+        guard !text.isEmpty else { NSSound.beep(); return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    @objc func copyDiff(_ sender: Any?) {
+        let text = copiedText()
+        guard !text.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    override func selectAll(_ sender: Any?) {
+        guard let document, document.rowCount(split: split) > 0 else { return }
+        copySelection = 0...(document.rowCount(split: split) - 1)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard document != nil else { return super.menu(for: event) }
+        let menu = NSMenu()
+        if !reviewEnabled, let row = visualRow(at: convert(event.locationInWindow, from: nil)),
+           copySelection?.contains(row) != true { copySelection = row...row }
+        let copyLines = NSMenuItem(title: "Copy", action: #selector(copy(_:)), keyEquivalent: "")
+        copyLines.target = self
+        if !reviewEnabled, copySelection != nil { menu.addItem(copyLines) }
+        let all = NSMenuItem(title: "Copy Diff", action: #selector(copyDiff(_:)), keyEquivalent: "")
+        all.target = self
+        menu.addItem(all)
+        return menu
+    }
+
+    override func resignFirstResponder() -> Bool {
+        copySelection = nil
+        return super.resignFirstResponder()
+    }
+
     override func mouseDown(with event: NSEvent) {
-        guard reviewEnabled, let row = reviewRow(at: convert(event.locationInWindow, from: nil)) else {
+        if !reviewEnabled {
+            guard let row = visualRow(at: convert(event.locationInWindow, from: nil)) else { super.mouseDown(with: event); return }
+            window?.makeFirstResponder(self)
+            if !event.modifierFlags.contains(.shift) || copyAnchor == nil { copyAnchor = row }
+            let anchor = copyAnchor ?? row
+            copySelection = min(anchor, row)...max(anchor, row)
+            return
+        }
+        guard let row = reviewRow(at: convert(event.locationInWindow, from: nil)) else {
             super.mouseDown(with: event); return
         }
         window?.makeFirstResponder(self)
@@ -69,6 +164,12 @@ final class DiffRowsView: ThemedView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if !reviewEnabled {
+            guard let anchor = copyAnchor, let row = visualRow(at: convert(event.locationInWindow, from: nil)) else { return }
+            copySelection = min(anchor, row)...max(anchor, row)
+            autoscroll(with: event)
+            return
+        }
         guard reviewEnabled, let anchor = reviewAnchor,
               let row = reviewRow(at: convert(event.locationInWindow, from: nil)), row.old == reviewSelection?.old else { return }
         reviewHead = row.index
@@ -163,9 +264,10 @@ final class DiffRowsView: ThemedView {
             setFrameSize(NSSize(width: width, height: 0))
             return
         }
-        let columns = CGFloat(document.totalColumns(split: split)) * (split ? 2 : 1)
+        let hidden = showsLineNumbers ? 0 : document.numberColumns * (split ? 1 : 2)
+        let columns = CGFloat(document.totalColumns(split: split) - hidden) * (split ? 2 : 1)
         let contentWidth = columns * cell.width + Metrics.gutter * 2
-        let height = CGFloat(document.rowCount(split: split)) * cell.height + Metrics.gutter
+        let height = CGFloat(document.rowCount(split: split)) * cell.height + bottomInset
         setFrameSize(NSSize(width: max(contentWidth, width), height: height))
         needsDisplay = true
     }
@@ -179,6 +281,10 @@ final class DiffRowsView: ThemedView {
         let half = bounds.width / 2
         for index in first..<last {
             let y = CGFloat(index) * cell.height
+            if !reviewEnabled, copySelection?.contains(index) == true {
+                theme.accent.withAlphaComponent(window?.firstResponder === self ? 0.22 : 0.12).setFill()
+                NSRect(x: dirtyRect.minX, y: y, width: dirtyRect.width, height: cell.height).fill()
+            }
             if split {
                 let pair = document.split[index]
                 drawCell(pair.left, old: true, unified: false,
@@ -222,7 +328,8 @@ final class DiffRowsView: ThemedView {
         guard lastColumn > firstColumn else { return }
         let color = row.kind == .hunk ? theme.diffHunk : theme.fg
         let baseline = frame.minY + (cell.height - (font.ascender - font.descender)) / 2
-        let segments = DiffDocument.segments(row, old: old, unified: unified, numberColumns: document.numberColumns)
+        let segments = DiffDocument.segments(row, old: old, unified: unified, numberColumns: numberColumns(document))
+            .filter { showsLineNumbers || !$0.dim }
         for (position, segment) in segments.enumerated() {
             guard let (column, text) = DiffDocument.visible(segment, first: firstColumn, last: lastColumn) else { continue }
             let point = NSPoint(x: origin + CGFloat(column) * cell.width, y: baseline)

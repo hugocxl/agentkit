@@ -107,11 +107,11 @@ final class AgentVirtualizationTests: XCTestCase {
         XCTAssertTrue(restored.captureState().expanded)
     }
 
-    func testCollapsedCompletedWorkDoesNotConstructItsHistory() {
-        let row = AgentCompletedWorkRow(frame: .zero)
-        row.update(messages(1_000))
-        XCTAssertEqual(row.preferredHeight(for: 700), 30)
-        XCTAssertTrue(descendants(row).compactMap { $0 as? AgentMessageRow }.isEmpty)
+    func testACollapsedWorkLineDoesNotConstructItsSteps() {
+        let row = AgentWorkLineRow(frame: .zero)
+        row.update((0..<1_000).map { AgentChatItem(id: "read-\($0)", kind: .tool, text: "Read", tool: .init(name: "Read", category: .read, status: .completed)) })
+        XCTAssertEqual(row.preferredHeight(for: 700), AgentWorkLineRow.height)
+        XCTAssertTrue(descendants(row).dropFirst().compactMap { $0 as? AgentTimelineRow }.isEmpty, "No step rows until it opens")
     }
 
     func testEvictedNativeRowIsActuallyReleased() {

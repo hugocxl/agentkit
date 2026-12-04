@@ -121,6 +121,25 @@ final class AgentCitationTests: XCTestCase {
         XCTAssertNil(map.plainRange(of: range, in: AgentRichTextView(frame: .zero)), "A view of another message has no offsets here")
     }
 
+    /// Cutting long prose into sections must not move offsets: the plain text, and so every
+    /// citation range into it, reads the same as if the answer were one view.
+    func testLongProseKeepsPlainTextOffsetsAcrossSectionCuts() throws {
+        let paragraphs = (0..<60).map { "Paragraph number \($0) of the answer." }
+        let view = response(paragraphs.joined(separator: "\n\n") + "\n\n```swift\nlet a = 1\n```\n\nAfter code.")
+        let map = AgentMessageTextMap(views: view.textViews)
+        XCTAssertGreaterThan(map.segments.count, 3, "The prose was cut into sections")
+        XCTAssertTrue(map.plainText.hasPrefix(paragraphs.joined(separator: "\n")), "Cuts join with one line break, as inside a section")
+        let text = map.plainText as NSString
+        let start = text.range(of: "answer.\nParagraph number 24").location
+        XCTAssertNotEqual(start, NSNotFound)
+        let range = NSRange(location: start, length: NSMaxRange(text.range(of: "number 25")) - start)
+        let shown = map.viewRanges(for: range).map { ($0.view.string as NSString).substring(with: $0.range) }
+        XCTAssertEqual(shown.joined(separator: "\n"), text.substring(with: range), "A range over a cut maps back to the views' text")
+        for segment in map.segments.prefix(8) {
+            XCTAssertEqual(map.plainRange(of: NSRange(location: 0, length: min(5, segment.length)), in: segment.view)?.location, segment.offset)
+        }
+    }
+
     func testPlainRangeSplitsAcrossSections() throws {
         let map = AgentMessageTextMap(views: response(mixed).textViews)
         let text = map.plainText as NSString

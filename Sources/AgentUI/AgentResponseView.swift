@@ -43,9 +43,10 @@ final class AgentResponseView: NSView, NSTextViewDelegate {
     private var cardHosts: Set<String> { linkServices?.pullRequestHosts ?? [] }
     private var preparedBlocks: [AgentMarkdown.Block]?
     private let streamingParser = AgentStreamingParser()
+    let nestedParses = AgentNestedParseCache()
     private var source: String?
     private var palette: ChromePalette?
-    private var scheme: ColorScheme?
+    private var scheme: AgentColorScheme?
     /// The theme the content was last made with: its views keep using it.
     private weak var renderedTheme: AgentTheme?
     private var scale = -1
@@ -54,6 +55,8 @@ final class AgentResponseView: NSView, NSTextViewDelegate {
     private var leadingBlockMargin: CGFloat = 0
     private var trailingBlockMargin: CGFloat = 0
     private var measuredWidth: CGFloat = 0
+    /// The width last measured at, kept across updates: a new code block starts at its density.
+    private var laidOutWidth: CGFloat = 0
     private var retiredUpdateCount = 0
     private var retiredMeasurementCount = 0
     override var isFlipped: Bool { true }
@@ -147,7 +150,9 @@ final class AgentResponseView: NSView, NSTextViewDelegate {
         renderedCardHosts = cardHosts
         let parts = AgentResponsePart.partition(blocks, compact: compactProse, parseRawHTML: parseRawHTML,
                                                 pullRequestHosts: cardHosts, templates: linkServices != nil,
-                                                media: linkServices?.mediaLoader != nil)
+                                                media: linkServices?.mediaLoader != nil, splitsLongProse: !compactProse && !lineBreaks,
+                                                isStreaming: isStreaming, nestedParses: nestedParses)
+        nestedParses.sweep()
         leadingBlockMargin = parts.first?.outerMargin(first: true) ?? 0
         trailingBlockMargin = parts.last?.outerMargin(first: false) ?? 0
         sectionGaps = parts.indices.map { index in
@@ -193,6 +198,7 @@ final class AgentResponseView: NSView, NSTextViewDelegate {
             (section as? AgentResponseTemplate)?.services = linkServices
             if let code = section as? AgentResponseCode {
                 code.services = linkServices
+                if laidOutWidth > 0 { code.prepareDensity(for: laidOutWidth) }
                 code.text.fadesStreamedTokens = isStreaming
             }
             (section as? AgentResponseDiagram)?.services = linkServices
@@ -234,9 +240,35 @@ final class AgentResponseView: NSView, NSTextViewDelegate {
             section.removeFromSuperview()
         }
         updateCommandAvailability()
+        shareContinuedProse()
         measuredWidth = 0
         needsLayout = true
         invalidateIntrinsicContentSize()
+    }
+
+    /// Long prose is cut into sections only so streaming lays out less; to VoiceOver each
+    /// run of them is one text, as pages of one document are, so reading flows across the
+    /// cuts and none of them is announced as a text area of its own.
+    private func shareContinuedProse() {
+        var runs: [[AgentRichTextView]] = []
+        for section in sections {
+            guard let prose = section as? AgentResponseProse else { runs.append([]); continue }
+            if prose.text.continuesPreviousText, let last = runs.last, !last.isEmpty {
+                runs[runs.count - 1].append(prose.text)
+            } else {
+                runs.append([prose.text])
+            }
+        }
+        for run in runs where !run.isEmpty {
+            guard run.count > 1 else { run[0].sharedText = nil; continue }
+            var offset = 0
+            for text in run {
+                let length = (text.string as NSString).length
+                text.sharedText = (run, NSRange(location: offset, length: length))
+                // One character for the line break that joins the sections when copied.
+                offset += length + 1
+            }
+        }
     }
 
     private func updateCommandAvailability() {
@@ -261,6 +293,7 @@ final class AgentResponseView: NSView, NSTextViewDelegate {
 
     func height(for width: CGFloat) -> CGFloat {
         measuredWidth = max(1, width)
+        laidOutWidth = measuredWidth
         var y = leadingBlockMargin
         for (index, section) in sections.enumerated() {
             if index > 0 { y += sectionGaps[index] }
@@ -403,7 +436,10 @@ enum AgentResponsePart: Equatable {
     case nested(Container, [AgentMarkdown.Block])
     case footnotes([AgentMarkdownFootnote])
     case divider
-    case prose([AgentMarkdown.Block], listIndents: [Int: CGFloat] = [:])
+    /// With `continues`, the prose goes on from the prose section before it, which a long
+    /// answer was cut into: its text joins the previous section's with one line break, as
+    /// one text view's paragraphs do, when copied, searched or read aloud.
+    case prose([AgentMarkdown.Block], listIndents: [Int: CGFloat] = [:], continues: Bool = false)
     case code(String, String, closed: Bool = true)
     case table([String], [[String]], [AgentMarkdown.TableAlignment])
     case math(String)
@@ -424,7 +460,7 @@ enum AgentResponsePart: Equatable {
 
     private func edgeListItem(first: Bool) -> (depth: Int, structure: AgentListItemStructure?)? {
         switch self {
-        case .prose(let blocks, _):
+        case .prose(let blocks, _, _):
             guard let block = first ? blocks.first : blocks.last else { return nil }
             if case .list(_, _, let depth, let structure) = block { return (depth, structure) }
             return nil
@@ -447,24 +483,57 @@ enum AgentResponsePart: Equatable {
            !structure.isLoose {
             return compact ? AgentMarkdownLayout.compactListGap : 4
         }
+        // One rhythm between every block type: the block gap, except that a heading keeps the
+        // 20 pt it has after a paragraph, a table's own header padding counts toward the gap
+        // above it, and its copy row counts as the gap below it.
+        if case .table = previous { return 0 }
+        if case .table = self { return max(0, AgentMarkdownLayout.blockGap - 8.8) }
+        if case .prose(let blocks, _, _) = self, case .heading? = blocks.first { return 20 }
         return AgentMarkdownLayout.blockGap
     }
+
+    /// A prose section holding this many blocks, or this many UTF-16 units of source, starts
+    /// a new section at its next paragraph: a streamed update then renders, compares and
+    /// lays out one bounded section instead of the whole answer.
+    static let proseSectionBlocks = 24
+    static let proseSectionLength = 8_000
 
     /// Groups blocks into sections. Paragraphs and list items showing bare links to a pull
     /// request on `pullRequestHosts` are followed by one card per pull request; with
     /// `templates`, artifact-template directive lines become template cards; with `media`,
-    /// paragraphs of only images or bare media links become media tiles.
+    /// paragraphs of only images or bare media links become media tiles. With `splitsLongProse`,
+    /// long prose is cut into sections at paragraphs, where the section gap equals the
+    /// paragraph gap. While `isStreaming`, a last list item holding blocks is repaired like
+    /// the last top-level block. `nestedParses` reuses list items' parses between updates.
     @MainActor
     static func partition(_ blocks: [AgentMarkdown.Block], compact: Bool = false, parseRawHTML: Bool = true,
-                          pullRequestHosts: Set<String> = [], templates: Bool = false, media: Bool = false) -> [Self] {
+                          pullRequestHosts: Set<String> = [], templates: Bool = false, media: Bool = false,
+                          splitsLongProse: Bool = false, isStreaming: Bool = false, nestedParses: AgentNestedParseCache? = nil) -> [Self] {
         let indents = AgentListLayout.indents(blocks, font: AgentFont.system(compact ? 12 : 14, weight: .light))
         var proseIndents: [Int: CGFloat] = [:]
         var result: [Self] = []
         var prose: [AgentMarkdown.Block] = []
+        var proseLength = 0
+        var continuesProse = false
         func flush() {
-            if !prose.isEmpty { result.append(.prose(prose, listIndents: proseIndents)); prose.removeAll(keepingCapacity: true); proseIndents.removeAll(keepingCapacity: true) }
+            if !prose.isEmpty {
+                result.append(.prose(prose, listIndents: proseIndents, continues: continuesProse))
+                prose.removeAll(keepingCapacity: true)
+                proseIndents.removeAll(keepingCapacity: true)
+            }
+            proseLength = 0
+            continuesProse = false
         }
         func appendProse(_ block: AgentMarkdown.Block, at index: Int) {
+            if splitsLongProse, case .paragraph(let text) = block, prose.count >= proseSectionBlocks || proseLength >= proseSectionLength {
+                flush()
+                continuesProse = true
+                proseLength = text.utf16.count
+            } else if case .paragraph(let text) = block {
+                proseLength += text.utf16.count
+            } else if case .list(_, let text, _, _) = block {
+                proseLength += text.utf16.count
+            }
             if let indent = indents[index] { proseIndents[prose.count] = indent }
             prose.append(block)
             let content: String
@@ -497,7 +566,14 @@ enum AgentResponsePart: Equatable {
             case .listBlock(let marker, let source, let depth, let structure):
                 flush()
                 let ancestors = (structure?.ancestors ?? []) + [structure?.start != nil]
-                result.append(.nested(.list(marker, depth, indent: indents[index], structure: structure), AgentResponseParser.parse(source, parseRawHTML: parseRawHTML, listAncestors: ancestors)))
+                var nested = nestedParses?.blocks(source, ancestors: ancestors, parseRawHTML: parseRawHTML)
+                    ?? AgentResponseParser.parse(source, parseRawHTML: parseRawHTML, listAncestors: ancestors)
+                // A numbered step with a code block or a second paragraph is still being written:
+                // `**Install` or `` `npm i `` must not show raw markers.
+                if isStreaming, blocks[(index + 1)...].allSatisfy({ $0.isDefinition }) {
+                    nested = AgentStreamingCompletion.completingLastBlock(nested)
+                }
+                result.append(.nested(.list(marker, depth, indent: indents[index], structure: structure), nested))
             case .details(let title, let source, let open): flush(); result.append(.container(.details(title, open), source))
             case .code(let info, let source, let closed): flush(); result.append(.code(info, source, closed: closed))
             case .table(let headers, let rows, let alignments): flush(); result.append(.table(headers, rows, alignments))
@@ -524,6 +600,48 @@ enum AgentResponsePart: Equatable {
     }
 }
 
+private extension AgentMarkdown.Block {
+    /// A reference or footnote definition, which renders nothing where it is written.
+    var isDefinition: Bool {
+        switch self {
+        case .reference, .footnoteDefinition: return true
+        default: return false
+        }
+    }
+}
+
+/// The parses of a response's list items that hold blocks, kept between streamed updates:
+/// only a changed item is parsed again, not every step of a long tutorial on every token.
+@MainActor
+final class AgentNestedParseCache {
+    private struct Key: Hashable {
+        let source: String
+        let ancestors: [Bool]
+        let parseRawHTML: Bool
+    }
+
+    private var entries: [Key: [AgentMarkdown.Block]] = [:]
+    private var used: Set<Key> = []
+    /// Parses actually run, for tests.
+    private(set) var parseCount = 0
+
+    func blocks(_ source: String, ancestors: [Bool], parseRawHTML: Bool) -> [AgentMarkdown.Block] {
+        let key = Key(source: source, ancestors: ancestors, parseRawHTML: parseRawHTML)
+        used.insert(key)
+        if let blocks = entries[key] { return blocks }
+        parseCount += 1
+        let blocks = AgentResponseParser.parse(source, parseRawHTML: parseRawHTML, listAncestors: ancestors)
+        entries[key] = blocks
+        return blocks
+    }
+
+    /// Forgets the parses the last partition didn't use.
+    func sweep() {
+        if used.count != entries.count { entries = entries.filter { used.contains($0.key) } }
+        used.removeAll(keepingCapacity: true)
+    }
+}
+
 @MainActor
 class AgentResponseSection: NSView {
     var onHeightChanged: (() -> Void)?
@@ -534,7 +652,7 @@ class AgentResponseSection: NSView {
     private(set) var references: [String: String] = [:]
     private(set) var part: AgentResponsePart?
     private var palette: ChromePalette?
-    private var scheme: ColorScheme?
+    private var scheme: AgentColorScheme?
     /// The theme this section was last made with: its views keep using it.
     private weak var renderedTheme: AgentTheme?
     private var scale = -1
@@ -656,7 +774,8 @@ final class AgentResponseProse: AgentResponseSection {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     override func update(_ part: AgentResponsePart, theme: AgentTheme, delegate: NSTextViewDelegate) {
-        guard case .prose(let blocks, let listIndents) = part else { return }
+        guard case .prose(let blocks, let listIndents, let continues) = part else { return }
+        text.continuesPreviousText = continues
         text.delegate = delegate
         let rendered = AgentMarkdown.render(blocks, theme: theme, fileLinks: true, references: references, compact: compactProse, lineBreaks: lineBreaks, listIndents: listIndents, rawHTML: rawHTML, cache: renderCache)
         fileIconTheme = theme
@@ -716,7 +835,27 @@ final class AgentResponseCode: AgentResponseSection {
     private(set) var lineCount = 0
     /// True when the block is long enough to fold and has finished streaming.
     var isFoldable: Bool { fenceClosed && lineCount > Self.foldThreshold }
-    private var lineHeight: CGFloat { 17.875 * AgentTextScale.factor }
+    private var lineHeight: CGFloat { (compact ? 16.5 : 17.875) * AgentTextScale.factor }
+    /// Narrow columns, such as an inspector, show code smaller with a tighter header, which
+    /// fits about a fifth more columns. The density is chosen per width class when measured,
+    /// and the text is restyled only when the class changes, never re-highlighted or rescanned.
+    private(set) var compact = false
+    /// Times the density changed with the column width, for tests.
+    private(set) var densityChangeCount = 0
+    /// Below this section width, code is compact.
+    static let compactWidth: CGFloat = 420
+    static func isCompact(_ width: CGFloat) -> Bool { width < compactWidth }
+    /// Starts a block not yet rendered at the density of `width`, its response's last width,
+    /// so a block streaming into a narrow column is never styled twice.
+    func prepareDensity(for width: CGFloat) {
+        if code.isEmpty { compact = Self.isCompact(width) }
+    }
+    private var codeFont: NSFont { AgentFont.mono(compact ? 12 : 13) }
+    /// Line widths are measured once, in the regular font, and scaled: a monospaced font's
+    /// advances scale with its size.
+    private static var measureFont: NSFont { AgentFont.mono(13) }
+    private weak var styledTheme: AgentTheme?
+    private var newlineCount = 0
     private var visibleHeight: CGFloat = 0
     var onRunShellCommand: ((String) -> Void)? { didSet { refreshRunAction() } }
     /// Where Copy writes through the conversation actions; unset, it uses the general pasteboard.
@@ -740,7 +879,7 @@ final class AgentResponseCode: AgentResponseSection {
     private(set) var longestLineScanCount = 0
     private(set) var incrementalUpdateCount = 0
     private var styledPalette: ChromePalette?
-    private var styledScheme: ColorScheme?
+    private var styledScheme: AgentColorScheme?
     private var styledScale = -1
 
     override init(frame frameRect: NSRect) {
@@ -848,20 +987,18 @@ final class AgentResponseCode: AgentResponseSection {
         titleLabel.textColor = theme.fgMuted
         text.setAccessibilityLabel("Code" + (metadata.title.map { ", " + $0 } ?? (metadata.language.isEmpty ? "" : ", " + metadata.language)))
         let nextLanguage = Self.syntaxLanguage(metadata.language)
-        let font = AgentFont.mono(13)
+        let font = codeFont
+        let measureFont = Self.measureFont
         let canAppend = !code.isEmpty
             && source != code
             && source.hasPrefix(code)
-            && highlighter != nil
+            && highlighter != nil && !pendingHighlight
             && nextLanguage == language
             && styledPalette == theme.palette
             && styledScheme == theme.scheme
             && styledScale == AgentTextScale.revision
             && text.textStorage?.length == code.utf16.count
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.minimumLineHeight = lineHeight
-        paragraph.maximumLineHeight = lineHeight
-        paragraph.lineBreakMode = .byWordWrapping
+        let paragraph = codeParagraph()
 
         if canAppend, let highlighter {
             let oldLength = code.utf16.count
@@ -869,19 +1006,20 @@ final class AgentResponseCode: AgentResponseSection {
             let changed = highlighter.update(source, editedRange: NSRange(location: oldLength, length: delta), changeInLength: delta)
             copyReset?.cancel()
             resetCopyAction()
-            if let existingMax = longestCodeWidth, longestWidthFont == font {
+            if let existingMax = longestCodeWidth, longestWidthFont == measureFont {
                 let nsSource = source as NSString
                 let lineStart = nsSource.lineRange(for: NSRange(location: min(oldLength, max(0, nsSource.length - 1)), length: 0)).location
                 let appendedTail = nsSource.substring(from: lineStart)
                 longestCodeWidth = AgentMarkdownSource(appendedTail).lines.reduce(existingMax) { longest, line in
-                    max(longest, (line as NSString).size(withAttributes: [.font: font]).width)
+                    max(longest, (line as NSString).size(withAttributes: [.font: measureFont]).width)
                 }
             } else {
                 longestCodeWidth = nil
             }
+            // Only the appended text is counted: a streamed block does not rescan its earlier lines.
+            newlineCount += Self.newlines(in: (source as NSString).substring(from: oldLength))
             code = source
-            let trimmed = source.hasSuffix("\n") ? source.dropLast() : Substring(source)
-            lineCount = trimmed.isEmpty ? 0 : trimmed.reduce(1) { $1 == "\n" ? $0 + 1 : $0 }
+            refreshLineCount()
             refreshFold()
             refreshRunAction()
             let tailStart = min(oldLength, changed.location)
@@ -902,47 +1040,127 @@ final class AgentResponseCode: AgentResponseSection {
             return
         }
 
-        if highlighter == nil || nextLanguage != language {
+        let terminal = Self.showsTerminalColors(language: metadata.language, source: source)
+        if terminal {
+            highlighter = nil
             language = nextLanguage
-            highlighter = SyntaxHighlighter(language: language)
-            highlighter?.setText(source)
-        } else if source != code {
-            if source.hasPrefix(code) {
+        } else if highlighter == nil || nextLanguage != language {
+            language = nextLanguage
+            let next = SyntaxHighlighter(language: language)
+            highlighter = next
+            highlight(source, into: next, closed: closed)
+        } else if source != code, let highlighter {
+            if source.hasPrefix(code), !pendingHighlight {
                 let oldLength = code.utf16.count
                 let delta = source.utf16.count - oldLength
-                highlighter?.update(source, editedRange: NSRange(location: oldLength, length: delta), changeInLength: delta)
-            } else { highlighter?.setText(source) }
+                highlighter.update(source, editedRange: NSRange(location: oldLength, length: delta), changeInLength: delta)
+            } else { highlight(source, into: highlighter, closed: closed) }
         }
         if code != source {
             copyReset?.cancel()
             resetCopyAction()
             longestCodeWidth = nil
+            newlineCount = Self.newlines(in: source)
         }
         code = source
+        isTerminal = terminal
+        styledTheme = theme
         styledPalette = theme.palette
         styledScheme = theme.scheme
         styledScale = AgentTextScale.revision
-        let trimmed = source.hasSuffix("\n") ? source.dropLast() : Substring(source)
-        lineCount = trimmed.isEmpty ? 0 : trimmed.reduce(1) { $1 == "\n" ? $0 + 1 : $0 }
+        refreshLineCount()
         refreshFold()
         more.setTitleColor(theme.fgMuted)
         refreshRunAction()
         controlColor = theme.fgMuted
-        wrapBackground = theme.fg.withAlphaComponent(0.08)
+        wrapBackground = theme.fg(alpha: 0.08)
         for button in [wrap, run, copy] { button.contentTintColor = controlColor }
         refreshWrapAction()
-        let content = NSMutableAttributedString(string: source, attributes: [
-            .font: font, .foregroundColor: theme.fg, .paragraphStyle: paragraph,
-        ])
-        for token in highlighter?.tokens ?? [] where NSMaxRange(token.range) <= content.length {
-            content.addAttributes(theme.syntaxColors.attributes(token.kind, font: font), range: token.range)
-        }
-        Self.applyHangingIndents(content, base: paragraph, font: font)
-        text.setContent(content)
+        text.setContent(makeContent(theme: theme))
         text.delegate = delegate
         text.selectedTextAttributes = [.backgroundColor: theme.accent.withAlphaComponent(0.22)]
-        layer?.backgroundColor = theme.fg.withAlphaComponent(0.04).cgColor
+        layer?.backgroundColor = theme.fg(alpha: 0.04).cgColor
         layer?.borderColor = theme.border.withAlphaComponent(0.65).cgColor
+    }
+
+    private func codeParagraph() -> NSMutableParagraphStyle {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.minimumLineHeight = lineHeight
+        paragraph.maximumLineHeight = lineHeight
+        paragraph.lineBreakMode = .byWordWrapping
+        return paragraph
+    }
+
+    private var isTerminal = false
+    /// Where long blocks' highlighting is kept and made; tests supply their own.
+    var highlightCache = AgentCodeHighlightCache.shared
+    /// True while a long block's colors are being made in the background.
+    private(set) var pendingHighlight = false
+    private var highlightTask: Task<Void, Never>?
+
+    /// Highlights `source`: a long finished block from the cache, or in the background while
+    /// it shows plain; anything else at once.
+    private func highlight(_ source: String, into highlighter: SyntaxHighlighter, closed: Bool) {
+        highlightTask?.cancel()
+        highlightTask = nil
+        pendingHighlight = false
+        guard closed, AgentCodeHighlightCache.isLong(lineCount: Self.newlines(in: source) + 1) else {
+            highlighter.setText(source)
+            return
+        }
+        let cache = highlightCache
+        let language = highlighter.language
+        if let cached = cache.snapshot(source, language: language) {
+            highlighter.install(cached)
+            return
+        }
+        pendingHighlight = true
+        highlightTask = Task { [weak self, weak highlighter] in
+            let snapshot = await cache.highlight(source, language: language)
+            guard !Task.isCancelled, let self, let highlighter, self.highlighter === highlighter,
+                  self.code == source, let theme = self.styledTheme else { return }
+            highlighter.install(snapshot)
+            self.pendingHighlight = false
+            self.text.setContent(self.makeContent(theme: theme))
+            // Italic comments may wrap differently.
+            self.invalidateMeasurement()
+            self.superview?.needsLayout = true
+            self.onHeightChanged?()
+        }
+    }
+
+    /// The whole block styled at the current density from the highlighter's tokens.
+    private func makeContent(theme: AgentTheme) -> NSMutableAttributedString {
+        let font = codeFont
+        let paragraph = codeParagraph()
+        let content: NSMutableAttributedString
+        if isTerminal {
+            // Colored terminal output shows its colors, not its escape codes.
+            let output = AgentTerminalOutput(dark: !theme.palette.isLight, baseColor: theme.fg, fontSize: font.pointSize, lineHeight: lineHeight,
+                                             palette: TerminalPalette(scheme: theme.scheme, dark: !theme.palette.isLight))
+            content = NSMutableAttributedString(attributedString: output.render(code))
+            content.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: content.length))
+            terminalText = content.string
+        } else {
+            content = NSMutableAttributedString(string: code, attributes: [
+                .font: font, .foregroundColor: theme.fg, .paragraphStyle: paragraph,
+            ])
+            for token in highlighter?.tokens ?? [] where NSMaxRange(token.range) <= content.length {
+                content.addAttributes(theme.syntaxColors.attributes(token.kind, font: font), range: token.range)
+            }
+            terminalText = nil
+        }
+        Self.applyHangingIndents(content, base: paragraph, font: font)
+        return content
+    }
+
+    private func refreshLineCount() {
+        let utf16 = code.utf16
+        lineCount = utf16.isEmpty ? 0 : newlineCount + 1 - (utf16.last == 10 ? 1 : 0)
+    }
+
+    static func newlines(in text: String) -> Int {
+        text.utf8.reduce(0) { $1 == 10 ? $0 + 1 : $0 }
     }
 
     /// A wrapped line continues under its own indentation, not at column zero, and its
@@ -977,16 +1195,23 @@ final class AgentResponseCode: AgentResponseSection {
     }
 
     override func height(for width: CGFloat) -> CGFloat {
-        let available = max(1, width - 30.8)
-        let font = AgentFont.mono(13)
+        let available = max(1, width - Self.inset(for: width) * 2)
+        if Self.isCompact(width) != compact {
+            compact = Self.isCompact(width)
+            if let theme = styledTheme, !code.isEmpty {
+                densityChangeCount += 1
+                text.setContent(makeContent(theme: theme))
+            }
+        }
+        let font = Self.measureFont
         if longestCodeWidth == nil || longestWidthFont != font {
             longestLineScanCount += 1
-            longestCodeWidth = AgentMarkdownSource(code).lines.reduce(CGFloat.zero) { longest, line in
+            longestCodeWidth = AgentMarkdownSource(terminalText ?? code).lines.reduce(CGFloat.zero) { longest, line in
                 max(longest, (line as NSString).size(withAttributes: [.font: font]).width)
             }
             longestWidthFont = font
         }
-        let longest = longestCodeWidth ?? 0
+        let longest = (longestCodeWidth ?? 0) * codeFont.pointSize / font.pointSize
         documentWidth = wrapped ? available : max(available, ceil(longest) + 2)
         documentHeight = text.height(for: documentWidth)
         if code.hasSuffix("\n"), let manager = text.layoutManager, manager.extraLineFragmentTextContainer != nil {
@@ -995,19 +1220,23 @@ final class AgentResponseCode: AgentResponseSection {
         documentHeight = max(lineHeight, documentHeight)
         let folded = isFoldable && !showsAll
         visibleHeight = folded ? min(documentHeight, lineHeight * CGFloat(Self.foldedLines)) : documentHeight
-        return 57.6 + visibleHeight + (documentWidth > available ? 10 : 0) + (isFoldable ? 26 : 0)
+        return Self.codeTop(compact: compact) + Self.codeBottom + visibleHeight + (documentWidth > available ? 10 : 0) + (isFoldable ? 26 : 0)
     }
 
     override func layoutSection(width: CGFloat) {
         let side: CGFloat = 24
-        copy.frame = NSRect(x: max(0, width - 7 - side), y: 7, width: side, height: side)
-        run.frame = NSRect(x: max(0, copy.frame.minX - 2 - side), y: 7, width: side, height: side)
-        wrap.frame = NSRect(x: max(0, (run.isHidden ? copy.frame.minX : run.frame.minX) - 2 - side), y: 7, width: side, height: side)
-        fileIcon.frame = NSRect(x: 13, y: 12, width: 14, height: 14)
-        let titleX: CGFloat = fileIcon.isHidden ? 13 : 33
-        titleLabel.frame = NSRect(x: titleX, y: 11, width: max(0, wrap.frame.minX - titleX - 8), height: 16)
+        // A compact header sits 2 pt higher; the code starts 4 pt higher.
+        let raise: CGFloat = compact ? 2 : 0
+        copy.frame = NSRect(x: max(0, width - 7 - side), y: 7 - raise, width: side, height: side)
+        run.frame = NSRect(x: max(0, copy.frame.minX - 2 - side), y: 7 - raise, width: side, height: side)
+        wrap.frame = NSRect(x: max(0, (run.isHidden ? copy.frame.minX : run.frame.minX) - 2 - side), y: 7 - raise, width: side, height: side)
+        let inset = Self.inset(for: width)
+        fileIcon.frame = NSRect(x: inset - 2.4, y: 12 - raise, width: 14, height: 14)
+        let titleX: CGFloat = fileIcon.isHidden ? inset - 2.4 : inset + 17.6
+        titleLabel.frame = NSRect(x: titleX, y: 11 - raise, width: max(0, wrap.frame.minX - titleX - 8), height: 16)
         let footer: CGFloat = isFoldable ? 26 : 0
-        scroll.frame = NSRect(x: 15.4, y: 43.8, width: max(1, width - 30.8), height: max(0, bounds.height - 57.6 - footer))
+        let codeTop = Self.codeTop(compact: compact)
+        scroll.frame = NSRect(x: inset, y: codeTop, width: max(1, width - inset * 2), height: max(0, bounds.height - codeTop - Self.codeBottom - footer))
         text.frame = NSRect(x: 0, y: 0, width: documentWidth, height: documentHeight)
         more.frame = NSRect(x: 9, y: scroll.frame.maxY + 1, width: max(0, width - 18), height: 24)
     }
@@ -1041,8 +1270,31 @@ final class AgentResponseCode: AgentResponseSection {
         return NSPasteboard.general.setString(text, forType: .string)
     }
 
+    /// What Copy writes: the code without trailing line breaks (LF, CR, CRLF, U+2028/2029), so a pasted
+    /// command waits in a terminal for Return instead of running.
+    var copiedCode: String {
+        let shown = terminalText ?? code
+        // Scalars, not Characters: "\r\n" is one Character that a hasSuffix("\n") check misses.
+        var scalars = Substring(shown).unicodeScalars
+        let breaks: Set<Unicode.Scalar> = ["\n", "\r", "\u{2028}", "\u{2029}"]
+        while let last = scalars.last, breaks.contains(last) { scalars = scalars.dropLast() }
+        return String(scalars)
+    }
+    /// The text a block of colored terminal output shows, without its escape codes.
+    private var terminalText: String?
+
+    /// An `ansi` fence, or a console or untyped fence holding escape codes, is terminal
+    /// output: it shows its colors rather than raw `ESC[` codes.
+    static func showsTerminalColors(language: String, source: String) -> Bool {
+        let name = language.lowercased()
+        if name == "ansi" { return true }
+        guard source.contains("\u{1B}[") else { return false }
+        return ["", "text", "txt", "plain", "plaintext", "output", "log", "console", "terminal", "shellsession", "sh-session"].contains(name)
+    }
+
     func copyCode() {
-        let copied = services?.copy(code) ?? Self.copyToGeneralPasteboard(code)
+        let copiedCode = copiedCode
+        let copied = services?.copy(copiedCode) ?? Self.copyToGeneralPasteboard(copiedCode)
         copy.image = (copied ? AppIcon.check : .triangleAlert).image(size: 12, scale: AppIcon.inlineScale)
         copy.toolTip = copied ? "Copied" : "Copy failed"
         copy.setAccessibilityLabel(copy.toolTip)
@@ -1053,6 +1305,15 @@ final class AgentResponseCode: AgentResponseSection {
             self?.resetCopyAction()
         }
     }
+
+    /// Where the code starts under the header row, and the room under its last line. The
+    /// first line sits as close under the header as the last line sits above the edge.
+    static let codeTop: CGFloat = 38
+    static func codeTop(compact: Bool) -> CGFloat { compact ? 34 : codeTop }
+    static let codeBottom: CGFloat = 13.8
+
+    /// The code's side inset: a narrow column, such as an inspector, gives its room to code.
+    static func inset(for width: CGFloat) -> CGFloat { width < 420 ? 10 : 15.4 }
 
     static func syntaxLanguage(_ value: String) -> SyntaxLanguage {
         SyntaxLanguage.forFence(value)

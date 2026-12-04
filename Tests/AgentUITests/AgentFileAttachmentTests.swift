@@ -116,7 +116,7 @@ final class AgentFileAttachmentTests: XCTestCase {
         view.wrap.perform()
         let selection = NSRange(location: 2, length: 7)
         view.text.setSelectedRange(selection)
-        let scheme = ColorScheme(background: RGBColor(0x102030), foreground: RGBColor(0xD0E0F0))
+        let scheme = AgentColorScheme(background: RGBColor(0x102030), foreground: RGBColor(0xD0E0F0))
         let theme = AgentTheme(catalog: ThemeCatalog(entries: [ThemeEntry(name: "Preview", scheme: scheme)]), darkTheme: "Preview", systemIsDark: true)
         view.theme = theme
         view.themeDidChange()

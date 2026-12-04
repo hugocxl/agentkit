@@ -7,6 +7,8 @@ final class AgentComposerCoordinator {
     var disabledActions = Set<String>()
     var providerCommands: [String] = []
     var providerDescriptors: [AgentCommandDescriptor] = []
+    /// The host's own commands to hide, from `AgentHostServices.unavailableSlashCommands`.
+    var hostUnavailableCommands = Set<String>()
     var onSubmit: (() -> Void)?
     var onCommand: ((AgentSlashCommand) -> Void)?
     private var completeOnly = false
@@ -52,11 +54,6 @@ final class AgentComposerCoordinator {
         ]
         return available.filter { !disabledActions.contains($0.id) }
     }
-
-    /// Claude lists these in headless mode, but they are internal, unavailable outside its
-    /// terminal UI, or replaced by a Tab action: its `/clear` would reset the provider's
-    /// context underneath a transcript that still shows the old conversation.
-    static let hiddenProviderCommands = AgentSlashCommand.unavailableNames.union(["clear"])
 
     static func commandName(in text: String) -> String? { AgentSlashCommand(text: text)?.name }
 
@@ -108,9 +105,10 @@ final class AgentComposerCoordinator {
 
     private var visibleProviderCommands: [String] {
         providerCommands.filter { name in
-            !AgentSlashCommand.unavailable(name) && name != "clear"
+            !AgentSlashCommand.unavailable(name, also: hostUnavailableCommands) && name != "clear"
                 && !actions.contains { $0.title == "/" + name }
-                && !providerDescriptors.contains { $0.names.contains(name) && (AgentSlashCommand.unavailable($0.name) || AgentSlashCommand.localNames.contains($0.name)) }
+                && !providerDescriptors.contains { $0.names.contains(name)
+                    && (AgentSlashCommand.unavailable($0.name, also: hostUnavailableCommands) || AgentSlashCommand.localNames.contains($0.name)) }
         }
     }
 
@@ -261,7 +259,7 @@ final class AgentComposerCoordinator {
             // What the provider and skills can do comes first; Tab's own navigation follows.
             let localNames = Set(fileSkills.map { $0.name.lowercased() })
             let providerSkills = browsingSkills ? providerDescriptors.filter {
-                $0.isSkill == true && !localNames.contains($0.name.lowercased()) && !AgentSlashCommand.unavailable($0.name)
+                $0.isSkill == true && !localNames.contains($0.name.lowercased()) && !AgentSlashCommand.unavailable($0.name, also: self.hostUnavailableCommands)
             }.map {
                 AgentComposerSuggestion(id: "native-skill:" + $0.name, title: "/skill:" + $0.name,
                     subtitle: $0.description, icon: .sparkles, kind: .skill)

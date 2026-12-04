@@ -44,7 +44,7 @@ final class AgentToolPresentationTests: XCTestCase {
     func testJSONInspectorSyntaxUsesExistingCustomThemeColors() throws {
         let source = #"{"key":"value\n\u00e9","number":-1.5e2,"yes":true,"no":false,"nil":null,"array":[1,2]}"#
         for dark in [false, true] {
-            let scheme = ColorScheme(background: RGBColor(dark ? 0x102030 : 0xF0E0D0), foreground: RGBColor(dark ? 0xE0D0C0 : 0x203040), palette: [1: RGBColor(0xA01122), 2: RGBColor(0x22A033), 3: RGBColor(0xA08822), 5: RGBColor(0xAA22CC), 6: RGBColor(0x22AABB)])
+            let scheme = AgentColorScheme(background: RGBColor(dark ? 0x102030 : 0xF0E0D0), foreground: RGBColor(dark ? 0xE0D0C0 : 0x203040), palette: [1: RGBColor(0xA01122), 2: RGBColor(0x22A033), 3: RGBColor(0xA08822), 5: RGBColor(0xAA22CC), 6: RGBColor(0x22AABB)])
             let theme = AgentTheme(catalog: ThemeCatalog(entries: [ThemeEntry(name: "Custom", scheme: scheme)]), darkTheme: "Custom", lightTheme: "Custom", systemIsDark: dark)
             let text = AgentJSONSyntax.highlight(source, theme: theme)
             XCTAssertEqual(text.string, source)

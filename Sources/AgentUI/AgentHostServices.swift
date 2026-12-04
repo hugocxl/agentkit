@@ -3,22 +3,43 @@ import AgentCore
 
 /// Integrations supplied by the application embedding a conversation.
 /// Closures run on the main actor; file reads should perform their work asynchronously.
+///
+/// ```swift
+/// var host = AgentHostServices(directory: { project.folder.path }, isLocal: { true })
+/// host.openFile = { path, line, _ in try editor.open(path, line: line) }
+/// AgentConversationView(connection: connection).agentHostServices(host)
+/// ```
 @MainActor
 public struct AgentHostServices {
+    /// The folder the agent works in, for resolving relative paths; nil when there is none.
     public var directory: () -> String?
+    /// Whether `directory` is on this Mac, so files can open in local apps.
     public var isLocal: () -> Bool
+    /// Reads and writes project files for the conversation, such as to open one from a tool call or save a code block; nil when the host offers no file access.
     public var readFile: ((FilesRequest) async throws -> FilesReply)?
+    /// Whether `readFile` can make missing folders when it writes.
     public var supportsFileWriteParents: () -> Bool = { false }
+    /// Whether `readFile` answers `readRange`, so large media streams in chunks.
     public var supportsRangedReads: () -> Bool = { true }
+    /// Opens a file, relative to `directory`, at a line and column when known, in the host's editor; nil opens a local file in its default app.
     public var openFile: ((String, Int?, Int?) throws -> Void)?
+    /// Opens a web link in the host's browser; nil opens it in the default browser.
     public var openBrowser: ((URL) throws -> Void)?
+    /// Runs a shell command the person chose to run from the conversation, such as in the host's terminal; nil leaves the action out.
     public var runCommand: ((String) -> Void)?
+    /// Shows another conversation, optionally of another project and scrolled to a quotation, as a citation link asks.
     public var openConversation: ((SessionId, ProjectId?, AgentAssistantCitation?) async throws -> Void)?
+    /// Loads a pull request's details for the card shown in place of its link.
     public var pullRequestPreview: ((URL) async throws -> GitPullRequestPreview)?
+    /// The project's Git remote, so links to pull requests on its host show as preview cards.
     public var repositoryOrigin: (() async throws -> String?)?
+    /// Where the agent works, as the empty conversation names it: "Ask a question or make something new in …".
     public var workspaceDescription: (() -> String?)?
+    /// Other conversations the person can mention with `@`.
     public var loadThreads: (() async throws -> [AgentMentionThread])?
+    /// The project's files, relative to its folder, for `@` mentions.
     public var loadFiles: (() async throws -> [String])?
+    /// Whether images named by a web address load; read each time one is shown.
     public var remoteImages: () -> RemoteImagePolicy = { AgentSettings().remoteImages }
     /// Shows a short notice, such as an image copy's progress or failure, where the
     /// host shows its own; without it AgentKit uses the notice stack in the window.
@@ -33,6 +54,14 @@ public struct AgentHostServices {
     /// `/resume` and `showHistory()` do. Load the history, show its entries, and pass the
     /// chosen one to the closure, which continues it as AgentKit's picker would.
     public var presentHistory: ((AgentConversationHistory, @escaping (AgentConversationHistory.Entry) -> Void) -> Void)?
+    /// Slash commands, without the slash, that the conversation hides and refuses on top of
+    /// the providers' own terminal-only ones, such as a plugin's that sets up the terminal's
+    /// status line. Empty by default: AgentKit can't tell a plugin's from its name.
+    ///
+    /// ```swift
+    /// host.unavailableSlashCommands = ["claude-hud:setup", "claude-hud:configure"]
+    /// ```
+    public var unavailableSlashCommands: Set<String> = []
 
     /// Creates host services. Omitted integrations report that the action is unavailable.
     public init(directory: @escaping () -> String? = { nil }, isLocal: @escaping () -> Bool = { false }) {

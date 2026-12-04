@@ -71,7 +71,7 @@ enum AgentFont {
 final class AgentMarkdownRenderCache {
     struct Context: Equatable {
         var palette: ChromePalette
-        var scheme: ColorScheme
+        var scheme: AgentColorScheme
         var fileLinks: Bool
         var references: [String: String]
         var compact: Bool

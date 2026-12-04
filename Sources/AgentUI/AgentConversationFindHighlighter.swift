@@ -51,7 +51,7 @@ final class AgentConversationFindHighlighter {
 
     /// Theme colors: other matches get a quiet selection tint, the current one the accent.
     func setTheme(_ theme: AgentTheme) {
-        matchColor = theme.fg.withAlphaComponent(0.16)
+        matchColor = theme.fg(alpha: 0.16)
         currentColor = theme.accent.withAlphaComponent(0.45)
         colorEpoch += 1
     }

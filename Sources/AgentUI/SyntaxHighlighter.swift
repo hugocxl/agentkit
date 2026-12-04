@@ -113,6 +113,34 @@ public final class SyntaxHighlighter {
 
     public var lineCount: Int { lineStarts.count }
 
+    /// A highlighted text's lines, states and tokens: values that can be made on another
+    /// thread, kept in a cache, and installed into a highlighter later.
+    struct Snapshot: Sendable {
+        fileprivate var lineStarts: [Int]
+        fileprivate var lineStates: [LineState]
+        fileprivate var lineTokens: [[TokenRange]]
+        fileprivate var length: Int
+    }
+
+    /// Highlights `text` without a highlighter on the main thread.
+    nonisolated static func snapshot(of text: String, language: SyntaxLanguage) -> Snapshot {
+        let highlighter = SyntaxHighlighter(language: language)
+        highlighter.setText(text)
+        return highlighter.snapshot
+    }
+
+    var snapshot: Snapshot {
+        Snapshot(lineStarts: lineStarts, lineStates: lineStates, lineTokens: lineTokens, length: length)
+    }
+
+    /// Takes the highlighting of a text from `snapshot`, made for this highlighter's language.
+    func install(_ snapshot: Snapshot) {
+        lineStarts = snapshot.lineStarts
+        lineStates = snapshot.lineStates
+        lineTokens = snapshot.lineTokens
+        length = snapshot.length
+    }
+
     private func lineRange(_ line: Int, _ total: Int) -> Range<Int> {
         Self.range(line, lineStarts, total)
     }
@@ -150,7 +178,7 @@ public struct SyntaxColors: Sendable {
     private var commentAlpha: Double
     public var foreground: AgentCore.RGBColor
 
-    public init(scheme: ColorScheme, palette: ChromePalette) {
+    public init(scheme: AgentColorScheme, palette: ChromePalette) {
         func color(_ index: Int, _ fallback: UInt32) -> AgentCore.RGBColor { scheme.paletteColor(index) ?? AgentCore.RGBColor(fallback) }
         let fg = scheme.foreground ?? AgentCore.RGBColor(0xCED0C6)
         foreground = fg

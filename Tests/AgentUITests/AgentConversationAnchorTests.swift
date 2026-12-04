@@ -18,10 +18,10 @@ final class AgentConversationAnchorTests: XCTestCase {
         let resolved = try XCTUnwrap(document.anchor(revealing: .item("tool"), offset: 5))
         XCTAssertEqual(resolved.rowID, "activity:tool")
         XCTAssertEqual(resolved.localOffset, 5)
-        XCTAssertTrue(document.rowStates["work:prompt"]?.expanded == true)
+        XCTAssertTrue(document.rowStates["work:tool"]?.expanded == true)
         XCTAssertNotNil(document.frameForEntry("activity:tool"))
         XCTAssertEqual(document.anchor(revealing: .item("answer"))?.rowID, "answer")
-        XCTAssertEqual(document.anchor(revealing: .turn("prompt"))?.rowID, "work:prompt")
+        XCTAssertEqual(document.anchor(revealing: .turn("prompt"))?.rowID, "work:tool", "A turn is found at its first line of work")
         XCTAssertNil(document.anchor(revealing: .item("no-longer-retained")))
         XCTAssertNil(document.anchor(revealing: .turn("no-longer-retained")))
     }

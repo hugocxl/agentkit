@@ -154,6 +154,35 @@ final class AgentStyleTests: XCTestCase {
         withExtendedLifetime(observer) {}
     }
 
+    /// A theme changed from inside a main-queue job reaches views while that job runs the
+    /// run loop, as XCTest does running a test after an async one, or a modal session does:
+    /// the main queue isn't drained again inside its own job, so delivering through it
+    /// failed `testStyleChangeNotifiesThemedViews` in full batches.
+    func testThemeChangesReachViewsFromInsideAMainQueueJob() {
+        _ = NSApplication.shared
+        let finished = expectation(description: "finished")
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                let theme = AgentTheme(systemIsDark: true)
+                let view = ThemedView()
+                view.theme = theme
+                let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100), styleMask: [.borderless],
+                                      backing: .buffered, defer: true)
+                window.isReleasedWhenClosed = false
+                window.contentView = view
+                var changes = 0
+                view.onColorsChange = { changes += 1 }
+                theme.setStyle(AgentStyle(colors: .init(ChromePaletteOverrides(accent: ChromeColor(hex: 0x00_FF_00)))))
+                let deadline = Date().addingTimeInterval(2)
+                while changes == 0, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+                XCTAssertEqual(changes, 1, "The accent override reached the view")
+                window.close()
+                finished.fulfill()
+            }
+        }
+        wait(for: [finished], timeout: 5)
+    }
+
     func testStyleChangeNotifiesThemedViews() {
         _ = NSApplication.shared
         let theme = AgentTheme(systemIsDark: true)
@@ -164,15 +193,24 @@ final class AgentStyleTests: XCTestCase {
         window.contentView = view
         defer { window.close() }
         var changes = 0
-        view.onColorsChange = { changes += 1 }
+        let recolored = expectation(description: "recolored")
+        view.onColorsChange = {
+            changes += 1
+            if changes == 1 { recolored.fulfill() }
+        }
         let notified = expectation(forNotification: .agentTextScaleDidChange, object: nil)
         let revision = AgentTextScale.revision
         theme.setStyle(AgentStyle(colors: .init(ChromePaletteOverrides(accent: ChromeColor(hex: 0x00_FF_00)))))
         var style = theme.style
         style.spacing.message = 40
         theme.setStyle(style)
-        wait(for: [notified], timeout: 1)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        // Views hear of a change on the main run loop, after the theme stored it: wait for
+        // the delivery, then for everything queued with it, so a second, wrong delivery
+        // would be counted too.
+        wait(for: [notified, recolored], timeout: 5)
+        let drained = expectation(description: "run loop drained")
+        RunLoop.main.perform { drained.fulfill() }
+        wait(for: [drained], timeout: 5)
         XCTAssertGreaterThan(AgentTextScale.revision, revision)
         XCTAssertEqual(changes, 1, "The accent override reached the view once")
         XCTAssertEqual(AgentTranscriptLayout().spacing, 40)

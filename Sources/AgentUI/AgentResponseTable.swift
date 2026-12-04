@@ -82,8 +82,19 @@ final class AgentResponseTable: AgentResponseSection {
                 gridHeight = min(gridHeight, manager.extraLineFragmentRect.minY)
             }
         }
-        return gridHeight + 26 + (gridWidth > width ? 10 : 0)
+        // The copy action sits in a short row under the last rule. An overflowing table's
+        // scroller and position cue get their own band above that row, so the overlay
+        // scroller never covers the button.
+        return gridHeight + Self.footer + (gridWidth > width + 0.5 ? Self.scrollerBand : 0)
     }
+
+    /// The height under the grid holding the copy action.
+    static let footer: CGFloat = 22
+    /// Extra height under an overflowing grid for its scroller and position cue.
+    static let scrollerBand: CGFloat = 10
+    /// An overflowing table gives each column at least this much, or its natural width when
+    /// smaller: once the table scrolls anyway, prose cells needn't wrap one word per line.
+    static let comfortableColumn: CGFloat = 140
 
     private func measureColumns() -> (minimum: [CGFloat], preferred: [CGFloat]) {
         if let columnMetrics { return columnMetrics }
@@ -107,15 +118,20 @@ final class AgentResponseTable: AgentResponseSection {
                 return sizes
             }.max() ?? 0
             let prefixWidth = contents.map { AgentExternalLinkLayout.minimumPrefixWidth($0) }.max() ?? 0
-            minimum.append(min(384, max(1, longestWord, prefixWidth) + padding))
-            preferred.append(min(384, max(1, natural) + padding))
+            // TextKit lays out cells on whole points: a word measured at its fractional width
+            // would break before its last letter (`gamm` / `a`).
+            minimum.append(min(384, ceil(max(1, longestWord, prefixWidth)) + 1 + padding))
+            preferred.append(min(384, ceil(max(1, natural)) + 1 + padding))
         }
         columnMetrics = (minimum, preferred)
         return (minimum, preferred)
     }
 
     private func rebuildTable(width: CGFloat) {
-        let (minimum, preferred) = measureColumns()
+        var (minimum, preferred) = measureColumns()
+        if minimum.reduce(0, +) > width {
+            minimum = zip(minimum, preferred).map { max($0, min($1, Self.comfortableColumn)) }
+        }
         let minTotal = minimum.reduce(0, +)
         let preferredTotal = preferred.reduce(0, +)
         gridWidth = max(width, minTotal)
@@ -140,7 +156,11 @@ final class AgentResponseTable: AgentResponseSection {
             let column = index % headers.count
             let block = NSTextTableBlock(table: table, startingRow: row, rowSpan: 1, startingColumn: column, columnSpan: 1)
             block.verticalAlignment = .top
-            block.setValue(widths[column], type: .absoluteValueType, for: .width)
+            // A block's width is its content's: TextKit adds the padding outside it, and a
+            // grid wider than the table is squeezed back in proportionally, breaking words
+            // in the columns sized to fit their longest one.
+            let padding: CGFloat = (column == 0 ? 0 : 12) + (column == headers.count - 1 ? 0 : 12)
+            block.setValue(max(1, widths[column] - padding), type: .absoluteValueType, for: .width)
             block.setWidth(column == 0 ? 0 : 12, type: .absoluteValueType, for: .padding, edge: .minX)
             block.setWidth(column == headers.count - 1 ? 0 : 12, type: .absoluteValueType, for: .padding, edge: .maxX)
             let paragraph = NSMutableParagraphStyle()
@@ -159,10 +179,16 @@ final class AgentResponseTable: AgentResponseSection {
     }
 
     override func layoutSection(width: CGFloat) {
-        scroll.frame = NSRect(x: 0, y: 0, width: width, height: max(0, bounds.height - 26))
+        // An overflowing grid's scroller and position cue use the band above the copy row.
+        scroll.frame = NSRect(x: 0, y: 0, width: width, height: max(0, min(bounds.height, gridHeight + (gridWidth > width + 0.5 ? Self.scrollerBand : 0))))
+        scroll.indicatorTrailingInset = 0
+        scroll.indicatorColor = AgentMarkdownPalette(theme: tableTheme).muted.withAlphaComponent(0.35)
         text.frame = NSRect(x: 0, y: 0, width: gridWidth, height: gridHeight)
         scroll.updateOverflowFade()
-        copy.frame = NSRect(x: max(0, width - 20), y: max(0, bounds.height - 24), width: 24, height: 24)
+        // Below an overflowing grid the button gives up the two points it would share with the scroller band.
+        let copyHeight = min(24, Self.footer)
+        copy.frame = NSRect(x: max(0, width - 20), y: max(0, bounds.height - (gridWidth > width + 0.5 ? copyHeight : 24)),
+                            width: 24, height: gridWidth > width + 0.5 ? copyHeight : 24)
     }
 
     enum CopyFormat { case markdown, csv }

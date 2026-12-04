@@ -2,7 +2,8 @@ import AgentCore
 import AppKit
 
 /// One display-mode equation. It is as tall as the equation, centers it when
-/// there is room, and scrolls horizontally when it is wider than its bounds.
+/// there is room, and scrolls horizontally when it is wider than its bounds, fading
+/// at the clipped edge over a slim position cue. Vertical scrolling passes through.
 final class AgentMathView: NSView {
     private struct Content: Equatable {
         var latex: String
@@ -11,7 +12,7 @@ final class AgentMathView: NSView {
         var errorColor: NSColor
     }
 
-    private let scrollView = AgentMathScrollView()
+    private let scrollView = AgentTableScrollView()
     private let canvas = AgentMathCanvasView()
     private var content: Content?
 
@@ -71,10 +72,14 @@ final class AgentMathView: NSView {
         return size
     }
 
+    /// Room under an equation wider than its bounds for the cue that it scrolls.
+    static let overflowCue: CGFloat = 8
+
     override func layout() {
         super.layout()
         scrollView.frame = bounds
         let size = canvas.result?.size ?? .zero
+        canvas.bottomInset = size.width > bounds.width + 0.5 ? Self.overflowCue : 0
         let width = max(size.width, scrollView.contentSize.width)
         let frame = NSRect(x: 0, y: 0, width: width, height: max(size.height, bounds.height))
         if canvas.frame != frame { canvas.frame = frame }
@@ -91,28 +96,18 @@ final class AgentMathView: NSView {
     }
 }
 
-/// Lets vertical scrolling pass through to the conversation; keeps horizontal scrolling.
-private final class AgentMathScrollView: NSScrollView {
-    override func scrollWheel(with event: NSEvent) {
-        let fits = (documentView?.frame.width ?? 0) <= contentSize.width + 0.5
-        if fits || abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX) {
-            nextResponder?.scrollWheel(with: event)
-            return
-        }
-        super.scrollWheel(with: event)
-    }
-}
-
 private final class AgentMathCanvasView: NSView {
     var result: AgentMathTypesetter.Result?
     var copyLatex: (() -> Void)?
+    /// Space kept free at the bottom, where an overflowing equation shows its scroll cue.
+    var bottomInset: CGFloat = 0 { didSet { if oldValue != bottomInset { needsDisplay = true } } }
 
     override var isFlipped: Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let result, let context = NSGraphicsContext.current?.cgContext else { return }
         let x = max(0, ((bounds.width - result.size.width) / 2).rounded())
-        let y = max(0, ((bounds.height - result.size.height) / 2).rounded())
+        let y = max(0, ((bounds.height - bottomInset - result.size.height) / 2).rounded())
         context.saveGState()
         context.translateBy(x: x, y: y)
         result.draw(context)

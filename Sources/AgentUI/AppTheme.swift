@@ -10,7 +10,7 @@ extension ChromeColor {
 }
 
 extension AgentTheme {
-    /// Hues for the app's colorful Tab Icons.
+    /// Hues a host can give its own icons, such as a conversation's, matched to the theme.
     public enum IconHue: String, CaseIterable, Sendable {
         case gray, red, vermilion, orange, yellow, green, mint, teal, cyan, blue, indigo, purple, pink, brown
     }
@@ -72,7 +72,7 @@ public final class AgentTheme: ObservableObject {
 
     @Published public private(set) var palette: ChromePalette
     /// The terminal colors of the chosen theme.
-    @Published public private(set) var scheme: ColorScheme
+    @Published public private(set) var scheme: AgentColorScheme
     /// Whether the system appearance is dark, choosing the dark theme.
     @Published public private(set) var systemIsDark: Bool
     @Published public private(set) var accessibility: AccessibilityOptions
@@ -127,7 +127,7 @@ public final class AgentTheme: ObservableObject {
 
     /// The terminal and diff colors of the system's `dark` or light appearance, over
     /// `base`'s 256-color palette.
-    public static func systemScheme(dark: Bool, over base: ColorScheme) -> ColorScheme {
+    public static func systemScheme(dark: Bool, over base: AgentColorScheme) -> AgentColorScheme {
         var scheme = base
         guard let appearance = NSAppearance(named: dark ? .darkAqua : .aqua) else { return scheme }
         appearance.performAsCurrentDrawingAppearance {
@@ -195,14 +195,14 @@ public final class AgentTheme: ObservableObject {
         self.accessibility = AccessibilityOptions.current()
     }
 
-    /// The colors for `dark` or light appearance; Tab's own theme stands in
+    /// The colors for `dark` or light appearance; AgentKit's own theme stands in
     /// for a name the catalog does not have.
     public nonisolated static func resolve(
         catalog: ThemeCatalog,
         darkTheme: String,
         lightTheme: String,
         dark: Bool
-    ) -> (ColorScheme, ChromePalette) {
+    ) -> (AgentColorScheme, ChromePalette) {
         catalog.resolve(darkTheme: darkTheme, lightTheme: lightTheme, dark: dark)
     }
 
@@ -210,7 +210,11 @@ public final class AgentTheme: ObservableObject {
     public func followSystem() {
         if appearanceObservation == nil, let app = NSApp {
             appearanceObservation = app.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
-                Task { @MainActor in self?.setSystemDark(Self.currentSystemIsDark()) }
+                Task { @MainActor in
+                    // A theme shown by a SwiftUI conversation takes its window's appearance instead.
+                    guard let self, !self.followsHostAppearance else { return }
+                    self.setSystemDark(Self.currentSystemIsDark())
+                }
             }
         }
         if accessibilityObserver == nil {
@@ -222,8 +226,42 @@ public final class AgentTheme: ObservableObject {
                 Task { @MainActor in self?.refreshAccessibility() }
             }
         }
-        setSystemDark(Self.currentSystemIsDark())
+        if !followsHostAppearance { setSystemDark(Self.currentSystemIsDark()) }
         refreshAccessibility()
+    }
+
+    /// Whether the view showing the theme sets its light or dark appearance, as a SwiftUI
+    /// conversation does from its window and `.preferredColorScheme`, rather than the app's.
+    /// The conversation then leaves its appearance to the host instead of forcing the theme's.
+    private(set) var followsHostAppearance = false
+
+    /// Takes the light or dark appearance of the view the theme is shown in.
+    func followHostAppearance(dark: Bool) {
+        followsHostAppearance = true
+        setSystemDark(dark)
+    }
+
+    /// A theme drawn as the native app around it is, following the appearance of the view
+    /// it is shown in: the default of a SwiftUI conversation. Opaque system colors rather than
+    /// glass, which would show the windows behind through an inspector; the conversation
+    /// leaves its background to the host's column instead.
+    static func hostSystem(dark: Bool) -> AgentTheme {
+        hostSystem(.system, dark: dark)
+    }
+
+    /// The same in `look`: glass panes over the host's background when it asks, and its
+    /// pinned light or dark appearance, which the conversation then sets on itself.
+    static func hostSystem(_ look: AgentSystemTheme, dark: Bool) -> AgentTheme {
+        let pinned = look.colorScheme.map { $0 == .dark }
+        let theme = AgentTheme(systemIsDark: pinned ?? dark)
+        theme.followsHostAppearance = pinned == nil
+        theme.useSystemAppearance(glass: look.glass)
+        if let pinned {
+            var interface = theme.interface
+            interface.colorScheme = pinned ? .dark : .light
+            theme.setInterface(interface)
+        }
+        return theme
     }
 
     /// Reads the bundled and custom themes off the main thread, then applies
@@ -236,7 +274,7 @@ public final class AgentTheme: ObservableObject {
     }
 
     /// Applies colors already resolved by the host, including custom themes.
-    public func setResolvedScheme(_ scheme: ColorScheme, interface: Appearance) {
+    public func setResolvedScheme(_ scheme: AgentColorScheme, interface: Appearance) {
         if self.interface != interface { self.interface = interface }
         if self.scheme != scheme { self.scheme = scheme }
         let palette = style.colors.apply(to: ChromePalette(scheme: scheme), dark: interfaceIsDark)
@@ -288,10 +326,18 @@ public final class AgentTheme: ObservableObject {
 
     public var bg: NSColor { palette.bg.nsColor.withAlphaComponent(glassEnabled ? 0.12 : 1) }
     public var fg: NSColor { palette.fg.nsColor }
-    public var fgMuted: NSColor { palette.fgMuted.nsColor }
-    public var fgDim: NSColor { palette.fgDim.nsColor }
+    /// Secondary text. Stronger with Increase Contrast.
+    public var fgMuted: NSColor {
+        increasesContrast ? palette.fg.blended(over: palette.fgMuted, amount: 0.5).nsColor : palette.fgMuted.nsColor
+    }
+    /// Tertiary text, such as timestamps and placeholders. Secondary text's strength with Increase Contrast.
+    public var fgDim: NSColor { increasesContrast ? palette.fgMuted.nsColor : palette.fgDim.nsColor }
+    /// Whether the person asked for Increase Contrast, which strengthens dimmed text, borders and fills.
+    var increasesContrast: Bool { accessibility.increaseContrast }
     public var surface: NSColor { palette.surface.nsColor.withAlphaComponent(glassEnabled ? 0.28 : palette.surface.alpha) }
-    public var border: NSColor { palette.border.nsColor }
+    public var border: NSColor {
+        increasesContrast ? palette.fg.blended(over: palette.border, amount: 0.35).nsColor : palette.border.nsColor
+    }
     public var hover: NSColor { palette.hover.nsColor }
     public var accent: NSColor { palette.accent.nsColor }
     public var accentSoft: NSColor { palette.accentSoft.nsColor }
@@ -307,7 +353,8 @@ public final class AgentTheme: ObservableObject {
     public var diffHunk: NSColor { palette.diffHunk.nsColor }
 
     /// The foreground at `alpha`.
-    public func fg(alpha: CGFloat) -> NSColor { palette.fg.withAlpha(alpha).nsColor }
+    /// Hairlines and fills drawn this way double in strength with Increase Contrast.
+    public func fg(alpha: CGFloat) -> NSColor { palette.fg.withAlpha(increasesContrast ? min(alpha * 2, 1) : alpha).nsColor }
 
     /// Pane cards: lighter than the window in dark themes, and the theme's own
     /// background in light ones, where the window darkens instead.

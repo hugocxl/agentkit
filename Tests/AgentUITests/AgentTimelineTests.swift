@@ -5,6 +5,12 @@ import XCTest
 
 @MainActor
 final class AgentTimelineTests: XCTestCase {
+    private func read(_ id: String, status: AgentToolActivity.Status = .completed) -> AgentChatItem {
+        AgentChatItem(id: id, kind: .tool, text: "Read", detail: "Contents", isComplete: status != .running,
+                      tool: .init(name: "Read", category: .read, input: "{\"file_path\":\"/w/\(id).swift\"}", output: "Contents",
+                                  status: status, filePaths: ["/w/\(id).swift"]))
+    }
+
     func testAllRevealedRowsShareAssistantWidthWhenResizing() throws {
         let document = AgentTranscriptDocument(frame: .zero)
         let items = [AgentChatItem(id: "user", kind: .user, text: "Inspect"),
@@ -15,8 +21,8 @@ final class AgentTimelineTests: XCTestCase {
         let turn = AgentChatTurn(userItemID: "user", startedAt: .distantPast, completedAt: Date(), status: .idle)
         document.update(items, omittedCount: 0, turns: [turn])
         var states = document.rowStates
-        states["work:user"] = AgentTimelineRowState(expanded: true)
-        states["activity:tool"] = AgentTimelineRowState(expanded: true)
+        states["work:tool"] = AgentTimelineRowState(expanded: true)
+        states["activity:tool"] = AgentTimelineRowState(toolExpandedIDs: ["tool"])
         document.rowStates = states
         document.update(items, omittedCount: 0, turns: [turn])
         for viewport in [CGFloat(900), 360, 700] {
@@ -24,158 +30,113 @@ final class AgentTimelineTests: XCTestCase {
             document.updateViewport(NSRect(x: 0, y: 0, width: viewport, height: 10_000), followingEnd: false)
             let user = try XCTUnwrap(document.frameForEntry("user"))
             let expected = AgentMessageRow.responseWidth(user.width)
-            for id in ["progress", "activity:tool", "approval", "answer", "work:user"] {
+            for id in ["progress", "approval", "answer", "work:tool"] {
                 let frame = try XCTUnwrap(document.frameForEntry(id), id)
-                XCTAssertEqual(frame.width, expected, id)
+                // A pending request spans the lane, as the composer does; the rest share the answer's width.
+                XCTAssertEqual(frame.width, id == "approval" ? user.width : expected, id)
                 XCTAssertEqual(frame.minX, user.minX, id)
             }
+            // An open line's steps sit in under it.
+            let step = try XCTUnwrap(document.frameForEntry("activity:tool"))
+            XCTAssertEqual(step.minX, user.minX + AgentWorkLineRow.stepIndent)
+            XCTAssertEqual(step.width, expected - AgentWorkLineRow.stepIndent)
         }
     }
 
-    func testExpandedHistoryUsesMainTimelineAndRetainsStateAcrossFolding() throws {
+    func testOpenWorkUsesMainTimelineAndRetainsStateAcrossClosing() throws {
         let document = AgentTranscriptDocument(frame: .zero)
         var items = [AgentChatItem(id: "user", kind: .user, text: "Review the project")]
-        for index in 0..<200 {
-            items.append(AgentChatItem(id: "progress-\(index)", kind: .assistant, text: "Reviewing section \(index)"))
-            items.append(AgentChatItem(id: "tool-\(index)", kind: .tool, text: "Read file \(index)", detail: "Contents"))
-        }
+        for index in 0..<400 { items.append(read("tool-\(index)")) }
         items.append(AgentChatItem(id: "answer", kind: .assistant, text: "Review complete."))
         let turn = AgentChatTurn(userItemID: "user", startedAt: .distantPast, completedAt: Date(), status: .idle)
         document.update(items, omittedCount: 0, turns: [turn])
         document.reflow(viewportWidth: 700)
-        let foldedHeight = document.frame.height
-        let fold = try XCTUnwrap(document.subviews.compactMap { $0 as? AgentCompletedWorkRow }.first)
-        XCTAssertFalse(fold.subviews.contains { $0 is NSScrollView })
-        let button = try XCTUnwrap(fold.subviews.compactMap { $0 as? PillButton }.first)
-        button.perform()
-        XCTAssertEqual(document.entryCount, 403)
-        XCTAssertGreaterThan(document.frame.height, foldedHeight + 4_000)
-        XCTAssertNotNil(document.frameForEntry("progress-199"))
-        XCTAssertLessThan(document.mountedRowCount, 60)
-        var states = document.rowStates
-        states["progress-199"] = AgentTimelineRowState(expanded: true)
-        document.rowStates = states
-        button.perform()
         XCTAssertEqual(document.entryCount, 3)
-        XCTAssertNil(document.frameForEntry("progress-199"))
-        XCTAssertEqual(document.rowStates["progress-199"]?.expanded, true)
-        button.perform()
+        let closedHeight = document.frame.height
+        let line = try XCTUnwrap(document.subviews.compactMap { $0 as? AgentWorkLineRow }.first)
+        XCTAssertTrue(line.accessibilityPerformPress())
+        XCTAssertEqual(document.entryCount, 403)
+        XCTAssertGreaterThan(document.frame.height, closedHeight + 4_000)
+        XCTAssertNotNil(document.frameForEntry("activity:tool-399"))
+        XCTAssertLessThan(document.mountedRowCount, 60, "The steps are virtualized like any rows")
+        var states = document.rowStates
+        states["activity:tool-399"] = AgentTimelineRowState(toolExpandedIDs: ["tool-399"])
+        document.rowStates = states
+        XCTAssertTrue(line.accessibilityPerformPress())
+        XCTAssertEqual(document.entryCount, 3)
+        XCTAssertNil(document.frameForEntry("activity:tool-399"))
+        XCTAssertEqual(document.rowStates["activity:tool-399"]?.toolExpandedIDs, ["tool-399"])
+        XCTAssertTrue(line.accessibilityPerformPress())
         XCTAssertEqual(document.entryCount, 403)
         document.update(items, omittedCount: 0, turns: [turn])
-        XCTAssertEqual(document.entryCount, 403, "A server refresh must preserve the expanded projection")
-        let end = try XCTUnwrap(document.frameForEntry("progress-199"))
-        document.updateViewport(NSRect(x: 0, y: end.minY, width: 700, height: 600), followingEnd: false)
-        XCTAssertLessThan(document.mountedRowCount, 60)
-        XCTAssertTrue(textViews(document).contains { $0.string == "Reviewing section 199" })
+        XCTAssertEqual(document.entryCount, 403, "A server refresh keeps the line open")
     }
 
-    func testGroupedToolProjectionRemeasuresReusedRowsAndKeepsTightSpacing() throws {
+    func testStepsOfAnOpenLineKeepTheirHeightsAndTightSpacing() throws {
         let document = AgentTranscriptDocument(frame: .zero)
-        let items = [AgentChatItem(id: "user", kind: .user, text: "Inspect"),
-                     .init(id: "first", kind: .tool, text: "Read one", detail: "One"),
-                     .init(id: "second", kind: .tool, text: "Read two", detail: "Two"),
-                     .init(id: "answer", kind: .assistant, text: "Done")]
+        let items = [AgentChatItem(id: "user", kind: .user, text: "Inspect"), read("first"), read("second"),
+                     AgentChatItem(id: "answer", kind: .assistant, text: "Done")]
         document.update(items, omittedCount: 0)
         document.reflow(viewportWidth: 700)
-        XCTAssertEqual(try XCTUnwrap(document.frameForEntry("activity:first")).height, 30)
-        let turn = AgentChatTurn(userItemID: "user", startedAt: .distantPast, completedAt: Date(), status: .idle)
-        document.update(items, omittedCount: 0, turns: [turn])
+        XCTAssertEqual(try XCTUnwrap(document.frameForEntry("work:first")).height, AgentWorkLineRow.height)
+        XCTAssertNil(document.frameForEntry("activity:first"))
         var states = document.rowStates
-        states["work:user"] = AgentTimelineRowState(expanded: true)
+        states["work:first"] = AgentTimelineRowState(expanded: true)
         document.rowStates = states
-        document.update(items, omittedCount: 0, turns: [turn])
+        document.update(items, omittedCount: 0)
         document.reflow(viewportWidth: 700)
         let first = try XCTUnwrap(document.frameForEntry("activity:first"))
         let second = try XCTUnwrap(document.frameForEntry("activity:second"))
-        XCTAssertEqual(first.height, 30)
-        XCTAssertEqual(second.height, 30)
-        XCTAssertEqual(second.minY, first.maxY + 4)
-        document.update(items, omittedCount: 0)
-        document.reflow(viewportWidth: 700)
-        XCTAssertEqual(try XCTUnwrap(document.frameForEntry("activity:first")).height, 30)
+        XCTAssertEqual(first.height, 26, "Steps are compact rows")
+        XCTAssertEqual(second.height, 26)
+        XCTAssertEqual(second.minY, first.maxY + 2)
     }
 
-    func testCompletedWorkDisclosureSnapshots() throws {
-        guard let output = ProcessInfo.processInfo.environment["TAB_SNAPSHOT_DIR"] else {
-            throw XCTSkip("set TAB_SNAPSHOT_DIR to render work disclosure")
-        }
-        _ = NSApplication.shared
-        try FileManager.default.createDirectory(atPath: output, withIntermediateDirectories: true)
-        let root = ThemedView(frame: NSRect(x: 0, y: 0, width: 500, height: 70))
-        let row = AgentCompletedWorkRow(frame: NSRect(x: 16, y: 16, width: 468, height: 37))
-        row.turn = AgentChatTurn(userItemID: "user", startedAt: Date(timeIntervalSince1970: 0),
-                                completedAt: Date(timeIntervalSince1970: 123), status: .idle)
-        root.addSubview(row)
-        let window = NSWindow(contentRect: root.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.contentView = root
-        defer { window.close() }
-        for dark in [false, true] {
-            let theme = AgentTheme(catalog: ThemeCatalog.load(customDirectory: nil), systemIsDark: dark)
-            window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-            root.layer?.backgroundColor = theme.bg.cgColor
-            row.theme = theme
-            row.update([])
-            row.layoutRow(width: 468)
-            let button = try XCTUnwrap(row.subviews.compactMap { $0 as? PillButton }.first)
-            XCTAssertLessThan(button.frame.width, 180, "The disclosure must not capture the whole conversation lane")
-            XCTAssertFalse(button.title.contains("›"))
-            root.displayIfNeeded()
-            let rep = try XCTUnwrap(root.bitmapImageRepForCachingDisplay(in: root.bounds))
-            root.cacheDisplay(in: root.bounds, to: rep)
-            try XCTUnwrap(rep.representation(using: .png, properties: [:])).write(
-                to: URL(fileURLWithPath: output).appendingPathComponent("work-disclosure-\(dark ? "dark" : "light").png"))
-        }
-    }
-
-    func testCompletedWorkFoldsCommentaryAndToolsButKeepsAnswerVisible() throws {
+    func testProseStaysVisibleBetweenLinesOfWorkAndTheAnswerSaysHowLongTheTurnTook() throws {
         let document = AgentTranscriptDocument(frame: .zero)
         let items = [
             AgentChatItem(id: "user", kind: .user, text: "Find the bug"),
             AgentChatItem(id: "progress", kind: .assistant, text: "Inspecting the source"),
-            AgentChatItem(id: "tool", kind: .tool, text: "Read file", detail: "source.swift"),
+            read("tool"),
             AgentChatItem(id: "answer", kind: .assistant, text: "The bug is fixed.")
         ]
         let turn = AgentChatTurn(userItemID: "user", startedAt: Date(timeIntervalSince1970: 100),
                                  completedAt: Date(timeIntervalSince1970: 165), status: .idle)
         document.update(items, omittedCount: 0, turns: [turn])
         document.reflow(viewportWidth: 700)
-        let group = try XCTUnwrap(document.subviews.first { $0 is AgentCompletedWorkRow })
-        let disclosure = try XCTUnwrap(group.subviews.compactMap { $0 as? PillButton }.first)
-        XCTAssertTrue(disclosure.title.contains("Used 1 tool, 1 message"))
-        XCTAssertEqual(group.frame.height, 30)
+        let line = try XCTUnwrap(document.subviews.first { $0 is AgentWorkLineRow } as? AgentWorkLineRow)
+        XCTAssertEqual(line.label.text.string, "Read tool.swift")
+        XCTAssertEqual(line.frame.height, AgentWorkLineRow.height)
         let answer = try XCTUnwrap(document.subviews.compactMap { $0 as? AgentMessageRow }.first { $0.assistantItem?.id == "answer" })
-        XCTAssertTrue(answer.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue.hasPrefix("1m, 5s · ") },
+        XCTAssertTrue(answer.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue.hasPrefix("1m 5s · ") },
                       "The answer's footer says how long the turn took")
-        XCTAssertTrue(textViews(document).contains { $0.string == "The bug is fixed." && !$0.isHiddenOrHasHiddenAncestor })
-        XCTAssertFalse(textViews(document).contains { $0.string == "Inspecting the source" && !$0.isHiddenOrHasHiddenAncestor })
-        disclosure.onPress?()
-        document.reflow(viewportWidth: 700)
-        XCTAssertGreaterThan(group.frame.height, 24)
-        XCTAssertTrue(textViews(document).contains { $0.string == "Inspecting the source" && !$0.isHiddenOrHasHiddenAncestor })
-        document.update(items, omittedCount: 0, turns: [turn])
-        XCTAssertTrue(document.subviews.contains { $0 === group })
-        XCTAssertGreaterThan(group.frame.height, 24, "Snapshot refresh preserves disclosure state")
+        for text in ["The bug is fixed.", "Inspecting the source"] {
+            XCTAssertTrue(textViews(document).contains { $0.string == text && !$0.isHiddenOrHasHiddenAncestor }, text)
+        }
+        XCTAssertLessThan(try XCTUnwrap(document.frameForEntry("progress")).maxY, line.frame.minY, "In reading order")
     }
 
-    func testPendingApprovalCannotDisappearInsideCompletedWork() {
+    func testPendingApprovalStandsOutsideTheLine() {
         let document = AgentTranscriptDocument(frame: .zero)
         let items = [
             AgentChatItem(id: "user", kind: .user, text: "Run a command"),
-            AgentChatItem(id: "tool", kind: .tool, text: "Command"),
+            read("before"),
             AgentChatItem(id: "approval", kind: .approval, text: "Allow command?", isComplete: false),
-            AgentChatItem(id: "answer", kind: .assistant, text: "Waiting")
+            read("after"),
         ]
-        document.update(items, omittedCount: 0, turns: [
-            AgentChatTurn(userItemID: "user", startedAt: Date(timeIntervalSince1970: 100),
-                          completedAt: Date(timeIntervalSince1970: 101), status: .idle)
-        ])
+        document.update(items, omittedCount: 0, turns: [AgentChatTurn(userItemID: "user", startedAt: Date(), status: .waiting)])
         document.reflow(viewportWidth: 700)
         document.updateViewport(NSRect(x: 0, y: 0, width: 700, height: 700), followingEnd: false)
-        XCTAssertFalse(document.subviews.contains { $0 is AgentCompletedWorkRow })
+        XCTAssertNotNil(document.frameForEntry("work:before"))
+        XCTAssertNotNil(document.frameForEntry("work:after"), "Work after the card is a line of its own, below it")
         XCTAssertTrue(textViews(document).contains { $0.string == "Allow command?" && !$0.isHiddenOrHasHiddenAncestor })
+        // Answered, the request leaves the transcript and the work on each side joins again.
+        var answered = items
+        answered[2].isComplete = true
+        document.update(answered, omittedCount: 0, turns: [AgentChatTurn(userItemID: "user", startedAt: Date(), status: .working)])
+        XCTAssertNotNil(document.frameForEntry("work:before"))
+        XCTAssertNil(document.frameForEntry("work:after"))
     }
-
     func testPendingApprovalSurvivesVisibleTranscriptWindow() throws {
         let surface = AgentPaneView(frame: NSRect(x: 0, y: 0, width: 700, height: 700))
         let approval = AgentChatItem(id: "pending", kind: .approval, text: "Allow pending command?", isComplete: false)
@@ -216,29 +177,35 @@ final class AgentTimelineTests: XCTestCase {
         let working = try XCTUnwrap(document.frameForEntry("working:user"))
         let reply = try XCTUnwrap(document.frameForEntry("reply"))
         XCTAssertGreaterThan(working.minY, reply.maxY)
+        let line = try XCTUnwrap(document.mountedRow("working:user") as? AgentWorkLineRow)
+        XCTAssertEqual(line.label.text.string, "", "While the answer is written the line is only the time")
+        XCTAssertEqual(line.label.timeText, "14s")
         turn.completedAt = Date()
         turn.status = .idle
         document.update(items, omittedCount: 0, turns: [turn])
         XCTAssertNil(document.frameForEntry("working:user"))
     }
 
-    func testWorkingTimerStaysBelowMessagesSentDuringTheTurn() throws {
+    func testTheLiveLineStaysBelowMessagesSentDuringTheTurn() throws {
         let document = AgentTranscriptDocument(frame: .zero)
         let items = [AgentChatItem(id: "user", kind: .user, text: "Fix the strip"),
                      AgentChatItem(id: "tool", kind: .tool, text: "Bash"),
                      AgentChatItem(id: "steer", kind: .user, text: "in history too."),
                      AgentChatItem(id: "reply", kind: .assistant, text: "Checking", isComplete: false),
-                     AgentChatItem(id: "read", kind: .tool, text: "Read")]
+                     read("read", status: .running)]
         let turn = AgentChatTurn(userItemID: "user", startedAt: Date().addingTimeInterval(-33))
         document.update(items, omittedCount: 0, turns: [turn])
         document.reflow(viewportWidth: 700)
-        let working = try XCTUnwrap(document.frameForEntry("working:user"))
-        for id in ["steer", "reply", "activity:read"] {
-            XCTAssertGreaterThan(working.minY, try XCTUnwrap(document.frameForEntry(id)).maxY, id)
+        let live = try XCTUnwrap(document.frameForEntry("work:read"))
+        for id in ["work:tool", "steer", "reply"] {
+            XCTAssertGreaterThan(live.minY, try XCTUnwrap(document.frameForEntry(id)).maxY, id)
         }
+        XCTAssertTrue((document.mountedRow("work:read") as? AgentWorkLineRow)?.isLive == true)
+        XCTAssertFalse((document.mountedRow("work:tool") as? AgentWorkLineRow)?.isLive ?? true, "Only the turn's end is live")
+        XCTAssertNil(document.frameForEntry("working:user"))
     }
 
-    func testWorkingLineShowsOnlyTheTimeInWholeSeconds() throws {
+    func testTheLiveLineSaysWhatRunsAndTheTimeInWholeSeconds() throws {
         let document = AgentTranscriptDocument(frame: .zero)
         let items = [AgentChatItem(id: "user", kind: .user, text: "Build it"),
                      AgentChatItem(id: "bash", kind: .tool, text: "Bash", isComplete: false,
@@ -246,41 +213,44 @@ final class AgentTimelineTests: XCTestCase {
         let turn = AgentChatTurn(userItemID: "user", startedAt: Date().addingTimeInterval(-48.7))
         document.update(items, omittedCount: 0, turns: [turn])
         document.reflow(viewportWidth: 700)
-        let row = try XCTUnwrap(document.subviews.first { $0 is AgentWorkingRow })
-        let line = try XCTUnwrap(row.subviews.compactMap { $0 as? NSTextField }.first).stringValue
-        XCTAssertEqual(line, "48s", "Whole seconds, without the running command, which shows in its own row")
+        let row = try XCTUnwrap(document.subviews.first { $0 is AgentWorkLineRow } as? AgentWorkLineRow)
+        XCTAssertEqual(row.label.text.string, "Running swift build")
+        XCTAssertEqual(row.label.timeText, "48s", "The stretch began with the turn: whole seconds since")
+        XCTAssertTrue(row.label.shimmering)
         XCTAssertEqual(AgentTurnTime.seconds(185.9), "3m 05s")
         XCTAssertEqual(AgentTurnTime.seconds(3785), "1h 03m 05s")
     }
 
-    /// Finishing a turn folded the rows being read; an open tool row now keeps its group open.
-    func testFinishingATurnKeepsWorkInUseOpen() throws {
-        func fold(expandTool: Bool) throws -> AgentTranscriptDocument {
-            let document = AgentTranscriptDocument(frame: .zero)
-            let items = [AgentChatItem(id: "user", kind: .user, text: "Fix it"),
-                         AgentChatItem(id: "tool", kind: .tool, text: "Bash", detail: "output",
-                                       tool: .init(name: "Bash", category: .command, input: "ls", output: "a\nb", status: .completed)),
-                         AgentChatItem(id: "answer", kind: .assistant, text: "Done.")]
-            var turn = AgentChatTurn(userItemID: "user", startedAt: Date(timeIntervalSince1970: 100))
-            document.update(items, omittedCount: 0, turns: [turn])
-            document.reflow(viewportWidth: 700)
-            if expandTool { document.rowStates = ["activity:tool": AgentTimelineRowState(toolExpandedIDs: ["tool"])] }
-            turn.completedAt = Date(timeIntervalSince1970: 160)
-            turn.status = .idle
-            document.update(items, omittedCount: 0, turns: [turn])
-            document.reflow(viewportWidth: 700)
-            return document
-        }
-        let open = try fold(expandTool: true)
-        XCTAssertNotNil(open.frameForEntry("work:user"))
-        XCTAssertNotNil(open.frameForEntry("activity:tool"), "The open tool row stays visible under its summary")
-        let folded = try fold(expandTool: false)
-        XCTAssertNotNil(folded.frameForEntry("work:user"))
-        XCTAssertNil(folded.frameForEntry("activity:tool"), "Untouched work folds as before")
+    func testAnOpenLineStaysOpenAsItSettlesAndAcrossVirtualization() throws {
+        let document = AgentTranscriptDocument(frame: .zero)
+        var items = [AgentChatItem(id: "user", kind: .user, text: "Fix it"),
+                     AgentChatItem(id: "tool", kind: .tool, text: "Bash", detail: "output", isComplete: false,
+                                   tool: .init(name: "Bash", category: .command, input: "ls", output: "a\nb", status: .running))]
+        var turn = AgentChatTurn(userItemID: "user", startedAt: Date(timeIntervalSince1970: 100))
+        document.update(items, omittedCount: 0, turns: [turn])
+        document.reflow(viewportWidth: 700)
+        let line = try XCTUnwrap(document.mountedRow("work:tool") as? AgentWorkLineRow)
+        XCTAssertTrue(line.accessibilityPerformPress())
+        XCTAssertNotNil(document.frameForEntry("activity:tool"))
+        // Streamed updates and the turn's end keep it open.
+        items[1].isComplete = true
+        items[1].tool?.status = .completed
+        document.update(items, omittedCount: 0, turns: [turn])
+        XCTAssertNotNil(document.frameForEntry("activity:tool"))
+        turn.completedAt = Date(timeIntervalSince1970: 160)
+        turn.status = .idle
+        document.update(items + [AgentChatItem(id: "answer", kind: .assistant, text: "Done.")], omittedCount: 0, turns: [turn])
+        document.reflow(viewportWidth: 700)
+        XCTAssertNotNil(document.frameForEntry("activity:tool"), "The open line stays open as it settles")
+        XCTAssertTrue(document.mountedRow("work:tool") === line)
+        XCTAssertTrue(line.expanded)
+        // Scrolled far away and back, the row is rebuilt from its saved state.
+        let saved = document.rowStates["work:tool"]
+        XCTAssertEqual(saved?.expanded, true)
     }
 
     /// Each TodoWrite added a full card and a raw row; a list updated nine times showed nine cards.
-    func testATurnShowsItsNewestTodoCardAndOneLinePerEarlierUpdate() {
+    func testATurnShowsItsNewestTodoCardAndEarlierUpdatesAsSteps() {
         let document = AgentTranscriptDocument(frame: .zero)
         func todo(_ n: Int) -> [AgentChatItem] {
             [AgentChatItem(id: "toolu_\(n)", kind: .tool, text: "TodoWrite", tool: .init(name: "TodoWrite", status: .completed)),
@@ -291,13 +261,12 @@ final class AgentTimelineTests: XCTestCase {
         document.update(items, omittedCount: 0, turns: [AgentChatTurn(userItemID: "u", startedAt: Date())])
         document.reflow(viewportWidth: 700)
         XCTAssertTrue(document.mountedRow("activity:todo_list:toolu_3") is AgentCardRow, "The newest list is a card")
-        for n in 1...2 {
-            XCTAssertTrue(document.mountedRow("activity:todo_list:toolu_\(n)") is AgentActivityRow, "Earlier updates are one line")
-        }
+        XCTAssertTrue(document.mountedRow("work:todo_list:toolu_1") is AgentWorkLineRow, "Earlier updates are steps of a line")
+        for n in 1...2 { XCTAssertNil(document.entryID(showing: "todo_list:toolu_\(n)")) }
         for n in 1...3 { XCTAssertNil(document.frameForEntry("activity:toolu_\(n)"), "The raw TodoWrite row is hidden") }
     }
 
-    func testANewestProposedPlanStaysVisibleBelowItsFoldedWork() {
+    func testANewestProposedPlanStaysVisibleBesideItsWork() {
         let document = AgentTranscriptDocument(frame: .zero)
         let items = [AgentChatItem(id: "u", kind: .user, text: "Plan"),
                      AgentChatItem(id: "read", kind: .tool, text: "Read", tool: .init(name: "Read", category: .read, status: .completed)),
@@ -307,7 +276,7 @@ final class AgentTimelineTests: XCTestCase {
         document.update(items, omittedCount: 0, turns: [AgentChatTurn(userItemID: "u", startedAt: Date(timeIntervalSince1970: 1),
                                                                      completedAt: Date(timeIntervalSince1970: 9), status: .idle)])
         document.reflow(viewportWidth: 700)
-        XCTAssertNotNil(document.frameForEntry("work:u"))
+        XCTAssertNotNil(document.frameForEntry("work:read"))
         XCTAssertNil(document.frameForEntry("activity:read"), "Other work folds")
         XCTAssertNotNil(document.frameForEntry("activity:proposed_plan:p"), "The plan stays visible")
     }
@@ -358,13 +327,19 @@ final class AgentTimelineTests: XCTestCase {
 
     func testWorkingLineNamesRetriesAndRateLimits() {
         let soon = Calendar.current.date(bySettingHour: 14, minute: 0, second: 0, of: Date()) ?? Date()
-        XCTAssertEqual(AgentWorkingRow.describe(.init(kind: .retrying, attempt: 2, message: "Overloaded")),
-                       "Retrying (attempt 2) · Overloaded")
-        XCTAssertTrue(AgentWorkingRow.describe(.init(kind: .rateLimited, resumesAt: soon))?.hasPrefix("Rate limited · resumes at ") == true)
-        XCTAssertEqual(AgentWorkingRow.describe(.init(kind: .rateLimitWarning, message: "98% of the usage limit used")),
+        XCTAssertEqual(AgentWorkLineRow.describe(.init(kind: .retrying, attempt: 2, message: "Overloaded")),
+                       "Retrying (attempt 2)… · Overloaded")
+        XCTAssertEqual(AgentWorkLineRow.describe(.init(kind: .retrying, attempt: 2, message: "Overloaded", maxAttempts: 10)),
+                       "Retrying (2 of 10)… · Overloaded", "The provider's attempt budget shows as progress")
+        XCTAssertEqual(AgentWorkLineRow.describe(.init(kind: .retrying)), "Retrying…")
+        XCTAssertTrue(AgentWorkLineRow.describe(.init(kind: .rateLimited, resumesAt: soon))?.hasPrefix("Rate limited · resumes at ") == true)
+        XCTAssertEqual(AgentWorkLineRow.describe(.init(kind: .rateLimitWarning, message: "98% of the usage limit used")),
                        "98% of the usage limit used")
-        XCTAssertNil(AgentWorkingRow.describe(nil))
-        XCTAssertNil(AgentWorkingRow.describe(.init(kind: .init(rawValue: "future"))))
+        let warning = try? XCTUnwrap(AgentWorkLineRow.describe(.init(kind: .rateLimitWarning, resumesAt: soon, message: "98% of the usage limit used")))
+        XCTAssertTrue(warning?.hasPrefix("Resets at ") == true, "The reset time leads, so a narrow column truncates the sentence, not the time")
+        XCTAssertTrue(warning?.hasSuffix(" · 98% of the usage limit used") == true)
+        XCTAssertNil(AgentWorkLineRow.describe(nil))
+        XCTAssertNil(AgentWorkLineRow.describe(.init(kind: .init(rawValue: "future"))))
     }
 
     func testSecondTickerRunsOnlyWhileSomethingSubscribes() {
@@ -424,9 +399,20 @@ final class AgentTimelineTests: XCTestCase {
         XCTAssertLessThanOrEqual(response.frame.height, 176)
         XCTAssertNotNil(response.layer?.mask, "Collapsed text fades without truncating Markdown")
         let expand = try XCTUnwrap(row.subviews.compactMap { $0 as? PillButton }.first { $0.title == "Show full message" })
+        XCTAssertGreaterThanOrEqual(expand.frame.minY, response.frame.maxY,
+                                    "The fold button sits below the faded text, never over its last line")
+        XCTAssertLessThanOrEqual(expand.frame.maxY, row.frame.height - 28 + 1, "and inside the bubble")
         expand.onPress?()
         let expandedHeight = row.preferredHeight(for: 700)
         XCTAssertGreaterThan(expandedHeight, row.frame.height)
+    }
+
+    func testFinishedTurnDurationsLeaveOutZeroParts() {
+        XCTAssertEqual(AgentTurnTime.duration(42), "42s")
+        XCTAssertEqual(AgentTurnTime.duration(60), "1m")
+        XCTAssertEqual(AgentTurnTime.duration(65), "1m 5s")
+        XCTAssertEqual(AgentTurnTime.duration(3600), "1h")
+        XCTAssertEqual(AgentTurnTime.duration(3600 + 180 + 20), "1h 3m")
     }
 
     func testAnswerActionsShowAndKeyboardFocusRevealsMessageActions() throws {

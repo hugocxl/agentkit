@@ -143,7 +143,7 @@ final class AgentResponsePullRequest: AgentResponseSection {
         toolTip = next.toolTip
         setAccessibilityLabel(next.style == .loaded ? "Pull request \(next.detail): \(next.title)" : next.title)
         let failed = next.style == .failed
-        layer?.backgroundColor = failed ? NSColor.clear.cgColor : theme.fg.withAlphaComponent(0.035).cgColor
+        layer?.backgroundColor = failed ? NSColor.clear.cgColor : theme.fg(alpha: 0.035).cgColor
         layer?.borderWidth = failed ? 0 : 1
         layer?.borderColor = theme.border.withAlphaComponent(0.7).cgColor
         let palette = AgentMarkdownPalette(theme: theme)
@@ -163,7 +163,7 @@ final class AgentResponsePullRequest: AgentResponseSection {
         avatar.isHidden = next.initials == nil
         avatar.stringValue = next.initials ?? ""
         avatar.textColor = theme.fgMuted
-        avatar.layer?.backgroundColor = theme.fg.withAlphaComponent(0.1).cgColor
+        avatar.layer?.backgroundColor = theme.fg(alpha: 0.1).cgColor
         invalidateMeasurement()
         needsLayout = true
     }

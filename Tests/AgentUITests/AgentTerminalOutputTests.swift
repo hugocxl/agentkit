@@ -57,7 +57,7 @@ final class AgentTerminalOutputTests: XCTestCase {
     }
 
     func testCommandOutputUsesCustomAppANSIColorsAndPreservesExplicitRGB() {
-        let scheme = ColorScheme(background: RGBColor(0x102030), foreground: RGBColor(0xD0E0F0), palette: [1: RGBColor(0xA12345), 2: RGBColor(0x21A345)])
+        let scheme = AgentColorScheme(background: RGBColor(0x102030), foreground: RGBColor(0xD0E0F0), palette: [1: RGBColor(0xA12345), 2: RGBColor(0x21A345)])
         let theme = AgentTheme(catalog: ThemeCatalog(entries: [ThemeEntry(name: "Custom", scheme: scheme)]), darkTheme: "Custom", systemIsDark: true)
         let activity = AgentToolActivity(name: "Run", category: .command, output: "\u{1b}[31mR\u{1b}[32mG\u{1b}[38;2;12;34;56mB")
         let output = AgentCommandPresentation.output(activity, theme: theme)

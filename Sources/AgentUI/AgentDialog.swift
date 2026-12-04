@@ -79,8 +79,10 @@ final class AgentDialogBackground: NSView {
 /// Builders shared by the dialogs.
 @MainActor
 enum AgentDialogParts {
-    static func title(_ text: String) -> NSTextField {
-        let label = makeLabel(text, font: AppFont.title)
+    /// The dialog's title, in its own theme's text color: the shared theme may be the
+    /// other appearance, which drew the title nearly invisible on the sheet.
+    static func title(_ text: String, color: NSColor? = nil) -> NSTextField {
+        let label = makeLabel(text, font: AppFont.title, color: color ?? .labelColor)
         label.lineBreakMode = .byWordWrapping
         label.maximumNumberOfLines = 0
         return label

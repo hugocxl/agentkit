@@ -87,7 +87,8 @@ final class AgentRenderingTests: XCTestCase {
         surface.render(snapshot)
         let document = try XCTUnwrap(surface.transcriptScroll.documentView)
         let rows = document.subviews.compactMap { $0 as? AgentTimelineRow }
-        XCTAssertEqual(rows.count, 4, "Each tool call is a separately virtualized timeline row")
+        XCTAssertEqual(rows.count, 3, "The two tool calls are one line of work")
+        XCTAssertTrue(rows.last is AgentWorkLineRow)
         for row in rows {
             XCTAssertLessThanOrEqual(row.frame.width, AgentPaneView.readableWidth)
             XCTAssertEqual(row.frame.minX, rows[0].frame.minX, accuracy: 1)
@@ -250,7 +251,7 @@ final class AgentRenderingTests: XCTestCase {
         XCTAssertEqual(code.text.selectedRange(), NSRange(location: 0, length: 3))
         XCTAssertEqual(code.code, "let count = 42\nlet next = true\n")
         code.copyCode()
-        XCTAssertEqual(NSPasteboard.general.string(forType: .string), code.code)
+        XCTAssertEqual(NSPasteboard.general.string(forType: .string), "let count = 42\nlet next = true")
         XCTAssertEqual(AgentCodeFenceInfo("swift title='Sources/Example.swift'").title, "Sources/Example.swift")
         XCTAssertEqual(AgentCodeFenceInfo("js filename=example.js").title, "example.js")
         XCTAssertNil(AgentCodeFenceInfo("swift linenos").title)
@@ -369,7 +370,7 @@ final class AgentRenderingTests: XCTestCase {
         surface.refreshComposer()
         surface.send.isHidden = true
         surface.stop.isHidden = false
-        surface.feedback.stringValue = "Waiting for your approval"
+        surface.noticeMessage = "Waiting for your approval"
         let window = NSWindow(contentRect: surface.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = surface

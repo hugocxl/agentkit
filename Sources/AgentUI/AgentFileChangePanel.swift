@@ -13,10 +13,14 @@ final class AgentFileChangePanel: NSView, @preconcurrency NSLayoutManagerDelegat
     private let button = AgentDiffButton(frame: .zero)
     private let error = AgentRichTextView(frame: .zero)
     private let errorScroll = NSScrollView(frame: .zero)
-    /// The edit's own diff, in place, so reviewing edits needs no window per tool.
-    private let preview = AgentRichTextView(frame: .zero)
+    /// The edit's own diff, in place, so reviewing edits needs no window per tool: the
+    /// checkpoint window's highlighted rows, unified, with a row tint per change.
+    private let preview = DiffRowsView()
     private let previewScroll = AgentPassThroughScrollView(frame: .zero)
     static let previewHeight: CGFloat = 320
+    /// Below this width the preview drops its line numbers and keeps the code.
+    static let lineNumberWidth: CGFloat = 340
+    private var previewHasNumbers = false
     private var operations: [AgentRichTextView] = []
     var compactControls = true
     var outputScrollPosition: NSPoint { restoredScrollPosition ?? errorScroll.contentView.bounds.origin }
@@ -35,9 +39,15 @@ final class AgentFileChangePanel: NSView, @preconcurrency NSLayoutManagerDelegat
         previewScroll.drawsBackground = false
         previewScroll.borderType = .noBorder
         previewScroll.hasVerticalScroller = true
+        previewScroll.hasHorizontalScroller = true
         previewScroll.autohidesScrollers = true
+        previewScroll.scrollerStyle = .overlay
         previewScroll.documentView = preview
         previewScroll.isHidden = true
+        preview.font = AppFont.mono(11.5)
+        preview.bottomInset = 6
+        preview.setAccessibilityElement(true)
+        preview.setAccessibilityRole(.textArea)
         preview.setAccessibilityLabel("Diff")
         addSubview(previewScroll)
         button.onPress = { [weak self] in self?.onOpenDiff?() }
@@ -106,9 +116,15 @@ final class AgentFileChangePanel: NSView, @preconcurrency NSLayoutManagerDelegat
         let failed = activity.status == .failed && details.diff?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         errorScroll.isHidden = !failed
         error.setContent(AgentCommandPresentation.text(failed ? details.diff ?? "" : "", color: theme.fgMuted))
-        let diffs = failed ? [] : Self.diffs(activity)
-        previewScroll.isHidden = diffs.isEmpty
-        preview.setContent(diffs.isEmpty ? NSAttributedString() : AgentToolText.diffText(diffs.joined(separator: "\n"), theme: theme))
+        let document = failed ? nil : Self.previewDocument(activity)
+        previewScroll.isHidden = document == nil
+        if preview.document != document {
+            preview.document = document
+            previewHasNumbers = document?.rows.contains { $0.oldLineNumber != nil || $0.newLineNumber != nil } == true
+        }
+        preview.theme = theme
+        preview.themeDidChange()
+        preview.setAccessibilityValue(document.map { Self.spokenDiff($0.diff) })
         let changes = details.operations ?? []
         while operations.count > changes.count {
             operations.removeLast().removeFromSuperview()
@@ -133,16 +149,54 @@ final class AgentFileChangePanel: NSView, @preconcurrency NSLayoutManagerDelegat
         needsLayout = true
     }
 
-    /// The diffs an edit carries: its details' patch, else each change's.
-    static func diffs(_ activity: AgentToolActivity) -> [String] {
-        if let diff = activity.fileChangeDetails?.diff, !diff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return [diff] }
-        return (activity.fileChanges ?? []).compactMap { change in
-            guard let diff = change.diff, !diff.isEmpty else { return nil }
-            return (activity.fileChanges?.count ?? 0) > 1 ? change.path + "\n" + diff : diff
+    var showsDiff: Bool { !previewScroll.isHidden }
+    /// The preview's rows, as drawn.
+    var previewDocument: DiffDocument? { previewScroll.isHidden ? nil : preview.document }
+    var showsPreviewLineNumbers: Bool { preview.showsLineNumbers }
+
+    /// The edit's diffs as one highlighted document, each file under its own name when
+    /// there are several; nil when there is nothing to show.
+    static func previewDocument(_ activity: AgentToolActivity) -> DiffDocument? {
+        var files: [(path: String, diff: String)] = []
+        if let details = activity.fileChangeDetails, let diff = details.diff, !diff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            files = [(details.fileName, diff)]
+        } else {
+            files = (activity.fileChanges ?? []).compactMap { change in
+                guard let diff = change.diff, !diff.isEmpty else { return nil }
+                // A new file's text may come without markers.
+                let marked = change.kind == "add" && !diff.hasPrefix("+") && !diff.hasPrefix("@@") && !diff.hasPrefix("---")
+                    ? UnifiedDiff.lines(diff).map { "+" + $0 }.joined(separator: "\n") : diff
+                return (change.path, marked)
+            }
         }
+        var combined = GitDiff(rows: [])
+        for file in files {
+            let lines = UnifiedDiff.lines(file.diff).filter { line in
+                if line == AgentToolActivity.diffTruncationMarker || line == "[Earlier text truncated]" { combined.truncated = true; return false }
+                return true
+            }
+            let parsed = UnifiedDiff.parse(lines.joined(separator: "\n"))
+            if files.count > 1, !parsed.rows.isEmpty { combined.rows.append(GitDiffRow(kind: .hunk, text: (file.path as NSString).lastPathComponent)) }
+            combined.rows += parsed.rows
+            combined.additions += parsed.additions
+            combined.deletions += parsed.deletions
+        }
+        guard !combined.rows.isEmpty else { return nil }
+        let name = files.count == 1 ? files[0].path : ""
+        return DiffDocument(combined, language: SyntaxLanguage.detect(fileName: (name as NSString).lastPathComponent))
     }
 
-    var showsDiff: Bool { !previewScroll.isHidden }
+    /// The diff as VoiceOver reads it: a word for each change instead of a bare sign.
+    static func spokenDiff(_ diff: GitDiff) -> String {
+        diff.rows.prefix(400).map { row in
+            switch row.kind {
+            case .addition: "Added: " + DiffDocument.content(row, old: false)
+            case .deletion: "Removed: " + DiffDocument.content(row, old: true)
+            case .hunk: row.text
+            default: DiffDocument.content(row, old: false)
+            }
+        }.joined(separator: "\n")
+    }
 
     @discardableResult
     func arrange(width: CGFloat, apply: Bool) -> CGFloat {
@@ -173,10 +227,12 @@ final class AgentFileChangePanel: NSView, @preconcurrency NSLayoutManagerDelegat
         finishLine(); y += lineHeight
         if !previewScroll.isHidden {
             y += 8
-            let height = preview.height(for: width)
+            preview.showsLineNumbers = previewHasNumbers && width >= Self.lineNumberWidth
+            preview.fitWidth(width)
+            let height = preview.frame.height
             if apply {
                 previewScroll.frame = NSRect(x: 0, y: y, width: width, height: min(Self.previewHeight, height))
-                preview.frame = NSRect(x: 0, y: 0, width: width, height: height)
+                preview.fitWidth(max(1, previewScroll.contentSize.width))
             }
             y += min(Self.previewHeight, height)
         }

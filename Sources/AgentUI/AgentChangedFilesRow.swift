@@ -227,7 +227,7 @@ final class AgentChangedFilesRow: AgentTimelineRow {
     }
     override func layout() { super.layout(); layoutRow(width: bounds.width) }
     override func themeDidChange() {
-        layer?.backgroundColor = theme.fg.withAlphaComponent(0.035).cgColor
+        layer?.backgroundColor = theme.fg(alpha: 0.035).cgColor
         heading.textColor = theme.fg
         statusNote.textColor = theme.fgMuted
         openDiff.setTitleColor(theme.fgDim); more.setTitleColor(theme.fgDim)

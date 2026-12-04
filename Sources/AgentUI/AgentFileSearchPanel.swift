@@ -19,7 +19,7 @@ final class AgentFileSearchPanel: NSView, @preconcurrency NSLayoutManagerDelegat
     func update(_ details: AgentToolActivity.FileSearchDetails?, root: String?, theme: AgentTheme) {
         let query = details?.pattern ?? ""
         pattern.isHidden = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        pattern.setContent(AgentCommandPresentation.text(query, color: theme.fg.withAlphaComponent(0.85)))
+        pattern.setContent(AgentCommandPresentation.text(query, color: theme.fg(alpha: 0.85)))
         let items = details?.results ?? []
         while results.count > items.count {
             let row = results.removeLast(); row.path.removeFromSuperview(); row.preview.removeFromSuperview(); row.icon.removeFromSuperview()
@@ -40,7 +40,7 @@ final class AgentFileSearchPanel: NSView, @preconcurrency NSLayoutManagerDelegat
             let label = path.replacingOccurrences(of: "[\\t\\n\\f\\r ]+", with: " ", options: .regularExpression)
                 .trimmingCharacters(in: CharacterSet(charactersIn: " "))
             row.path.setContent(NSAttributedString(string: label, attributes: [
-                .font: AppFont.mono(12), .foregroundColor: theme.fg.withAlphaComponent(0.8), .paragraphStyle: paragraph,
+                .font: AppFont.mono(12), .foregroundColor: theme.fg(alpha: 0.8), .paragraphStyle: paragraph,
             ]))
             row.preview.isHidden = item.preview?.isEmpty != false
             row.preview.setContent(NSAttributedString(string: item.preview ?? "", attributes: [

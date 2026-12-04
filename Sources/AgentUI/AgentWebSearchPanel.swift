@@ -42,7 +42,7 @@ final class AgentWebSearchPanel: NSView, NSTextViewDelegate {
 
     func update(_ activity: AgentToolActivity, theme: AgentTheme) {
         setHoveredResult(nil)
-        patterns.setContent(AgentCommandPresentation.text(Self.queryPatterns(activity).joined(separator: "\n"), color: theme.fg.withAlphaComponent(0.85)))
+        patterns.setContent(AgentCommandPresentation.text(Self.queryPatterns(activity).joined(separator: "\n"), color: theme.fg(alpha: 0.85)))
         patterns.isHidden = patterns.string.isEmpty
         let items = activity.webResults ?? []
         while results.count > items.count { results.removeLast().removeFromSuperview() }

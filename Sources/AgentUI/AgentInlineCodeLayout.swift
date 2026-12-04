@@ -43,6 +43,10 @@ enum AgentInlineCodeLayout {
         var rect = proposed
         let paragraphRange = (storage.string as NSString).paragraphRange(for: NSRange(location: start, length: 0))
         let remaining = NSRange(location: start, length: NSMaxRange(paragraphRange) - start)
+        // Most lines, and every code-block line, hold no inline code: skip measuring them.
+        var codeFree = NSRange()
+        if storage.attribute(.agentInlineCodeIdentity, at: start, longestEffectiveRange: &codeFree, in: remaining) == nil,
+           NSMaxRange(codeFree) >= NSMaxRange(remaining) { return proposed }
         let indent = start == paragraphRange.location ? paragraph.firstLineHeadIndent : paragraph.headIndent
         func width(_ range: NSRange) -> CGFloat {
             guard range.length > 0 else { return 0 }
@@ -60,7 +64,8 @@ enum AgentInlineCodeLayout {
         storage.enumerateAttribute(.agentInlineCodeIdentity, in: remaining) { value, visible, stop in
             guard value != nil, let font = storage.attribute(.font, at: visible.location, effectiveRange: nil) as? NSFont else { return }
             var span = NSRange()
-            _ = storage.attribute(.agentInlineCodeIdentity, at: visible.location, longestEffectiveRange: &span, in: NSRange(location: 0, length: storage.length))
+            // An inline code span never crosses a paragraph; a whole-storage lookup per line was O(document).
+            _ = storage.attribute(.agentInlineCodeIdentity, at: visible.location, longestEffectiveRange: &span, in: paragraphRange)
             let padding = inset(font: font)
             if visible.location == start, start > span.location {
                 rect.origin.x += padding

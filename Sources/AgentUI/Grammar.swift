@@ -124,6 +124,11 @@ struct Grammar: Sendable {
     var backslashCommands = false
     /// Capitalized `Verb-Noun` words are functions, as PowerShell cmdlets.
     var cmdlets = false
+    /// A `/` where a value may start begins a regular expression literal, as in JavaScript:
+    /// `/["']/g` is one token, so its quotes never open a string.
+    var regexLiterals = false
+    /// A backtick string's `${…}` holds code, as in JavaScript template literals.
+    var templateInterpolation = false
 }
 
 enum Grammars {
@@ -248,7 +253,9 @@ enum Grammars {
         literals: ["true", "false", "null", "undefined", "NaN", "Infinity"],
         strings: [StringRule("`", multiline: true), StringRule("\""), StringRule("'")],
         attributePrefixes: [utf16Unit("@")],
-        dollarInIdentifiers: true
+        dollarInIdentifiers: true,
+        regexLiterals: true,
+        templateInterpolation: true
     )
 
     static let typeScript: Grammar = {

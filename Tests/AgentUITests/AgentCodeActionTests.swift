@@ -47,7 +47,10 @@ final class AgentCodeActionTests: XCTestCase {
         response.setContent("```sh\necho hello\n```", theme: AgentTheme(systemIsDark: false))
         let code = try XCTUnwrap(response.subviews.compactMap { $0 as? AgentResponseCode }.first)
         code.copyCode()
-        XCTAssertEqual(copied, ["echo hello\n"])
+        XCTAssertEqual(copied, ["echo hello"], "A pasted command must not carry the Return that runs it")
+        response.setContent("```python\ndef f():\n    pass\n\n```", theme: AgentTheme(systemIsDark: false))
+        code.copyCode()
+        XCTAssertEqual(copied.last, "def f():\n    pass", "Every trailing line break is dropped, so nothing runs when pasted")
     }
 
     func testNestedCodeAndUserMessagesRespectRunAvailability() throws {
@@ -82,7 +85,7 @@ final class AgentCodeActionTests: XCTestCase {
         XCTAssertLessThan(code.wrap.frame.maxX, code.run.frame.minX)
         XCTAssertLessThan(code.run.frame.maxX, code.copy.frame.minX)
         code.copyCode()
-        XCTAssertEqual(NSPasteboard.general.string(forType: .string), "echo hello\n")
+        XCTAssertEqual(NSPasteboard.general.string(forType: .string), "echo hello")
         XCTAssertEqual(code.copy.toolTip, "Copied")
         await code.copyReset?.value
         XCTAssertEqual(code.copy.toolTip, "Copy code")

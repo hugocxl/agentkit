@@ -25,16 +25,25 @@ final class AgentTranscriptDocument: ThemedView {
         var items: [AgentChatItem]
         var turn: AgentChatTurn? = nil
         var timestamp: Date? = nil
-        /// How long the turn took, on its answer, or on its work summary when it has no answer.
+        /// How long the turn took, on its answer.
         var duration: TimeInterval? = nil
         var groupedWork = false
         var showsResponseActions = true
         /// Only compaction cards name the provider, so a provider change re-renders them alone.
         var provider: AgentChatProvider? = nil
-        /// What a running turn is doing now, on its working row.
+        /// The provider's note on a running turn's line: a retry or a rate limit.
         var activity: String? = nil
+        /// A stretch of work that is the running turn's end, whose line says what it does now.
+        var live = false
+        /// The bottom line of a running turn says it is thinking, not writing or waiting.
+        var thinking = false
+        /// When a stretch of work began, the end of what came before it, and when its last step ended.
+        var workStart: Date? = nil
+        var workEnd: Date? = nil
         /// What the turn an answer ends used.
         var usage: AgentTurnUsage? = nil
+        /// The tool call an approval is about, when it is among the items.
+        var related: AgentChatItem? = nil
     }
     private struct Height {
         var value: CGFloat
@@ -86,6 +95,8 @@ final class AgentTranscriptDocument: ThemedView {
         var typed: [(item: Int, nativeID: String)]
     }
     private var built: Built?
+    /// The style's tool calls the entries were built for.
+    private var builtToolCalls = AgentStyle.current.toolCalls
     /// Off only to check that reusing turns lays out what a whole rebuild would.
     var reusesUnchangedTurns = true
     /// How many entries the last update built rather than reused.
@@ -100,6 +111,9 @@ final class AgentTranscriptDocument: ThemedView {
     /// How far above the viewport, in viewports, earlier items load before the reader gets there.
     private let earlierPrefetch: CGFloat = 2
 
+    /// Extra room above the first row for a bar floating over the transcript's top, such
+    /// as Find's, so the conversation's start can scroll clear of it.
+    var topInset: CGFloat = 0
     /// Space under the last row for the composer and panels that float over the transcript.
     var bottomInset: CGFloat = 0 { didSet { applyTrailingInset() } }
     /// Blank room past the content, so a just-sent prompt can sit at the top of the view
@@ -151,6 +165,13 @@ final class AgentTranscriptDocument: ThemedView {
     var onRetryCheckpoint: ((String) -> Void)?
     /// What holds the provider up, from the snapshot, for the working line.
     var providerActivity: AgentChatActivity?
+    /// Stop is in flight; the working line says "Stopping…" until the turn ends.
+    var stopping = false {
+        didSet {
+            guard stopping != oldValue else { return }
+            for cached in cache.values { (cached.row as? AgentWorkLineRow)?.stopping = stopping }
+        }
+    }
     var onShowFullOutput: ((String) -> Void)?
     /// Conversation-wide context menu items, for a click between rows.
     var conversationMenu: (() -> [NSMenuItem])?
@@ -218,6 +239,10 @@ final class AgentTranscriptDocument: ThemedView {
             label.translatesAutoresizingMaskIntoConstraints = true
             addSubview(label)
         }
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
+        setAccessibilityRoleDescription("conversation")
+        setAccessibilityLabel("Conversation")
         layoutHeader()
     }
 
@@ -228,6 +253,10 @@ final class AgentTranscriptDocument: ThemedView {
     func update(_ sourceItems: [AgentChatItem], omittedCount: Int, turns: [AgentChatTurn] = [], unchangedLead: Int = 0) {
         self.sourceItems = sourceItems
         sourceTurns = turns
+        if builtToolCalls != AgentStyle.current.toolCalls {
+            builtToolCalls = AgentStyle.current.toolCalls
+            built = nil
+        }
         var anchor = captureAnchor(at: lastViewport.minY)
         captureStates()
         let (items, sourcePositions, reuse) = reusablePrefix(sourceItems, unchangedLead: unchangedLead, turns: turns)
@@ -243,29 +272,6 @@ final class AgentTranscriptDocument: ThemedView {
             for item in entry.items { previousOwner[item.id] = entry.id }
         }
         let grouped = makeEntries(Array(items[reuse.items...]), turns: Array(tailTurns), typedNativeIDs: reuse.typed)
-        // A turn that just finished folds its work, unless that would take away what the
-        // reader is using: an open row, the keyboard focus or the row the view is anchored
-        // to. Folding under the anchor moves it to the summary instead of jumping away.
-        let focused = focusedRowID()
-        for entry in grouped where entry.kind == .work && savedStates[entry.id] == nil {
-            var children: [String: AgentTimelineRowState] = [:]
-            var owners: Set<String> = []
-            for item in entry.items {
-                guard let owner = previousOwner[item.id] else { continue }
-                owners.insert(owner)
-                if let state = savedStates[owner] { children[owner] = state }
-            }
-            let inUse = owners.contains { owner in
-                let state = savedStates[owner]
-                return state?.expanded == true || state?.toolExpandedIDs.isEmpty == false || owner == focused
-            }
-            let anchored = anchor.rowID.map(owners.contains) ?? false
-            if inUse || anchored, previous[entry.id] == nil {
-                savedStates[entry.id] = AgentTimelineRowState(expanded: true, children: children)
-            } else if !children.isEmpty {
-                savedStates[entry.id] = AgentTimelineRowState(children: children)
-            }
-        }
         // Work history is projected into the same timeline as its answer. Keeping its
         // entries separate gives it the main scrollbar and the normal viewport budget.
         var tailIDs = Set(grouped.map(\.id))
@@ -282,7 +288,7 @@ final class AgentTranscriptDocument: ThemedView {
                 for item in entry.items { tailIDs.insert(Self.entryID(for: item)) }
                 return [entry]
             }
-            let children = makeEntries(entry.items, turns: []).map { child in
+            let children = makeEntries(entry.items, turns: [], grouping: false).map { child in
                 var child = child
                 child.groupedWork = true
                 child.showsResponseActions = false
@@ -338,13 +344,18 @@ final class AgentTranscriptDocument: ThemedView {
         let next = index + 1 < entries.count ? entries[index + 1] : nil
         if case .card = entry.kind { return entry.groupedWork ? 6 : 14 }
         if entry.groupedWork, entry.kind == .activity {
-            return next.map { $0.groupedWork && $0.kind == .activity } == true ? 4 : 6
+            return next.map { $0.groupedWork && $0.kind == .activity } == true ? 2 : 6
         }
         if entry.kind == .activity, next?.kind == .activity { return 4 }
+        // An open line's steps hang right under it.
+        if entry.kind == .work, next?.groupedWork == true { return 2 }
         if entry.kind == .working || entry.kind == .work || entry.kind == .activity { return 10 }
-        if entry.items.first?.kind == .assistant, next?.kind == .activity { return 8 }
-        // A user message already reserves room below it for its hover actions.
-        if entry.kind == .message, entry.items.first?.kind == .user { return 10 }
+        if entry.items.first?.kind == .assistant, [.activity, .work, .working].contains(next?.kind) { return 8 }
+        // A user message already reserves room below it for its hover actions; work that
+        // follows it sits closer, as it does under an answer, so the turn reads as one.
+        if entry.kind == .message, entry.items.first?.kind == .user {
+            return next.map { [.activity, .work, .working].contains($0.kind) } == true ? 2 : 10
+        }
         return AgentStyle.current.spacing.message
     }
 
@@ -587,17 +598,102 @@ final class AgentTranscriptDocument: ThemedView {
                         cached.needsLayout = true
                     }
                     heights[owner.id]?.valid = false
-                    dirtyItemID = owner.turn?.userItemID
+                    dirtyItemID = owner.items.first?.id
                     update(sourceItems, omittedCount: omittedCount, turns: sourceTurns)
                 }
             }
             guard let entry = entries.first(where: { $0.kind != .work && $0.items.contains(where: { $0.id == targetID }) }) else { return nil }
             return AgentTranscriptAnchor(rowID: entry.id, localOffset: offset, fallback: lastViewport.minY)
         case .turn(let userID):
-            let id = positions["work:" + userID] != nil ? "work:" + userID : userID
-            guard positions[id] != nil else { return nil }
+            // The turn's first line of work, else its prompt.
+            guard let start = positions[userID] else { return nil }
+            var id = userID
+            for entry in entries[(start + 1)...] {
+                if entry.items.first?.kind == .user { break }
+                if entry.kind == .work { id = entry.id; break }
+            }
             return AgentTranscriptAnchor(rowID: id, localOffset: offset, fallback: lastViewport.minY)
         }
+    }
+
+    // MARK: Accessibility
+
+    /// The mounted rows in reading order: rows mount as the reader scrolls, so their order
+    /// among the subviews isn't the conversation's.
+    override func accessibilityChildren() -> [Any]? {
+        let rows = mounted.compactMap { id -> (index: Int, row: AgentTimelineRow)? in
+            guard let index = positions[id], let row = cache[id]?.row, row.superview === self else { return nil }
+            return (index, row)
+        }.sorted { $0.index < $1.index }.map(\.row)
+        return (earlier.isHidden ? [] : [earlier]) + rows
+    }
+
+    override func accessibilityCustomRotors() -> [NSAccessibilityCustomRotor] {
+        AgentTranscriptRotors.rotors(for: self)
+    }
+
+    /// Each entry's first item, or nil for rows that show none, such as the working timer.
+    var accessibilityItems: [AgentChatItem?] { entries.map { $0.kind == .work || $0.kind == .working ? nil : $0.items.first } }
+
+    /// Each entry's items for the rotors, and whether the entry folds several into a closed
+    /// line of work; the working line has none, and an open line leaves its items to the
+    /// step rows below it.
+    var accessibilityEntries: [(items: [AgentChatItem], grouped: Bool)] {
+        entries.indices.map { index in
+            let entry = entries[index]
+            guard entry.kind == .work else { return (entry.kind == .working ? [] : entry.items, false) }
+            let open = index + 1 < entries.count && entries[index + 1].groupedWork
+            return open ? ([], false) : (entry.items, true)
+        }
+    }
+
+    /// Opens the closed line of work at `index`, so each step has a row; true when it opened.
+    @discardableResult
+    func openWork(at index: Int) -> Bool {
+        guard entries.indices.contains(index), entries[index].kind == .work, let first = entries[index].items.first,
+              !(index + 1 < entries.count && entries[index + 1].groupedWork) else { return false }
+        return anchor(revealing: .item(first.id)) != nil
+    }
+
+    /// Where the view was and whether it followed the end, so a search that finds nothing
+    /// leaves it as it was.
+    func accessibilityViewport() -> (anchor: AgentTranscriptAnchor, followingEnd: Bool, rect: NSRect) {
+        (captureAnchor(at: lastViewport.minY), lastFollowingEnd, lastViewport)
+    }
+
+    func restoreAccessibilityViewport(_ saved: (anchor: AgentTranscriptAnchor, followingEnd: Bool, rect: NSRect)) {
+        guard lastViewport.minY != saved.rect.minY || lastFollowingEnd != saved.followingEnd else { return }
+        restoreAnchor(saved.anchor, viewport: lastViewport, followingEnd: saved.followingEnd)
+    }
+
+    /// Whether any of the entry at `index` lies inside `rect`.
+    func entry(at index: Int, intersects rect: NSRect) -> Bool {
+        entries.indices.contains(index) && rect.intersects(entryFrame(at: index))
+    }
+
+    /// Called when VoiceOver moved the view to an entry, so the host lets go of the end and
+    /// of a held prompt instead of pulling the view back on the next render.
+    var onAccessibilityReveal: (() -> Void)?
+
+    /// Where `view`, a mounted row or a view inside one, is among the entries.
+    func entryIndex(containing view: NSView) -> Int? {
+        var current: NSView? = view
+        while let candidate = current, candidate !== self {
+            if let row = candidate as? AgentTimelineRow, row.superview === self,
+               let id = cache.first(where: { $0.value.row === row })?.key { return positions[id] }
+            current = candidate.superview
+        }
+        return nil
+    }
+
+    /// Scrolls the entry at `index` to the top of the view and returns its row, mounted.
+    func revealEntry(at index: Int) -> AgentTimelineRow? {
+        guard entries.indices.contains(index) else { return nil }
+        let id = entries[index].id
+        if mountedRow(id) == nil || !lastViewport.intersects(entryFrame(at: index)) {
+            restoreAnchor(AgentTranscriptAnchor(rowID: id, localOffset: 0, fallback: lastViewport.minY), viewport: lastViewport, followingEnd: false)
+        }
+        return mountedRow(id)
     }
 
     /// The mounted row showing a retained message, if it is in the viewport's overscan.
@@ -670,17 +766,30 @@ final class AgentTranscriptDocument: ThemedView {
 
     override func themeDidChange() {
         themeEpoch &+= 1
+        if builtToolCalls != AgentStyle.current.toolCalls, !entries.isEmpty {
+            // Grouped or one row per call: every turn is built again the other way.
+            built = nil
+            update(sourceItems, omittedCount: omittedCount, turns: sourceTurns)
+        }
         // The style's message spacing may have changed with the theme.
         geometry.reset(heights: geometry.heights, trailingSpaces: entries.indices.map(trailingSpace(at:)))
         earlier.textColor = theme.fgDim
         reflow(viewportWidth: viewportWidth)
     }
 
-    private var rowWidth: CGFloat { max(1, min(AgentPaneView.readableWidth, viewportWidth - (isNested ? 0 : 40))) }
+    private var rowWidth: CGFloat { max(1, min(AgentPaneView.readableWidth, viewportWidth - (isNested ? 0 : 2 * Self.gutter(for: viewportWidth)))) }
+
+    /// Below this width the transcript's side margins narrow, so a narrow inspector gives
+    /// the conversation its width.
+    static let narrowWidth: CGFloat = 480
+
+    /// The space each side of the transcript's rows: in a narrow column, the composer's own
+    /// 16-point inset, so rows and composer share edges; else 20 points.
+    static func gutter(for viewportWidth: CGFloat) -> CGFloat { viewportWidth < narrowWidth ? 16 : 20 }
 
     private func layoutHeader() {
         let left = floor((viewportWidth - rowWidth) / 2)
-        let start: CGFloat = isNested ? 0 : 28
+        let start: CGFloat = isNested ? 0 : 28 + topInset
         geometry.leading = start + (omittedCount > 0 ? 30 : 0)
         earlier.isHidden = omittedCount == 0
         earlier.frame = NSRect(x: left, y: start, width: rowWidth, height: 18)
@@ -694,12 +803,18 @@ final class AgentTranscriptDocument: ThemedView {
     /// User bubbles align to the right of the lane; every other row shares the
     /// assistant width, including cards and rows revealed by disclosures.
     private func entryWidth(at index: Int) -> CGFloat {
-        if entries[index].kind == .message, entries[index].items.first?.kind == .user { return rowWidth }
-        return isNested ? rowWidth : AgentMessageRow.responseWidth(rowWidth)
+        // A pending request spans the lane, as the composer below it does, so its card's
+        // edges line up with the composer's rather than leaving a ragged gutter.
+        if entries[index].kind == .message, [.user, .approval].contains(entries[index].items.first?.kind) { return rowWidth }
+        let width = isNested ? rowWidth : AgentMessageRow.responseWidth(rowWidth)
+        return width - indent(at: index)
     }
 
+    /// The steps of an open line of work sit in under its words, so they read as its list.
+    private func indent(at index: Int) -> CGFloat { entries[index].groupedWork ? AgentWorkLineRow.stepIndent : 0 }
+
     private func entryFrame(at index: Int) -> NSRect {
-        NSRect(x: floor((viewportWidth - rowWidth) / 2), y: geometry.top(at: index),
+        NSRect(x: floor((viewportWidth - rowWidth) / 2) + indent(at: index), y: geometry.top(at: index),
                width: entryWidth(at: index), height: geometry.heights[index])
     }
 
@@ -719,8 +834,7 @@ final class AgentTranscriptDocument: ThemedView {
             switch entry.kind {
             case .message: row = AgentMessageRow()
             case .activity: row = AgentActivityRow()
-            case .work: row = AgentCompletedWorkRow()
-            case .working: row = AgentWorkingRow()
+            case .work, .working: row = AgentWorkLineRow()
             case .changes: row = AgentChangedFilesRow()
             case .card(let card): row = AgentCardRow.make(card)
             }
@@ -735,9 +849,9 @@ final class AgentTranscriptDocument: ThemedView {
                 self.cache[id]?.needsMeasurement = true
                 self.cache[id]?.needsLayout = true
                 guard !self.updatingViewport else { return }
-                if row is AgentCompletedWorkRow {
+                if row is AgentWorkLineRow {
                     self.lastFollowingEnd = false
-                    self.dirtyItemID = self.positions[id].flatMap { self.entries[$0].turn?.userItemID }
+                    self.dirtyItemID = self.positions[id].flatMap { self.entries[$0].items.first?.id }
                     self.update(self.sourceItems, omittedCount: self.omittedCount, turns: self.sourceTurns)
                 }
                 if let onDisclosure = self.onDisclosure { onDisclosure() }
@@ -774,8 +888,12 @@ final class AgentTranscriptDocument: ThemedView {
         }
         if cached.rendered != entry {
             if let activity = row as? AgentActivityRow { activity.grouped = entry.groupedWork }
-            if let work = row as? AgentCompletedWorkRow { work.turn = entry.turn; work.duration = entry.duration }
-            if let working = row as? AgentWorkingRow { working.turn = entry.turn; working.activity = entry.activity }
+            if let line = row as? AgentWorkLineRow {
+                line.workspaceRoot = workspaceRoot
+                line.configure(phase: entry.kind == .working ? .pending(thinking: entry.thinking) : entry.live ? .live : .settled,
+                               turn: entry.turn, note: entry.activity, start: entry.workStart, end: entry.workEnd)
+                line.stopping = stopping && entry.kind == .working || stopping && entry.live
+            }
             if let message = row as? AgentMessageRow {
                 // Claude resumes at any message; Codex forks only whole threads.
                 message.forkable = entry.provider == .claude
@@ -786,6 +904,7 @@ final class AgentTranscriptDocument: ThemedView {
                 message.checkpoint = entry.turn?.checkpoint
                 message.duration = entry.duration
                 message.usage = entry.usage
+                message.relatedTool = entry.related
             }
             if let changes = row as? AgentChangedFilesRow {
                 changes.turnID = entry.turn?.userItemID
@@ -872,6 +991,7 @@ final class AgentTranscriptDocument: ThemedView {
 
     private func estimate(_ entry: Entry) -> CGFloat {
         if entry.kind == .activity { return entry.groupedWork ? 24 : 28 }
+        if entry.kind == .work || entry.kind == .working { return AgentWorkLineRow.height }
         if case .card(let card) = entry.kind { return card == .compaction || card == .notice ? 28 : 120 }
         if entry.kind != .message { return 24 }
         guard let item = entry.items.first else { return 40 }
@@ -889,8 +1009,14 @@ final class AgentTranscriptDocument: ThemedView {
         item.kind == .tool ? "activity:" + item.id : item.id
     }
 
+    /// Whether the transcript folds each stretch of work into one line.
+    private var groupsWork: Bool { !isNested && AgentStyle.current.toolCalls == .grouped }
+
     /// `typedNativeIDs` are the provider items typed items before `items` replace.
-    private func makeEntries(_ items: [AgentChatItem], turns: [AgentChatTurn], typedNativeIDs earlierTyped: Set<String> = []) -> [Entry] {
+    /// `grouping` nil follows the style; an open line's steps are built with it off.
+    private func makeEntries(_ items: [AgentChatItem], turns: [AgentChatTurn], typedNativeIDs earlierTyped: Set<String> = [],
+                             grouping: Bool? = nil) -> [Entry] {
+        let groups = grouping ?? groupsWork
         var userEnds: [String: Int] = [:]
         var answers: [String: Int] = [:]
         var nextUser = items.endIndex
@@ -906,12 +1032,6 @@ final class AgentTranscriptDocument: ThemedView {
             }
         }
         let itemIndices = Dictionary(uniqueKeysWithValues: items.enumerated().map { ($0.element.id, $0.offset) })
-        var toolCounts = [0]
-        var approvalCounts = [0]
-        for item in items {
-            toolCounts.append((toolCounts.last ?? 0) + (item.kind == .tool ? 1 : 0))
-            approvalCounts.append((approvalCounts.last ?? 0) + (item.kind == .approval && !item.isComplete ? 1 : 0))
-        }
         // Messages sent while the agent works join its turn, so a turn's answer is its
         // last one before the next turn starts, not before the next user message.
         let turnIDs = Set(turns.map(\.userItemID))
@@ -926,23 +1046,18 @@ final class AgentTranscriptDocument: ThemedView {
         var timestamps: [String: Date] = [:]
         var durations: [String: TimeInterval] = [:]
         var usages: [String: AgentTurnUsage] = [:]
-        var groups: [Int: (AgentChatTurn, Int)] = [:]
+        var turnsByUser: [String: AgentChatTurn] = [:]
         for turn in turns {
+            turnsByUser[turn.userItemID] = turn
             timestamps[turn.userItemID] = turn.startedAt
-            guard let endDate = turn.completedAt, let start = itemIndices[turn.userItemID],
-                  let answer = answers[turn.userItemID] else { continue }
-            if let turnAnswer = turnAnswers[turn.userItemID] {
-                timestamps[items[turnAnswer].id] = endDate
-                durations[items[turnAnswer].id] = turn.workingTime(at: endDate)
-                usages[items[turnAnswer].id] = turn.usage
-            }
-            guard answer > start + 1, toolCounts[answer] > toolCounts[start + 1],
-                  approvalCounts[answer] == approvalCounts[start + 1] else { continue }
-            groups[start + 1] = (turn, answer)
+            guard let endDate = turn.completedAt, let turnAnswer = turnAnswers[turn.userItemID] else { continue }
+            timestamps[items[turnAnswer].id] = endDate
+            durations[items[turnAnswer].id] = turn.workingTime(at: endDate)
+            usages[items[turnAnswer].id] = turn.usage
         }
         let runningUserIDs = Set(turns.filter { $0.completedAt == nil }.map(\.userItemID))
         var currentTurnIsRunning = false
-        // Each turn shows its newest todo list as a card; earlier updates are one line each.
+        // Each turn shows its newest todo list as a card; earlier updates are steps.
         // A provider's raw tool row for a todo or plan its typed card already shows is hidden.
         var newestTodos: Set<String> = []
         var typedNativeIDs = earlierTyped
@@ -961,44 +1076,77 @@ final class AgentTranscriptDocument: ThemedView {
             item.kind == .tool && typedNativeIDs.contains(item.id)
                 && item.tool?.name.map({ ["TodoWrite", "ExitPlanMode"].contains($0) }) == true
         }
-        func entry(for item: AgentChatItem) -> Entry {
+        func card(_ item: AgentChatItem) -> AgentTypedCardKind? {
             // A turn the agent began itself, or a report from an agent it started, opens with a note, not a message from the user.
             var card = item.isAutomaticTurn ? .notice : classifier.classify(item)
             if card == .todo, !newestTodos.contains(item.id) { card = nil }
+            return card
+        }
+        /// A step of a stretch of work: a call or a thought. Plans, the newest todo list,
+        /// errors, notices and compaction stand on their own, as the reader needs them.
+        func isStep(_ item: AgentChatItem) -> Bool { item.kind == .tool && card(item) == nil }
+        func entry(for item: AgentChatItem) -> Entry {
+            let card = card(item)
             return Entry(id: Self.entryID(for: item),
                          kind: card.map { .card($0) } ?? (item.kind == .tool ? .activity : .message),
                          items: [item], timestamp: timestamps[item.id], duration: durations[item.id],
                          showsResponseActions: !currentTurnIsRunning,
                          provider: card == .compaction || (card == nil && (item.kind == .user || item.kind == .approval)) ? provider : nil,
-                         usage: usages[item.id])
+                         usage: usages[item.id],
+                         related: item.kind == .approval ? item.interaction?.toolItemID.flatMap { itemIndices[$0] }.map { items[$0] }
+                            .flatMap { $0.kind == .tool ? $0 : nil } : nil)
         }
         var result: [Entry] = []
+        var currentTurn: AgentChatTurn?
+        /// When what came before the next stretch ended, where its time starts.
+        var previousEnd: Date?
         var index = 0
         while index < items.endIndex {
             let item = items[index]
-            if item.kind == .user { currentTurnIsRunning = runningUserIDs.contains(item.id) }
-            if let (turn, end) = groups[index] {
-                // Failures stay visible below the fold; every other card folds like a tool.
-                let work = items[index..<end]
-                // The turn's newest proposed plan stays visible below its summary, like a failure.
-                let plan = work.last { classifier.classify($0) == .plan }?.id
-                let visible = { (item: AgentChatItem) in self.classifier.classify(item)?.folds == false || item.id == plan }
-                let folded = work.filter { !visible($0) && !shadowed($0) }
-                let unanswered = turnAnswers[turn.userItemID] == nil
-                result.append(Entry(id: "work:" + turn.userItemID, kind: .work, items: folded, turn: turn,
-                                    duration: unanswered ? turn.completedAt.map { turn.workingTime(at: $0) } : nil))
-                result.append(contentsOf: work.filter(visible).map(entry(for:)))
+            if item.kind == .user, let turn = turnsByUser[item.id] {
+                currentTurn = turn
+                currentTurnIsRunning = runningUserIDs.contains(item.id)
+            } else if item.kind == .user, turnIDs.isEmpty || currentTurn == nil {
+                currentTurnIsRunning = false
+            }
+            // Everything the agent does between two pieces of prose is one line of work,
+            // where it happened, so the reading order stays true.
+            if groups, isStep(item) || shadowed(item) {
+                var end = index
+                while end < items.endIndex, isStep(items[end]) || shadowed(items[end]) { end += 1 }
+                let steps = items[index..<end].filter { !shadowed($0) }
                 index = end
+                guard let first = steps.first else { continue }
+                let ends = steps.compactMap { $0.tool?.completedAt ?? ($0.isComplete ? $0.updatedAt : nil) }
+                let starts = steps.compactMap { $0.tool?.startedAt ?? $0.createdAt }
+                let stretchEnd = ends.max()
+                result.append(Entry(id: "work:" + first.id, kind: .work, items: steps, turn: currentTurn,
+                                    workStart: previousEnd ?? starts.min(), workEnd: stretchEnd))
+                previousEnd = stretchEnd ?? previousEnd
                 continue
+            }
+            if item.kind == .user {
+                previousEnd = turnsByUser[item.id]?.startedAt ?? item.createdAt
+            } else {
+                previousEnd = item.updatedAt ?? item.createdAt ?? previousEnd
             }
             if !shadowed(item) { result.append(entry(for: item)) }
             index += 1
         }
-        // Only the newest turn can still be running, and its timer is always the
-        // conversation's last row, below messages sent while it works.
+        // Only the newest turn can still be running. Work at its end is its live line;
+        // anything else gets a line of its own at the very bottom, below messages sent
+        // while it works, that says it is thinking and how long the turn has taken.
         if let turn = turns.last, turn.completedAt == nil, itemIndices[turn.userItemID] != nil {
-            result.append(Entry(id: "working:" + turn.userItemID, kind: .working, items: [], turn: turn,
-                                activity: AgentWorkingRow.describe(providerActivity)))
+            let note = AgentWorkLineRow.describe(providerActivity)
+            if groups, let last = result.indices.last, result[last].kind == .work, result[last].turn?.userItemID == turn.userItemID {
+                result[last].live = true
+                result[last].activity = note
+            } else {
+                let tail = items.last
+                let thinking = tail.map { $0.kind == .approval ? false : $0.kind == .assistant || $0.kind == .tool ? $0.isComplete : true } ?? true
+                result.append(Entry(id: "working:" + turn.userItemID, kind: .working, items: [], turn: turn,
+                                    activity: note, thinking: thinking))
+            }
         }
         var foundAnswer = false
         for position in result.indices.reversed() {

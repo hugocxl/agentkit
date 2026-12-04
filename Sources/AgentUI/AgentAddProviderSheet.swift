@@ -1,20 +1,27 @@
 import AgentCore
 import AppKit
+import Combine
+import SwiftUI
 
-/// The Add Provider dialog in three steps: the kind of agent, the provider's label, ID and
-/// accent color, then how it runs and signs in. What the backend finds, such as the
+/// The Add Provider sheet: the kind of agent, then its name, ID and accent color when it
+/// needs them to stand apart, then how it runs and signs in, then the result: ready, or
+/// what is wrong and the action that fixes it. What the backend finds, such as the
 /// installed CLI and who it is signed in as, fills in and checks the form as it goes.
 /// Another provider of a kind gets a folder of its own, so it can sign in to another account.
+///
+/// It draws as the settings pages do, a grouped form of stock controls, so it reads as
+/// part of the same window.
 @MainActor
-final class AgentAddProviderSheet: AgentSheetWindow {
+final class AgentAddProviderSheet: ObservableObject {
     enum Step: Int, CaseIterable, Sendable {
-        case provider, identity, config
+        case provider, identity, config, done
 
         var title: String {
             switch self {
-            case .provider: "Provider"
-            case .identity: "Identity"
-            case .config: "Config"
+            case .provider: "Agent"
+            case .identity: "Name"
+            case .config: "Setup"
+            case .done: "Done"
             }
         }
     }
@@ -23,47 +30,54 @@ final class AgentAddProviderSheet: AgentSheetWindow {
 
     private let state: AgentProvidersState
     private var settings: AgentProviderSettings { state.settings }
-    private let kinds: [AgentChatProvider]
-    private let theme: AgentTheme
-    private let add: (AgentProviderConfig) -> Void
+    let kinds: [AgentChatProvider]
+    let theme: AgentTheme
+    /// Saves the provider; false when it can't be, with the reason from `addError`.
+    private let add: (AgentProviderConfig) -> Bool
+    /// Why the last add failed.
+    var addError: () -> String? = { nil }
+    /// Runs a sign-in command where the person can type, when no model follows the sign-in.
+    var runCommand: ((String) -> Void)?
+    /// Follows with the added provider once the result is dismissed, such as to open its page.
+    var finished: ((AgentProviderConfig) -> Void)?
+    /// The settings the provider is added to, which follow its checks and sign-in once added.
+    weak var model: AgentProvidersModel? {
+        didSet {
+            following = model?.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        }
+    }
+    private var following: AnyCancellable?
+    /// The provider added, which the result step describes.
+    @Published private(set) var added: AgentProviderConfig?
     /// The computer the provider is for, by name; nil for this Mac.
     private let computer: String?
-    /// Where the CLI runs, as the dialog words it, such as "this Mac".
-    private var place: String { computer ?? "this Mac" }
+    /// Where the CLI runs, as the sheet words it, such as "this Mac".
+    var place: String { computer ?? "this Mac" }
     /// Checks a provider on the backend; nil when it can't.
     private var probe: Probe?
-    private(set) var draft: AgentProviderDraft
-    private(set) var step = Step.provider
+    @Published private(set) var draft: AgentProviderDraft
+    @Published private(set) var step = Step.provider
+    /// Why the step can't go on, shown until the form changes.
+    @Published private(set) var error: String?
     /// CLIs found in this app's PATH and the usual install folders, by kind: what the
-    /// dialog shows until, or when, the backend can't say.
+    /// sheet shows until, or when, the backend can't say.
     private(set) var detected: [AgentChatProvider: String]
     /// What the backend found for each kind's CLI in its default setup.
-    private(set) var found: [AgentChatProvider: AgentProviderHealth] = [:]
+    @Published private(set) var found: [AgentChatProvider: AgentProviderHealth] = [:]
     /// What the backend found for the form as it stands.
-    private(set) var draftHealth: AgentProviderHealth?
+    @Published private(set) var draftHealth: AgentProviderHealth?
+    /// Whether the form is being checked now.
+    @Published private(set) var checkingDraft = false
     /// Each form checked so far, so going back to one doesn't wait for the backend again.
     private var checked: [AgentProviderConfig: AgentProviderHealth] = [:]
     private var draftProbe: Task<Void, Never>?
-
-    private let steps = NSStackView()
-    private let body = NSStackView()
-    private let errorLabel: NSTextField
-    let backButton = PillButton("Cancel")
-    let nextButton = PillButton("Next", style: .primary)
-    private(set) var tiles: [AgentChatProvider: AgentProviderTile] = [:]
-    private var swatches: [String: NSButton] = [:]
-    /// The config step's lines that follow what the backend finds, updated in place so typing isn't interrupted.
-    private let statusLabel: NSTextField
-    private let warningLabel: NSTextField
-    private let executableNote: NSTextField
-    private(set) weak var labelField: AgentInsetTextField?
-    private(set) weak var idField: AgentInsetTextField?
-    private(set) weak var executableField: AgentInsetTextField?
+    private(set) var window: NSWindow?
+    private weak var hostWindow: NSWindow?
 
     /// `detected` overrides the CLIs this Mac's folders hold, as tests do; nil looks for
     /// them unless `computer` names another one, whose backend alone can tell.
     init(state: AgentProvidersState, theme: AgentTheme, probe: Probe?, computer: String? = nil,
-                detected: [AgentChatProvider: String]? = nil, add: @escaping (AgentProviderConfig) -> Void) {
+         detected: [AgentChatProvider: String]? = nil, add: @escaping (AgentProviderConfig) -> Bool) {
         self.state = state
         self.theme = theme
         kinds = state.kinds
@@ -77,47 +91,38 @@ final class AgentAddProviderSheet: AgentSheetWindow {
             ?? state.kinds.first { !added.contains($0) && $0 != .acp } ?? state.kinds.first ?? .claude
         draft = AgentProviderDraft(kind: initial, settings: state.settings)
         draft.suggest(executable: detected[initial])
-        errorLabel = AgentDialogParts.note("", color: theme.danger)
-        statusLabel = AgentDialogParts.note("", color: theme.fgMuted)
-        warningLabel = AgentDialogParts.note("", color: theme.warning)
-        executableNote = AgentDialogParts.note("", color: theme.fgMuted)
-        let content = NSStackView()
-        super.init(content: content, width: 540, theme: theme)
-        content.orientation = .vertical
-        content.alignment = .leading
-        content.spacing = 14
-        steps.orientation = .horizontal
-        steps.spacing = 18
-        body.orientation = .vertical
-        body.alignment = .leading
-        body.spacing = 12
-        errorLabel.isHidden = true
-        let intro = state.settings.providers.isEmpty
-            ? "Choose the coding agent to use in conversations. AgentKit fills in what it finds on \(place); you can change any of it now or later."
-            : "Add another coding agent, or another account of one you already use, such as a work and a personal subscription."
-        nextButton.keyEquivalent = "\r"
-        let rows: [NSView] = [
-            AgentDialogParts.title("Add Provider"),
-            AgentDialogParts.note(intro, color: theme.fgMuted),
-            steps, body, errorLabel,
-            AgentDialogParts.buttons(trailing: [backButton, nextButton]),
-        ]
-        for row in rows {
-            content.addArrangedSubview(row)
-            row.translatesAutoresizingMaskIntoConstraints = false
-            row.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
-        }
-        backButton.onPress = { [weak self] in self?.back() }
-        nextButton.onPress = { [weak self] in self?.next() }
-        onCancel = { [weak self] in self?.dismiss() }
-        show(.provider)
         probeKinds()
     }
 
-    override func dismiss() {
+    // MARK: Showing
+
+    /// Shows the sheet on `window`, or alone when there is none.
+    func present(on window: NSWindow?) {
+        let host = NSHostingController(rootView: AgentAddProviderView(sheet: self))
+        host.sizingOptions = [.preferredContentSize]
+        let panel = AgentAddProviderPanel(contentViewController: host)
+        panel.styleMask = [.titled, .docModalWindow]
+        panel.title = "Add Provider"
+        panel.isReleasedWhenClosed = false
+        panel.appearance = window?.appearance ?? theme.nsAppearance
+        panel.onCancel = { [weak self] in self?.dismiss() }
+        self.window = panel
+        hostWindow = window
+        if let window {
+            window.beginSheet(panel)
+        } else {
+            panel.center()
+            panel.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    func dismiss() {
         draftProbe?.cancel()
         probe = nil
-        super.dismiss()
+        guard let window else { return }
+        self.window = nil
+        if let hostWindow { hostWindow.endSheet(window) } else { window.orderOut(nil) }
     }
 
     // MARK: Checking on the backend
@@ -131,7 +136,6 @@ final class AgentAddProviderSheet: AgentSheetWindow {
                 guard let self, self.probe != nil else { return }
                 guard let health else { return self.probeUnavailable() }
                 self.found[kind] = health
-                self.tiles[kind]?.detail = self.tileDetail(kind)
                 if kind == self.draft.kind { self.suggestFound() }
             }
         }
@@ -140,10 +144,7 @@ final class AgentAddProviderSheet: AgentSheetWindow {
     /// Fills in the executable the backend found for the draft's kind.
     private func suggestFound() {
         guard found[draft.kind] != nil else { return }
-        let before = draft.executable
         draft.suggest(executable: foundPath(draft.kind))
-        if draft.executable != before { executableField?.stringValue = draft.executable }
-        if step == .config { refreshFindings() }
     }
 
     /// Where the kind's CLI is: as the backend runs it, else as this app found it, as the
@@ -153,12 +154,12 @@ final class AgentAddProviderSheet: AgentSheetWindow {
         return detected[kind]
     }
 
-    /// A backend that can't check providers it hasn't saved: the dialog keeps to what it detects itself.
+    /// A backend that can't check providers it hasn't saved: the sheet keeps to what it detects itself.
     private func probeUnavailable() {
         probe = nil
         draftProbe?.cancel()
-        for (kind, tile) in tiles { tile.detail = tileDetail(kind) }
-        if step == .config { refreshFindings() }
+        checkingDraft = false
+        objectWillChange.send()
     }
 
     /// Checks the form as it stands after a pause in typing.
@@ -170,283 +171,209 @@ final class AgentAddProviderSheet: AgentSheetWindow {
         config.name = nil
         config.accentColor = nil
         draftHealth = checked[config]
-        guard let probe, draftHealth == nil, draft.kind.spec.executable != nil, draft.configError() == nil,
-              (try? config.validate()) != nil else { return refreshFindings() }
+        checkingDraft = false
+        guard let probe, draftHealth == nil, draft.configError() == nil, (try? config.validate()) != nil else { return }
+        checkingDraft = true
         draftProbe = Task { [weak self] in
             try? await Task.sleep(for: delay)
             guard !Task.isCancelled else { return }
             let health = await probe(config)
             guard !Task.isCancelled, let self, self.probe != nil else { return }
             self.draftProbe = nil
+            self.checkingDraft = false
             guard let health else { return self.probeUnavailable() }
             self.checked[config] = health
             self.draftHealth = health
-            self.refreshFindings()
+            if self.step == .done { self.announceResult() }
         }
-        refreshFindings()
     }
 
     // MARK: Steps
 
+    /// Whether the form asks for a name: for another account of a kind already added, which
+    /// needs one to tell them apart, and for a custom agent, which has no name of its own.
+    var needsIdentity: Bool { draft.kind == .acp || !draft.siblings(settings).isEmpty }
+
+    /// The steps before the result.
+    var shownSteps: [Step] { [.provider] + (needsIdentity ? [.identity] : []) + [.config] }
+
     private func show(_ next: Step) {
         step = next
-        errorLabel.isHidden = true
-        backButton.title = step == .provider ? "Cancel" : "Back"
-        nextButton.title = step == .config ? "Add Provider" : "Next"
-        steps.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        for item in Step.allCases {
-            let done = item.rawValue < step.rawValue
-            let label = makeLabel("\(done ? "✓" : String(item.rawValue + 1))  \(item.title)",
-                                  font: item == step ? AppFont.bodyMedium : AppFont.body,
-                                  color: item == step ? theme.fg : theme.fgMuted)
-            steps.addArrangedSubview(label)
-        }
-        body.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        let views: [NSView]
-        switch step {
-        case .provider: views = providerStep()
-        case .identity: views = identityStep()
-        case .config: views = configStep()
-        }
-        for view in views {
-            body.addArrangedSubview(view)
-            view.translatesAutoresizingMaskIntoConstraints = false
-            view.widthAnchor.constraint(equalTo: body.widthAnchor).isActive = true
-        }
+        error = nil
         if step == .config { checkDraft(after: .zero) }
-        fitContent()
+        if step == .done { announceResult() }
     }
 
     func back() {
-        guard let previous = Step(rawValue: step.rawValue - 1) else { return dismiss() }
-        show(previous)
+        let list = shownSteps
+        guard let index = list.firstIndex(of: step), index > 0 else { return dismiss() }
+        show(list[index - 1])
     }
 
     func next() {
         switch step {
         case .provider:
-            show(.identity)
+            show(needsIdentity ? .identity : .config)
         case .identity:
             if let error = draft.identityError(settings) { return fail(error) }
             show(.config)
         case .config:
             if let error = draft.configError() ?? draft.identityError(settings) { return fail(error) }
             let config = draft.config
+            guard add(config) else { return fail(addError() ?? "The provider couldn't be added.") }
+            added = config
+            show(.done)
+        case .done:
+            // A sign-in under way goes on; the provider's page shows it to the end.
             dismiss()
-            add(config)
+            if let added { finished?(added) }
+        }
+    }
+
+    /// The default button's title.
+    var nextTitle: String {
+        switch step {
+        case .provider, .identity: "Next"
+        case .config: "Add Provider"
+        case .done: "Done"
         }
     }
 
     private func fail(_ message: String) {
-        errorLabel.stringValue = message
-        errorLabel.isHidden = false
-        fitContent()
+        error = message
     }
 
-    // MARK: Provider
+    // MARK: Result
 
-    private func providerStep() -> [NSView] {
-        tiles = [:]
-        var rows: [NSView] = []
-        for pair in stride(from: 0, to: kinds.count, by: 2).map({ Array(kinds[$0 ..< min($0 + 2, kinds.count)]) }) {
-            let views: [NSView] = pair.map(tile)
-            let row = NSStackView(views: views)
-            row.distribution = .fillEqually
-            row.spacing = 10
-            if views.count == 1 { row.addArrangedSubview(NSView()) }
-            rows.append(row)
+    /// What the added provider can do now, as its page shows it, with the action that fixes
+    /// it: the settings' own view once they have checked it, else the form's last check.
+    var result: AgentProviderStatusPresentation? {
+        guard let added else { return nil }
+        if let model, model.health(added.id) != nil || model.signIns[added.id] != nil, let status = model.presentation(added.id) {
+            return status
         }
-        let grid = AgentDialogParts.column(rows, spacing: 10)
-        return [grid, AgentDialogParts.note("Pick one you already added to connect another account, such as a second Claude subscription.",
-                                            color: theme.fgMuted)]
+        if draftProbe != nil { return AgentProviderSummary.presentation(added, health: nil) }
+        guard var health = draftHealth else {
+            return .init(level: .pending, title: "Added", detail: "AgentKit checks it in a moment; its page shows what it finds.")
+        }
+        health.provider = added.id
+        return AgentProviderSummary.presentation(added, health: health)
     }
 
-    private func tile(_ kind: AgentChatProvider) -> AgentProviderTile {
-        let title = kind.spec.vendor.map { "\(kind.name)  ·  \($0)" } ?? kind.name
-        let tile = AgentProviderTile(kind: kind, title: title, image: AgentLogo.image(for: kind, theme: theme), theme: theme)
-        tile.detail = tileDetail(kind)
-        tile.isSelected = kind == draft.kind
-        tile.onPick = { [weak self] kind in self?.choose(kind) }
-        tiles[kind] = tile
-        return tile
+    /// The result's headline, such as "Claude Code is ready".
+    var resultTitle: String {
+        guard let added, let result else { return "" }
+        switch result.level {
+        case .ready: return "\(added.title) is ready"
+        case .attention: return "\(added.title) is ready, and an update is available"
+        case .pending:
+            if model?.signIns[added.id] != nil { return "\(added.title) was added. \(result.title)" }
+            return result.isBusy ? "\(added.title) was added. Checking it…" : "\(added.title) was added"
+        case .blocked, .off: return "\(added.title) was added, but it can't start yet"
+        }
     }
 
-    /// The line under a kind's name: whether it is added already and what was found of its CLI.
-    func tileDetail(_ kind: AgentChatProvider) -> String {
+    /// The line under the headline: why, and what to do, without repeating the headline.
+    var resultDetail: String {
+        guard let result else { return "" }
+        if result.level == .ready || result.level == .pending || result.detail.isEmpty { return result.detail }
+        return "\(result.title). \(result.detail)"
+    }
+
+    /// What happens after Done, given the result's action.
+    var resultNext: String {
+        if let added, model?.signIns[added.id]?.phase == .waiting {
+            return "Done closes this; its settings, which open next, keep following the sign-in."
+        }
+        return switch result?.action {
+        case .signIn: "Sign in now, or later from its settings, which open next."
+        case .install: "Its settings open next. Choose Install there."
+        case .update: "Its settings open next. Choose Update there."
+        case .checkAgain: "Its settings open next. Fix the command or variables there; it is checked again as you change them."
+        case .turnOn, nil: "Its settings open next. You can change anything there later."
+        }
+    }
+
+    /// The sign-in the result offers: its command as the form's check found it.
+    var resultSignInCommand: String? {
+        guard let added else { return nil }
+        return model?.signInCommand(added.id) ?? draftHealth?.signInCommand
+    }
+
+    /// Runs the added provider's sign-in; the settings follow it to the end when they have it.
+    func signIn() {
+        guard let added, let command = resultSignInCommand else { return }
+        if let model, model.signIn(added.id, command: command) { return }
+        runCommand?(command)
+    }
+
+    private func announceResult() {
+        guard let result, let window else { return }
+        NSAccessibility.post(element: window, notification: .announcementRequested,
+                             userInfo: [.announcement: "\(resultTitle). \(result.detail)", .priority: NSAccessibilityPriorityLevel.high.rawValue])
+    }
+
+    // MARK: Agent
+
+    /// The line beside a kind: whether it is added already and what was found of its CLI.
+    func kindDetail(_ kind: AgentChatProvider) -> String {
         AgentProviderSummary.kind(kind, settings: settings, found: found[kind], detected: detected[kind] != nil, checking: probe != nil)
     }
 
     func choose(_ kind: AgentChatProvider) {
-        if kind != draft.kind {
-            draft.reset(kind, settings: settings)
-            draftHealth = nil
-            draft.suggest(executable: foundPath(kind))
-        }
-        for (other, tile) in tiles { tile.isSelected = other == kind }
+        guard kind != draft.kind else { return }
+        draft.reset(kind, settings: settings)
+        draftHealth = nil
+        error = nil
+        draft.suggest(executable: foundPath(kind))
     }
 
-    // MARK: Identity
+    // MARK: Name
 
-    private func identityStep() -> [NSView] {
-        let others = draft.siblings(settings)
-        let label = AgentInsetTextField(value: draft.label, placeholder: others.isEmpty ? draft.kind.name : "e.g. Work or Personal", label: "Label")
-        let id = AgentInsetTextField(value: draft.id, placeholder: draft.kind.rawValue, label: "ID", monospaced: true)
-        label.onChange = { [weak self, weak id] text in
-            guard let self else { return }
-            draft.setLabel(text, settings: settings)
-            if !draft.idEdited { id?.stringValue = draft.id }
-        }
-        id.onChange = { [weak self] text in
-            self?.draft.id = text
-            self?.draft.idEdited = true
-        }
-        labelField = label
-        idField = id
-        initialFirstResponder = label.field
-        let labelNote = others.isEmpty
-            ? "Shown in the model menu and usage. Empty shows “\(draft.kind.name)”."
-            : "You already have \(Self.list(others.map { "“\($0.title)”" })). A label, such as Work or Personal, tells the accounts apart in the model menu and usage."
-        return [
-            AgentDialogParts.field("Label", label, color: theme.fgMuted),
-            AgentDialogParts.note(labelNote, color: theme.fgMuted),
-            AgentDialogParts.field("ID", id, color: theme.fgMuted),
-            AgentDialogParts.note("Letters, digits, “-” or “_”. Conversations keep it, so it can't change later.", color: theme.fgMuted),
-            AgentDialogParts.field("Accent color", accentPicker(), color: theme.fgMuted),
-            AgentDialogParts.note(others.isEmpty ? "Optional dot beside the provider's logo, to tell accounts apart."
-                                                 : "A dot beside the logo, so you can tell this account from the others at a glance.",
-                                  color: theme.fgMuted),
-        ]
+    func setLabel(_ text: String) {
+        draft.setLabel(text, settings: settings)
+        error = nil
     }
 
-    private func accentPicker() -> NSView {
-        swatches = [:]
-        let none = swatch(nil)
-        let row = AgentDialogParts.row([none] + AgentProviderConfig.accentColors.map { swatch($0) }, spacing: 8)
-        return AgentDialogParts.row([row, AgentDialogParts.spacer()])
+    func setID(_ text: String) {
+        draft.id = text
+        draft.idEdited = true
+        error = nil
     }
 
-    private func swatch(_ hex: String?) -> NSButton {
-        let button = NSButton(title: "", target: self, action: #selector(accentPicked(_:)))
-        button.isBordered = false
-        button.wantsLayer = true
-        button.layer?.cornerRadius = 11
-        button.identifier = NSUserInterfaceItemIdentifier(hex ?? "")
-        button.setAccessibilityLabel(hex.map { "Accent \($0)" } ?? "No accent color")
-        button.toolTip = hex == nil ? "None" : nil
-        button.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([button.widthAnchor.constraint(equalToConstant: 22), button.heightAnchor.constraint(equalToConstant: 22)])
-        swatches[hex ?? ""] = button
-        styleSwatch(button, hex: hex)
-        return button
-    }
+    func chooseAccent(_ hex: String?) { draft.accentColor = hex }
 
-    private func styleSwatch(_ button: NSButton, hex: String?) {
-        let selected = hex == draft.accentColor
-        button.layer?.backgroundColor = hex.flatMap(RGBColor.init(hex:))?.nsColor.cgColor ?? theme.rowFill.cgColor
-        button.layer?.borderWidth = selected ? 2 : 1
-        button.layer?.borderColor = (selected ? theme.fg : theme.rowBorder).cgColor
-        button.setAccessibilityValue(selected ? "selected" : nil)
-    }
+    /// The providers of this kind already added, as the name step lists them.
+    var siblings: [AgentProviderConfig] { draft.siblings(settings) }
 
-    @objc private func accentPicked(_ sender: NSButton) {
-        let raw = sender.identifier?.rawValue ?? ""
-        chooseAccent(raw.isEmpty ? nil : raw)
-    }
+    // MARK: Setup
 
-    func chooseAccent(_ hex: String?) {
-        draft.accentColor = hex
-        for (key, button) in swatches { styleSwatch(button, hex: key.isEmpty ? nil : key) }
+    func setHome(_ text: String) { edit { $0.home = text } }
+    func setShadowHome(_ text: String) { edit { $0.shadowHome = text } }
+    func setExecutable(_ text: String) { edit { $0.executable = text } }
+    func setArguments(_ text: String) {
+        draft.arguments = text
+        error = nil
     }
+    func setAPIKeyVariable(_ name: String) { edit { $0.apiKeyVariable = name } }
+    func setAPIKey(_ text: String) { edit { $0.apiKey = text } }
 
-    // MARK: Config
-
-    private func configStep() -> [NSView] {
-        let spec = draft.kind.spec
-        var views: [NSView] = []
-        if spec.executable != nil { views.append(statusLabel) }
-        if !spec.apiKeyVariables.isEmpty { views += signIn(spec) }
-        if let variable = spec.homeVariable {
-            let home = AgentInsetTextField(value: draft.home, placeholder: spec.defaultHome ?? "", label: "\(variable) folder", monospaced: true)
-            home.onChange = edit { $0.home = $1 }
-            views += [AgentDialogParts.field("\(variable) folder", home, color: theme.fgMuted),
-                      AgentDialogParts.note(draft.kind == .codex
-                        ? "The shared Codex folder, with its settings and conversations. Empty uses \(spec.defaultHome ?? "Codex's own")."
-                        : "Where it keeps its sign-in, settings and conversations. Empty uses \(spec.defaultHome ?? "its default"); "
-                          + "a folder of its own signs in to another account.", color: theme.fgMuted)]
-        }
-        if draft.kind == .codex {
-            let shadow = AgentInsetTextField(value: draft.shadowHome, placeholder: "e.g. ~/.codex-agentkit/personal", label: "Account folder", monospaced: true)
-            shadow.onChange = edit { $0.shadowHome = $1 }
-            views += [AgentDialogParts.field("Account folder", shadow, color: theme.fgMuted),
-                      AgentDialogParts.note("Keeps this account's sign-in apart while sharing conversations, skills and settings "
-                                            + "with the Codex folder. Empty signs in to the Codex folder itself.", color: theme.fgMuted)]
-        }
-        views.append(warningLabel)
-        let executable = AgentInsetTextField(value: draft.executable, placeholder: spec.executable ?? "e.g. qwen", label: "Executable", monospaced: true)
-        executable.onChange = edit { $0.executable = $1 }
-        executableField = executable
-        views += [AgentDialogParts.field("Executable", executable, color: theme.fgMuted), executableNote]
-        let arguments = AgentInsetTextField(value: draft.arguments, placeholder: spec.argumentsExample ?? "", label: "Launch arguments", monospaced: true)
-        arguments.onChange = { [weak self] in self?.draft.arguments = $0 }
-        views += [AgentDialogParts.field("Launch arguments", arguments, color: theme.fgMuted),
-                  AgentDialogParts.note(AgentProviderSummary.arguments(draft.kind), color: theme.fgMuted)]
-        return views
-    }
+    func useAPIKey(_ on: Bool) { edit { $0.useAPIKey = on } }
 
     /// Applies a field's edit, then checks the form again.
-    private func edit(_ change: @escaping (inout AgentProviderDraft, String) -> Void) -> (String) -> Void {
-        { [weak self] text in
-            guard let self else { return }
-            change(&draft, text)
-            checkDraft()
-        }
+    private func edit(_ change: (inout AgentProviderDraft) -> Void) {
+        change(&draft)
+        error = nil
+        checkDraft()
     }
 
-    private func signIn(_ spec: AgentProviderSpec) -> [NSView] {
-        let account = spec.signInCommand.map { "Account (\($0))" } ?? "Account"
-        let method = PopUp(items: [PopUp.Item(id: "account", title: account), PopUp.Item(id: "key", title: "API key")],
-                           selected: draft.useAPIKey ? "key" : "account", label: "Sign-in method")
-        method.onChange = { [weak self] id in self?.useAPIKey(id == "key") }
-        let perMac = spec.homeVariable == nil
-            ? " \(draft.kind.name) keeps one account sign-in per Mac, so another account needs an API key." : ""
-        var views: [NSView] = [AgentDialogParts.field("Sign-in method", AgentDialogParts.row([method, AgentDialogParts.spacer()]), color: theme.fgMuted),
-                               AgentDialogParts.note("An account uses its subscription; an API key bills usage to the key.\(perMac)", color: theme.fgMuted)]
-        guard draft.useAPIKey else { return views }
-        if spec.apiKeyVariables.count > 1 {
-            let variable = PopUp(items: spec.apiKeyVariables.map { PopUp.Item(id: $0, title: $0) }, selected: draft.apiKeyVariable, label: "Key variable")
-            variable.onChange = { [weak self] in self?.draft.apiKeyVariable = $0 }
-            views.append(AgentDialogParts.field("Variable", AgentDialogParts.row([variable, AgentDialogParts.spacer()]), color: theme.fgMuted))
-        }
-        let key = AgentInsetSecureField(placeholder: draft.apiKeyVariable, label: "API key")
-        key.stringValue = draft.apiKey
-        let changeKey = edit { $0.apiKey = $1 }
-        key.onChange = { [weak key] in changeKey(key?.stringValue ?? "") }
-        views += [AgentDialogParts.field("API key", key, color: theme.fgMuted),
-                  AgentDialogParts.note("Saved as \(draft.apiKeyVariable) under the provider's variables, in plain text on \(place).", color: theme.fgMuted)]
-        return views
-    }
+    /// What a check of the form found, and whether that is a problem.
+    var findings: (text: String, problem: Bool) { draft.status(health: draftHealth, checking: checkingDraft) }
 
-    func useAPIKey(_ on: Bool) {
-        draft.useAPIKey = on
-        show(.config)
-    }
+    /// Why the form may not be the separate account it is meant to be, or nil.
+    var warning: String? { draft.warning(health: draftHealth, state: state) }
 
-    // MARK: Findings
-
-    /// Updates the lines that follow what the backend found for the form.
-    private func refreshFindings() {
-        let status = draft.status(health: draftHealth, checking: draftProbe != nil)
-        statusLabel.stringValue = status.text
-        statusLabel.textColor = status.problem ? theme.warning : theme.fgMuted
-        statusLabel.isHidden = status.text.isEmpty
-        let warning = draft.warning(health: draftHealth, state: state)
-        warningLabel.stringValue = warning ?? ""
-        warningLabel.isHidden = warning == nil
-        executableNote.stringValue = executableDescription()
-        fitContent()
-    }
-
-    private func executableDescription() -> String {
+    var executableDescription: String {
         let spec = draft.kind.spec
         guard let name = spec.executable else { return "The agent to run: a command on PATH, or a full path." }
         let typed = draft.executable.trimmingCharacters(in: .whitespaces)
@@ -463,81 +390,388 @@ final class AgentAddProviderSheet: AgentSheetWindow {
     }
 }
 
-/// One kind of agent in the dialog's first step: its logo, name and what was found of it.
-@MainActor
-final class AgentProviderTile: NSControl {
-    let kind: AgentChatProvider
-    var onPick: ((AgentChatProvider) -> Void)?
-    var isSelected = false { didSet { restyle() } }
-    var detail: String {
-        get { detailLabel.stringValue }
-        set {
-            detailLabel.stringValue = newValue
-            detailLabel.toolTip = newValue
-            setAccessibilityValue(isSelected ? "selected" : newValue)
+/// The sheet's window, which Escape closes as Cancel does.
+private final class AgentAddProviderPanel: NSPanel {
+    var onCancel: (() -> Void)?
+    override func cancelOperation(_ sender: Any?) { onCancel?() }
+    override var canBecomeKey: Bool { true }
+}
+
+// MARK: The sheet's views
+
+struct AgentAddProviderView: View {
+    @ObservedObject var sheet: AgentAddProviderSheet
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Form { content }
+                .formStyle(.grouped)
+                .scrollContentBackground(.hidden)
+            Divider()
+            buttons
+        }
+        .frame(width: 560, height: height)
+        // The sheet's own color under the form, as its window draws it, so a snapshot of
+        // the content alone, as tests take, reads the same.
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    /// Each step's height: the agents' list and the setup fields need room, the result less.
+    private var height: CGFloat {
+        switch sheet.step {
+        case .provider: 600
+        case .identity: 440
+        case .config: 600
+        case .done: 300
         }
     }
 
-    private let theme: AgentTheme
-    private let titleLabel: NSTextField
-    private let detailLabel: NSTextField
-
-    init(kind: AgentChatProvider, title: String, image: NSImage?, theme: AgentTheme) {
-        self.kind = kind
-        self.theme = theme
-        titleLabel = makeLabel(title, font: AppFont.body)
-        detailLabel = makeLabel("", font: AppFont.footnote, color: theme.fgMuted)
-        super.init(frame: .zero)
-        wantsLayer = true
-        layer?.cornerRadius = 8
-        layer?.borderWidth = 1
-        let logo = NSImageView()
-        logo.image = image
-        logo.imageScaling = .scaleProportionallyUpOrDown
-        for label in [titleLabel, detailLabel] {
-            label.lineBreakMode = .byTruncatingTail
-            label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    private var header: some View {
+        HStack(alignment: .firstTextBaseline) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(heading).font(.title3.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Text(AgentMarkdownText.attributed(intro)).font(.subheadline).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 12)
+            if let index = sheet.shownSteps.firstIndex(of: sheet.step), sheet.shownSteps.count > 1 {
+                Text("Step \(index + 1) of \(sheet.shownSteps.count)").font(.subheadline).foregroundStyle(.secondary)
+                    .accessibilityLabel("Step \(index + 1) of \(sheet.shownSteps.count), \(sheet.step.title)")
+            }
         }
-        let text = NSStackView(views: [titleLabel, detailLabel])
-        text.orientation = .vertical
-        text.alignment = .leading
-        text.spacing = 1
-        let row = NSStackView(views: [logo, text])
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 10
-        row.edgeInsets = NSEdgeInsets(top: 0, left: 12, bottom: 0, right: 10)
-        row.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(row)
-        row.pinEdges(to: self)
-        logo.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            logo.widthAnchor.constraint(equalToConstant: 20), logo.heightAnchor.constraint(equalToConstant: 20),
-            heightAnchor.constraint(equalToConstant: 48),
-        ])
-        setAccessibilityElement(true)
-        setAccessibilityRole(.radioButton)
-        setAccessibilityLabel(kind.name)
-        restyle()
+        .padding(.horizontal, 20)
+        .padding(.top, 20)
     }
 
-    required init?(coder: NSCoder) { nil }
-
-    override var acceptsFirstResponder: Bool { true }
-    override func mouseDown(with event: NSEvent) { onPick?(kind) }
-    override func keyDown(with event: NSEvent) {
-        if event.charactersIgnoringModifiers == " " { onPick?(kind) } else { super.keyDown(with: event) }
-    }
-    override func accessibilityPerformPress() -> Bool {
-        onPick?(kind)
-        return true
+    private var heading: String {
+        switch sheet.step {
+        case .provider: "Add Provider"
+        case .identity: sheet.draft.kind == .acp ? "Name the Agent" : "Name This Account"
+        case .config: "Set Up \(sheet.draft.kind == .acp ? (sheet.draft.label.isEmpty ? "the Agent" : sheet.draft.label) : sheet.draft.kind.name)"
+        case .done: "Provider Added"
+        }
     }
 
-    private func restyle() {
-        layer?.backgroundColor = (isSelected ? theme.accentSoft : theme.rowFill).cgColor
-        layer?.borderColor = (isSelected ? theme.accent : theme.rowBorder).cgColor
-        titleLabel.textColor = theme.fg
-        setAccessibilityValue(isSelected ? "selected" : detailLabel.stringValue)
+    private var intro: String {
+        switch sheet.step {
+        case .provider:
+            "Choose a coding agent. Choose one you already added to connect another account, such as a work subscription."
+        case .identity:
+            sheet.siblings.isEmpty
+                ? "Shown in the model menu and on conversations."
+                : "You already have \(AgentAddProviderSheet.list(sheet.siblings.map { "“\($0.title)”" })). A name, such as Work or Personal, tells the accounts apart."
+        case .config:
+            "AgentKit filled in what it found on \(sheet.place). You can change any of it later in its settings."
+        case .done:
+            ""
+        }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        switch sheet.step {
+        case .provider: AgentAddProviderKinds(sheet: sheet)
+        case .identity: AgentAddProviderIdentity(sheet: sheet)
+        case .config: AgentAddProviderSetup(sheet: sheet)
+        case .done: AgentAddProviderResult(sheet: sheet)
+        }
+    }
+
+    private var buttons: some View {
+        HStack(spacing: 8) {
+            if sheet.step != .done {
+                Button("Cancel") { sheet.dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+            Spacer()
+            if sheet.step != .done, sheet.step != .provider {
+                Button("Back") { sheet.back() }
+            }
+            Button(sheet.nextTitle) { sheet.next() }
+                .keyboardShortcut(.defaultAction)
+        }
+        .controlSize(.large)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+    }
+}
+
+/// The first step: every kind of agent, with whether its CLI is here and whether one is added.
+private struct AgentAddProviderKinds: View {
+    @ObservedObject var sheet: AgentAddProviderSheet
+
+    var body: some View {
+        Section {
+            ForEach(sheet.kinds, id: \.self) { kind in
+                let selected = kind == sheet.draft.kind
+                Button { sheet.choose(kind) } label: {
+                    HStack(spacing: 10) {
+                        if let image = AgentLogo.image(for: kind, theme: sheet.theme) {
+                            Image(nsImage: image).resizable().frame(width: 24, height: 24).accessibilityHidden(true)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(kind.name)
+                            Text(kind == .acp ? "Any Agent Client Protocol agent" : kind.spec.vendor ?? "")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 8)
+                        if kind != .acp {
+                            Text(sheet.kindDetail(kind)).font(.subheadline).foregroundStyle(.secondary)
+                                .lineLimit(1).truncationMode(.middle)
+                        }
+                        Image(systemName: "checkmark").font(.body.weight(.semibold)).foregroundStyle(Color.accentColor)
+                            .opacity(selected ? 1 : 0)
+                            .accessibilityHidden(true)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(kind.name)
+                .accessibilityValue(kind == .acp ? "Any Agent Client Protocol agent" : sheet.kindDetail(kind))
+                .accessibilityAddTraits(selected ? [.isSelected] : [])
+            }
+        }
+    }
+}
+
+/// The name step: the name, the ID it derives, and an accent color.
+private struct AgentAddProviderIdentity: View {
+    @ObservedObject var sheet: AgentAddProviderSheet
+
+    var body: some View {
+        Section {
+            LabeledContent("Name") {
+                TextField("Name", text: Binding(get: { sheet.draft.label }, set: { sheet.setLabel($0) }),
+                          prompt: Text(sheet.siblings.isEmpty ? sheet.draft.kind.name : "e.g. Work or Personal"))
+                    .textFieldStyle(.roundedBorder).labelsHidden().multilineTextAlignment(.leading)
+            }
+            LabeledContent("ID") {
+                TextField("ID", text: Binding(get: { sheet.draft.id }, set: { sheet.setID($0) }), prompt: Text(sheet.draft.kind.rawValue))
+                    .textFieldStyle(.roundedBorder).labelsHidden().multilineTextAlignment(.leading).font(.body.monospaced())
+            }
+            LabeledContent("Accent color") {
+                AgentAccentChoices(selected: sheet.draft.accentColor) { sheet.chooseAccent($0) }
+            }
+        } footer: {
+            AgentAddProviderFooter(error: sheet.error,
+                                   note: "The ID has letters, digits, “-” or “_”, and can't change later. The color marks the logo in the model menu.")
+        }
+    }
+}
+
+/// Preset accent colors as round swatches, with None first.
+struct AgentAccentChoices: View {
+    let selected: String?
+    let choose: (String?) -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            swatch(nil)
+            ForEach(AgentProviderConfig.accentColors, id: \.self) { swatch($0) }
+        }
+    }
+
+    private func swatch(_ hex: String?) -> some View {
+        let on = selected?.uppercased() == hex?.uppercased()
+        return Button { choose(hex) } label: {
+            ZStack {
+                if let color = hex.flatMap(RGBColor.init(hex:)) {
+                    Circle().fill(Color(nsColor: color.nsColor))
+                } else {
+                    Circle().strokeBorder(Color.secondary.opacity(0.6), lineWidth: 1)
+                    Image(systemName: "line.diagonal").font(.system(size: 10, weight: .semibold)).foregroundStyle(Color(nsColor: .systemRed))
+                }
+            }
+            .frame(width: 18, height: 18)
+            .padding(2)
+            .overlay(Circle().strokeBorder(on ? Color.primary.opacity(0.7) : .clear, lineWidth: 1.5))
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help(hex == nil ? "No color" : hex ?? "")
+        .accessibilityLabel(hex.map { AgentAccentChoices.name($0) } ?? "No color")
+        .accessibilityAddTraits(on ? [.isSelected] : [])
+    }
+
+    /// The preset colors by name, for VoiceOver.
+    static func name(_ hex: String) -> String {
+        let names = ["#F2701B": "Orange", "#E5484D": "Red", "#D6409F": "Pink", "#8E4BF2": "Purple",
+                     "#1F6FEB": "Blue", "#1E9AA0": "Teal", "#2FA84A": "Green", "#F29D1B": "Yellow"]
+        return names[hex.uppercased()] ?? hex
+    }
+}
+
+/// The setup step: what was found, how it signs in, its folders and its command.
+private struct AgentAddProviderSetup: View {
+    @ObservedObject var sheet: AgentAddProviderSheet
+
+    var body: some View {
+        let spec = sheet.draft.kind.spec
+        let findings = sheet.findings
+        if !findings.text.isEmpty || sheet.warning != nil {
+            Section {
+                if !findings.text.isEmpty {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        if sheet.checkingDraft {
+                            ProgressView().controlSize(.mini).accessibilityHidden(true)
+                        } else {
+                            Image(systemName: findings.problem ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                                .foregroundStyle(findings.problem ? Color(nsColor: .systemOrange) : Color(nsColor: .systemGreen))
+                                .accessibilityHidden(true)
+                        }
+                        Text(AgentMarkdownText.attributed(findings.text)).fixedSize(horizontal: false, vertical: true)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+                if let warning = sheet.warning {
+                    Label { Text(warning).fixedSize(horizontal: false, vertical: true) } icon: {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Color(nsColor: .systemOrange))
+                    }
+                }
+            }
+        }
+        if !spec.apiKeyVariables.isEmpty {
+            Section {
+                Picker("Sign in with", selection: Binding(get: { sheet.draft.useAPIKey }, set: { sheet.useAPIKey($0) })) {
+                    Text(spec.signInCommand.map { "Account (\($0))" } ?? "Account").tag(false)
+                    Text("API key").tag(true)
+                }
+                if sheet.draft.useAPIKey {
+                    if spec.apiKeyVariables.count > 1 {
+                        Picker("Variable", selection: Binding(get: { sheet.draft.apiKeyVariable }, set: { sheet.setAPIKeyVariable($0) })) {
+                            ForEach(spec.apiKeyVariables, id: \.self) { Text($0).tag($0) }
+                        }
+                    }
+                    LabeledContent("API key") {
+                        SecureField("API key", text: Binding(get: { sheet.draft.apiKey }, set: { sheet.setAPIKey($0) }),
+                                    prompt: Text(sheet.draft.apiKeyVariable))
+                            .textFieldStyle(.roundedBorder).labelsHidden().multilineTextAlignment(.leading)
+                    }
+                }
+            } footer: {
+                AgentSettingsNote(sheet.draft.useAPIKey
+                    ? "Usage is billed to the key, saved as \(sheet.draft.apiKeyVariable) in plain text on \(sheet.place)."
+                    : spec.homeVariable == nil
+                        ? "An account uses its subscription. \(sheet.draft.kind.name) keeps one per Mac, so another account needs an API key."
+                        : "An account uses its subscription; an API key bills usage to the key.")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        if let variable = spec.homeVariable {
+            Section {
+                LabeledContent(sheet.draft.kind == .codex ? "Codex folder" : "Config folder") {
+                    TextField("\(variable) folder", text: Binding(get: { sheet.draft.home }, set: { sheet.setHome($0) }),
+                              prompt: Text(spec.defaultHome ?? ""))
+                        .textFieldStyle(.roundedBorder).labelsHidden().multilineTextAlignment(.leading).font(.body.monospaced())
+                }
+                if sheet.draft.kind == .codex {
+                    LabeledContent("Account folder") {
+                        TextField("Account folder", text: Binding(get: { sheet.draft.shadowHome }, set: { sheet.setShadowHome($0) }),
+                                  prompt: Text("e.g. ~/.codex-agentkit/personal"))
+                            .textFieldStyle(.roundedBorder).labelsHidden().multilineTextAlignment(.leading).font(.body.monospaced())
+                    }
+                }
+            } footer: {
+                AgentSettingsNote(sheet.draft.kind == .codex
+                    ? "The account folder keeps this sign-in apart while sharing conversations and settings with the Codex folder."
+                    : "Sets \(variable): where it keeps its sign-in and conversations. A folder of its own signs in to another account.")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        Section {
+            LabeledContent("Command") {
+                TextField("Command", text: Binding(get: { sheet.draft.executable }, set: { sheet.setExecutable($0) }),
+                          prompt: Text(spec.executable ?? "e.g. qwen"))
+                    .textFieldStyle(.roundedBorder).labelsHidden().multilineTextAlignment(.leading).font(.body.monospaced())
+            }
+            LabeledContent("Launch arguments") {
+                TextField("Launch arguments", text: Binding(get: { sheet.draft.arguments }, set: { sheet.setArguments($0) }),
+                          prompt: Text(spec.argumentsExample ?? ""))
+                    .textFieldStyle(.roundedBorder).labelsHidden().multilineTextAlignment(.leading).font(.body.monospaced())
+            }
+        } footer: {
+            AgentAddProviderFooter(error: sheet.error, note: "\(sheet.executableDescription) \(AgentProviderSummary.arguments(sheet.draft.kind))")
+        }
+    }
+}
+
+/// A section's footer: the step's error in red, else its note.
+private struct AgentAddProviderFooter: View {
+    let error: String?
+    let note: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let error {
+                Label { Text(error) } icon: { Image(systemName: "exclamationmark.circle.fill") }
+                    .font(.subheadline).foregroundStyle(Color(nsColor: .systemRed)).fixedSize(horizontal: false, vertical: true)
+            }
+            AgentSettingsNote(note)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// The result: whether the provider can start, and the action that fixes it.
+private struct AgentAddProviderResult: View {
+    @ObservedObject var sheet: AgentAddProviderSheet
+
+    var body: some View {
+        if let result = sheet.result, let added = sheet.added {
+            Section {
+                HStack(alignment: .top, spacing: 12) {
+                    Group {
+                        if result.isBusy {
+                            ProgressView().controlSize(.regular)
+                        } else {
+                            Image(systemName: symbol(result.level)).font(.system(size: 28)).foregroundStyle(color(result.level))
+                        }
+                    }
+                    .frame(width: 32)
+                    .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(sheet.resultTitle).font(.headline).fixedSize(horizontal: false, vertical: true)
+                        Text(AgentMarkdownText.attributed(sheet.resultDetail))
+                            .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    .accessibilityElement(children: .combine)
+                    Spacer(minLength: 0)
+                    if sheet.model?.signIns[added.id]?.phase == .waiting {
+                        Button("Cancel") { sheet.model?.cancelSignIn(added.id) }
+                            .help("Stop waiting for this sign-in. Anything still open in the terminal stays open.")
+                            .accessibilityLabel(AgentSettingsAccessibility.stopWaiting(added.title))
+                    }
+                }
+                if sheet.model?.signIns[added.id]?.phase != .waiting, result.action == .signIn, sheet.resultSignInCommand != nil {
+                    LabeledContent("Sign in to \(added.title)") {
+                        Button("Sign In…") { sheet.signIn() }
+                            .help(sheet.resultSignInCommand.map { "Runs \($0) in a terminal" } ?? "")
+                    }
+                }
+            } footer: {
+                AgentSettingsNote(sheet.resultNext).frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private func symbol(_ level: AgentProviderStatusPresentation.Level) -> String {
+        switch level {
+        case .ready: "checkmark.circle.fill"
+        case .attention: "arrow.up.circle.fill"
+        case .blocked: "exclamationmark.circle.fill"
+        case .pending, .off: "clock"
+        }
+    }
+
+    private func color(_ level: AgentProviderStatusPresentation.Level) -> Color {
+        switch level {
+        case .ready: Color(nsColor: .systemGreen)
+        case .attention: Color(nsColor: .systemOrange)
+        case .blocked: Color(nsColor: .systemRed)
+        case .pending, .off: .secondary
+        }
     }
 }
 
@@ -549,9 +783,14 @@ extension AgentProvidersModel {
         let probe = management.probe
         let sheet = AgentAddProviderSheet(state: state, theme: theme ?? .shared, probe: probe.map { probe in { await probe($0) } },
                                           computer: management.computer) { [weak self] config in
-            guard let self, self.add(config) else { return }
-            added?(config)
+            self?.add(config) ?? false
         }
+        sheet.model = self
+        sheet.addError = { [weak self] in self?.errors[.providers] }
+        sheet.runCommand = { [weak self] command in
+            if let run = self?.runCommand { run(command) } else { AgentTerminalLauncher.open(command) }
+        }
+        sheet.finished = { config in added?(config) }
         sheet.present(on: window)
     }
 }

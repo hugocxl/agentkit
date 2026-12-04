@@ -159,44 +159,66 @@ final class AgentResponseContainer: AgentResponseSection {
         if response.isHidden { return top + 1 }
         return top + response.height(for: max(1, width - leading)) + (top > 0 ? 12 : 0)
     }
+    private func firstText(in view: NSView) -> AgentRichTextView? {
+        if let text = view as? AgentRichTextView, !text.string.isEmpty { return text }
+        for child in view.subviews { if let text = firstText(in: child) { return text } }
+        return nil
+    }
+
+    /// A quote or list item whose text starts right to left keeps its rule and marker on the
+    /// right, the side its text starts from; alerts keep their left-to-right title row.
+    private var mirrored: Bool {
+        switch container {
+        case .quote?, .list?: break
+        default: return false
+        }
+        guard let storage = firstText(in: response)?.textStorage, storage.length > 0 else { return false }
+        return AgentWritingDirection.isRightToLeft(storage.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+    }
+
     override func layoutSection(width: CGFloat) {
+        let mirrored = mirrored
         if case .alert = container {
             marker.frame = NSRect(x: leading + 20, y: 0, width: max(0, width - leading - 20), height: 22)
             alertIcon.frame = NSRect(x: leading, y: 3, width: 14, height: 14)
-        } else { marker.frame = NSRect(x: max(0, leading - 24), y: 0, width: 22, height: 22) }
+        } else {
+            marker.frame = NSRect(x: mirrored ? min(width - 22, width - leading + 2) : max(0, leading - 24), y: 0, width: 22, height: 22)
+            marker.alignment = mirrored ? .left : .natural
+        }
         disclosure.frame = NSRect(x: 0, y: 3, width: width, height: 30)
-        response.frame = NSRect(x: leading, y: top, width: max(1, width - leading), height: max(0, bounds.height - top - (top > 0 ? 12 : 0)))
+        response.frame = NSRect(x: mirrored ? 0 : leading, y: top, width: max(1, width - leading), height: max(0, bounds.height - top - (top > 0 ? 12 : 0)))
         response.layoutSubtreeIfNeeded()
     }
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
+        let mirrored = mirrored
+        /// `x` as drawn: mirrored across the section for right-to-left content.
+        func edge(_ x: CGFloat, width: CGFloat) -> CGFloat { mirrored ? bounds.width - x - width : x }
         if bullet != nil || orderedMarker != nil {
-            func firstText(in view: NSView) -> AgentRichTextView? {
-                if let text = view as? AgentRichTextView, !text.string.isEmpty { return text }
-                for child in view.subviews { if let text = firstText(in: child) { return text } }
-                return nil
-            }
             var baseline: CGFloat = compactProse ? 14 : 16
             if let text = firstText(in: response), let manager = text.layoutManager, manager.numberOfGlyphs > 0 {
                 baseline = text.convert(NSPoint.zero, to: self).y + manager.lineFragmentRect(forGlyphAt: 0, effectiveRange: nil).minY + manager.location(forGlyphAt: 0).y
             }
             if let bullet {
-                AgentListBullet.draw(bullet, rect: AgentListBullet.rect(textX: leading, baseline: baseline, font: AgentFont.system(compactProse ? 12 : 14)), color: marker.textColor ?? .labelColor)
+                var rect = AgentListBullet.rect(textX: leading, baseline: baseline, font: AgentFont.system(compactProse ? 12 : 14))
+                rect.origin.x = edge(rect.minX, width: rect.width)
+                AgentListBullet.draw(bullet, rect: rect, color: marker.textColor ?? .labelColor)
             }
             if let orderedMarker {
                 let font = AgentFont.digits(compactProse ? 12 : 14)
                 let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: marker.textColor ?? .labelColor]
                 let width = ((orderedMarker + " ") as NSString).size(withAttributes: attributes).width
-                (orderedMarker as NSString).draw(at: NSPoint(x: leading - width, y: baseline - font.ascender), withAttributes: attributes)
+                let x = mirrored ? bounds.width - leading + (width - (orderedMarker as NSString).size(withAttributes: attributes).width) : leading - width
+                (orderedMarker as NSString).draw(at: NSPoint(x: x, y: baseline - font.ascender), withAttributes: attributes)
             }
         }
         if let taskState {
-            AgentTaskCheckbox.draw(state: taskState, in: NSRect(x: taskIndent, y: AgentTaskCheckbox.top,
+            AgentTaskCheckbox.draw(state: taskState, in: NSRect(x: edge(taskIndent, width: AgentTaskCheckbox.size), y: AgentTaskCheckbox.top,
                 width: AgentTaskCheckbox.size, height: AgentTaskCheckbox.size))
         }
         border.setFill()
         switch container {
-        case .quote, .alert: NSRect(x: 0, y: 0, width: 2, height: bounds.height).fill()
+        case .quote, .alert: NSRect(x: edge(0, width: 2), y: 0, width: 2, height: bounds.height).fill()
         case .details:
             NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
             NSRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1).fill()

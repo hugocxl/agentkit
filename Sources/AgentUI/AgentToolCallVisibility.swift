@@ -61,7 +61,7 @@ public enum AgentToolCallVisibility: String, CaseIterable, Sendable {
             guard item.kind == .tool else { return true }
             let type = item.workContext?.itemType ?? ""
             if type == "reasoning" { return self == .hideSuccessful }
-            guard AgentCompletedWorkRow.isToolCall(item) else { return true }
+            guard AgentWorkPresentation.isToolCall(item) else { return true }
             let status = AgentToolRowPresentation.status(item)
             if AgentToolRowPresentation.indicatesFailure(item.tool, status: status) { return true }
             guard self == .hideSuccessful else { return false }

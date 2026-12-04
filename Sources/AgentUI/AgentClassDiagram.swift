@@ -36,6 +36,8 @@ struct AgentClassDiagram: AgentDiagramDocument {
         var fields: [String] = []
         var methods: [String] = []
         var namespace: String?
+        /// An entity of an ER diagram: attributes only, with no methods compartment.
+        var isEntity = false
     }
 
     struct Relation: Equatable {
@@ -53,6 +55,14 @@ struct AgentClassDiagram: AgentDiagramDocument {
     var title: String?
     var classes: [ClassBox] = []
     var relations: [Relation] = []
+
+    /// A diagram built from parts rather than parsed, as an ER diagram's schema is.
+    init(direction: Direction, title: String?, classes: [ClassBox], relations: [Relation]) {
+        self.direction = direction
+        self.title = title
+        self.classes = classes
+        self.relations = relations
+    }
 
     init(source: String) throws {
         let split = try AgentDiagramTextSource.split(source)
@@ -429,8 +439,8 @@ extension AgentClassDiagram {
         for member in box.fields + box.methods {
             width = max(width, AgentDiagramText.width(member, font: font))
         }
-        let fields = box.fields.isEmpty ? Self.padding : CGFloat(box.fields.count) * lineHeight + Self.padding
-        let methods = box.methods.isEmpty ? Self.padding : CGFloat(box.methods.count) * lineHeight + Self.padding
+        let fields = box.fields.isEmpty ? (box.isEntity ? 0 : Self.padding) : CGFloat(box.fields.count) * lineHeight + Self.padding
+        let methods = box.methods.isEmpty ? (box.isEntity ? 0 : Self.padding) : CGFloat(box.methods.count) * lineHeight + Self.padding
         return (nameHeight, fields, methods, max(width + 24, 100))
     }
 
@@ -697,8 +707,10 @@ private extension AgentClassDiagram {
         AgentDiagramText.draw(box.label, in: CGRect(x: rect.minX, y: y, width: rect.width, height: parts.name), font: Self.boldFont(font), color: style.foreground, alignment: .center)
         let fieldsTop = rect.minY + parts.name
         let methodsTop = fieldsTop + parts.fields
-        AgentDiagramTextStroke.line(context, from: CGPoint(x: rect.minX, y: fieldsTop), to: CGPoint(x: rect.maxX, y: fieldsTop), color: style.border)
-        AgentDiagramTextStroke.line(context, from: CGPoint(x: rect.minX, y: methodsTop), to: CGPoint(x: rect.maxX, y: methodsTop), color: style.border)
+        if parts.fields > 0 { AgentDiagramTextStroke.line(context, from: CGPoint(x: rect.minX, y: fieldsTop), to: CGPoint(x: rect.maxX, y: fieldsTop), color: style.border) }
+        if parts.methods > 0 {
+            AgentDiagramTextStroke.line(context, from: CGPoint(x: rect.minX, y: methodsTop), to: CGPoint(x: rect.maxX, y: methodsTop), color: style.border)
+        }
         for (index, field) in box.fields.enumerated() {
             AgentDiagramText.draw(field, in: CGRect(x: rect.minX + 10, y: fieldsTop + Self.padding / 2 + CGFloat(index) * lineHeight, width: rect.width - 20, height: lineHeight), font: font, color: style.foreground, alignment: .left)
         }

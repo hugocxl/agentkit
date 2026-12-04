@@ -140,7 +140,16 @@ final class AgentMessageRow: AgentTimelineRow, NSTextViewDelegate {
     private var copyReset: Task<Void, Never>?
     private let detail = AgentRichTextView(frame: .zero)
     private let bubble = ThemedBackground(color: { $0.accent.withAlphaComponent(0.12) })
-    private let permissionTitle = makeLabel("Approval needed", font: AppFont.small)
+    private let permissionTitle = makeLabel("Approval needed", font: AppFont.system(12, weight: .semibold))
+    /// An approval's card: a quiet bordered box around its title, message, details and buttons.
+    private let approvalCard = ThemedBackground(color: { $0.fg(alpha: 0.035) })
+    private let approvalDetails = AgentApprovalDetailsView(frame: .zero)
+    private var approvalDetailsHeight: CGFloat = 0
+    /// The tool call an approval is about, when the transcript holds it: its command and
+    /// edits fill the card when the request carries none.
+    var relatedTool: AgentChatItem? { didSet { if oldValue != relatedTool, item?.kind == .approval { renderText() } } }
+    /// Between an approval card's edge and its content.
+    static let approvalPadding: CGFloat = 12
     private let deny = PillButton("Deny", style: .normal)
     private let allow = PillButton("Allow", style: .primary)
     private let allowAlways = PillButton("Always Allow", style: .normal)
@@ -161,6 +170,11 @@ final class AgentMessageRow: AgentTimelineRow, NSTextViewDelegate {
         bubble.cornerRadius = AgentMessageShape.radius
         bubble.layer?.cornerCurve = .continuous
         addSubview(bubble)
+        approvalCard.cornerRadius = Metrics.radiusLarge
+        approvalCard.layer?.cornerCurve = .continuous
+        approvalCard.layer?.borderWidth = 1
+        approvalCard.isHidden = true
+        addSubview(approvalCard)
         addSubview(body)
         body.delegate = self
         addSubview(response)
@@ -259,6 +273,12 @@ final class AgentMessageRow: AgentTimelineRow, NSTextViewDelegate {
             self.onDisclosure?()
         }
         addSubview(detail)
+        addSubview(approvalDetails)
+        approvalDetails.onHeightChanged = { [weak self] in
+            guard let self else { return }
+            self.needsLayout = true
+            self.onDisclosure?()
+        }
         for child in [permissionTitle, deny, allowAlways, allow] {
             child.translatesAutoresizingMaskIntoConstraints = true
             addSubview(child)
@@ -275,6 +295,10 @@ final class AgentMessageRow: AgentTimelineRow, NSTextViewDelegate {
             guard let self, let item = self.item else { return }
             self.onApprovalChoice?(item.id, .allowAlways)
         }
+        allowAlways.style = .plain
+        allow.font = AppFont.system(13, weight: .semibold)
+        addSubview(moreDecisions)
+        moreDecisions.onPress = { [weak self] in self?.showMoreDecisions() }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
@@ -283,9 +307,22 @@ final class AgentMessageRow: AgentTimelineRow, NSTextViewDelegate {
         guard let item, item.kind == .approval, !item.isComplete, item.questionnaire == nil else { return nil }
         return item
     }
+    /// Whether Always Allow is offered: for the scoped grant the runtime proposed, or, from a
+    /// backend that predates scoped grants, only for tools that are safe to grant whole.
     private var canAlwaysAllow: Bool {
-        guard let pendingApproval else { return false }
-        return alwaysAllowable && onApprovalChoice != nil && AgentApprovalScope.canAlwaysAllow(pendingApproval.text)
+        guard let pendingApproval, alwaysAllowable, onApprovalChoice != nil else { return false }
+        if pendingApproval.grant != nil { return true }
+        return AgentApprovalScope.keepsWholeToolGrant(pendingApproval.text)
+    }
+
+    /// What Always Allow grants, as its button and menu name it.
+    static func alwaysAllowTitle(_ item: AgentChatItem) -> String {
+        AgentGrantPresentation.title(item.grant ?? AgentApprovalGrant(tool: item.text))
+    }
+
+    /// The help of Always Allow: what it grants, in full.
+    static func alwaysAllowHelp(_ item: AgentChatItem) -> String {
+        AgentGrantPresentation.help(item.grant ?? AgentApprovalGrant(tool: item.text))
     }
     /// Only Claude takes a reason with a denial.
     private var canGiveReason: Bool { pendingApproval != nil && alwaysAllowable && onApprovalChoice != nil }
@@ -295,13 +332,15 @@ final class AgentMessageRow: AgentTimelineRow, NSTextViewDelegate {
         let menu = NSMenu()
         if let interaction = item.interaction {
             for decision in interaction.decisions {
-                menu.addItem(ClosureMenuItem(decision.label) { [weak self] in self?.onApprovalChoice?(item.id, .decision(decision.id)) })
+                menu.addItem(ClosureMenuItem(Self.decisionLabel(decision, item: item)) { [weak self] in
+                    self?.onApprovalChoice?(item.id, .decision(decision.id))
+                })
             }
             return menu
         }
         menu.addItem(ClosureMenuItem("Allow") { [weak self] in self?.onApproval?(item.id, true) })
         if canAlwaysAllow {
-            menu.addItem(ClosureMenuItem("Always Allow \(item.text) in This Conversation") { [weak self] in
+            menu.addItem(ClosureMenuItem(Self.alwaysAllowTitle(item)) { [weak self] in
                 self?.onApprovalChoice?(item.id, .allowAlways)
             })
         }
@@ -315,6 +354,30 @@ final class AgentMessageRow: AgentTimelineRow, NSTextViewDelegate {
 
     /// The rendered assistant message, or nil for user, notice and approval rows.
     var assistantItem: AgentChatItem? { item?.kind == .assistant ? item : nil }
+
+    /// The message's headings and text views, for the transcript's rotors.
+    var headingTargets: [AgentMarkdownHeadingTarget] { item?.kind == .assistant ? response.headingTargets : [] }
+    var messageTextViews: [AgentRichTextView] { item?.kind == .assistant || item?.kind == .user ? response.textViews : [] }
+
+    /// Who speaks and when, as VoiceOver says it before the message: `You, 12:04`.
+    static func accessibilityLabel(_ item: AgentChatItem, time: Date?) -> String {
+        let speaker: String
+        switch item.kind {
+        case .user: speaker = "You"
+        case .assistant: speaker = item.isComplete ? "Assistant" : "Assistant, writing"
+        case .approval: speaker = item.isComplete ? "Request" : "Approval needed"
+        default: speaker = "Notice"
+        }
+        return speaker + (time.map { ", " + AgentTurnTime.moment($0) } ?? "")
+    }
+
+    private func updateAccessibility() {
+        guard let item else { return }
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
+        setAccessibilityRoleDescription(item.kind == .approval ? "request" : "message")
+        setAccessibilityLabel(Self.accessibilityLabel(item, time: timestampDate))
+    }
 
     /// The message as rendered, for selections, citations and highlights.
     var textMap: AgentMessageTextMap { AgentMessageTextMap(views: response.textViews) }
@@ -390,8 +453,22 @@ final class AgentMessageRow: AgentTimelineRow, NSTextViewDelegate {
             response.linkServices = item.kind == .assistant ? linkServices : nil
             response.setContent(text, theme: theme)
         }
-        else { body.setContent(AgentMarkdown.plain(item.kind == .approval ? Self.requestText(item) : text, theme: theme, muted: item.kind == .notice)) }
-        detail.setContent(AgentMarkdown.plain(Self.bounded(item.detail ?? ""), theme: theme, muted: true, monospaced: true))
+        else if item.kind == .approval {
+            // The request's words as Markdown, so `code` and **emphasis** read as such.
+            let presentation = AgentApprovalPresentation.make(item, tool: relatedTool)
+            // Words holding hidden characters show as written, each hidden one by name.
+            body.setContent(presentation.message.map { message in
+                AgentHiddenCharacters.contains(message)
+                    ? AgentHiddenCharacters.reveal(message, attributes: [.font: AgentFont.system(14), .foregroundColor: theme.fg], flag: theme.danger)
+                    : AgentMarkdown.inline(message, theme: theme, font: AgentFont.system(14), color: theme.fg)
+            } ?? NSAttributedString())
+            approvalDetails.update(presentation, theme: theme)
+            approvalToolName = presentation.tool
+        }
+        else { body.setContent(AgentMarkdown.plain(text, theme: theme, muted: item.kind == .notice)) }
+        approvalCard.isHidden = item.kind != .approval
+        approvalCard.layer?.borderColor = (item.kind == .approval && !item.isComplete ? theme.accent.withAlphaComponent(0.35) : theme.fg(alpha: 0.1)).cgColor
+        approvalDetails.isHidden = item.kind != .approval || approvalDetails.isEmpty
         body.selectedTextAttributes = [.backgroundColor: theme.accent.withAlphaComponent(0.22)]
         detail.selectedTextAttributes = body.selectedTextAttributes
         // A message's images, then its files, sit above its text; with no text there's no bubble.
@@ -401,17 +478,29 @@ final class AgentMessageRow: AgentTimelineRow, NSTextViewDelegate {
         permissionTitle.isHidden = item.kind != .approval
         permissionTitle.stringValue = item.questionnaire != nil && pending ? "Answer in the form below"
             : pending ? (item.interaction?.origin?.isChild == true ? "Approval needed · asked by a child agent" : "Approval needed")
+                + (approvalToolName.map { " · " + $0 } ?? "")
             : Self.settledTitle(item.interaction)
         permissionTitle.textColor = pending ? theme.accent : theme.fgDim
         let offered = pending && item.questionnaire == nil ? item.interaction?.decisions ?? [] : []
         updateDecisionButtons(offered, item: item)
+        if offered.isEmpty { moreDecisions.isHidden = true }
         allow.isHidden = !pending || item.questionnaire != nil || item.interaction != nil
         deny.isHidden = !pending || item.questionnaire != nil || item.interaction != nil
         allowAlways.isHidden = allow.isHidden || !canAlwaysAllow
-        allowAlways.toolTip = "Let \(item.text) run without asking for the rest of this conversation"
+        if !allowAlways.isHidden {
+            let title = Self.alwaysAllowTitle(item)
+            if allowAlways.title != title { allowAlways.title = title }
+            allowAlways.lineBreakMode = .byTruncatingMiddle
+            allowAlways.toolTip = Self.alwaysAllowHelp(item)
+            allowAlways.setAccessibilityHelp(allowAlways.toolTip)
+        }
         deny.toolTip = canGiveReason ? "Deny. Right-click to tell the agent why." : nil
-        detail.isHidden = item.kind != .approval || (item.detail ?? "").isEmpty
+        // An approval's input shows through its details, read rather than raw.
+        detail.isHidden = true
+        updateAccessibility()
     }
+
+    private var approvalToolName: String?
 
     override func preferredHeight(for width: CGFloat) -> CGFloat {
         guard let item else { return 0 }
@@ -433,18 +522,26 @@ final class AgentMessageRow: AgentTimelineRow, NSTextViewDelegate {
             mediaSize = media.measuredSize(maxWidth: max(1, width * Self.widthFraction))
             let stack = stackHeight
             if bubble.isHidden { return stack + 28 }
-            return stack + (stack > 0 ? 4 : 0) + bodyHeight + 14 + (expandMessage.isHidden ? 0 : 26) + 28
+            return stack + (stack > 0 ? 4 : 0) + bodyHeight + 14 + expandRoom + 28
+        }
+        if item.kind == .approval {
+            let inner = max(1, width - Self.approvalPadding * 2)
+            bodyHeight = body.string.isEmpty ? 0 : body.height(for: inner)
+            approvalDetailsHeight = approvalDetails.isHidden ? 0 : approvalDetails.height(for: inner)
+            decisionsHeight = approvalButtons.isEmpty ? 0 : placeDecisions(width: inner, apply: false)
+            let actions: CGFloat = decisionsHeight > 0 ? 14 + decisionsHeight : 0
+            return Self.approvalPadding * 2 + 18 + (bodyHeight > 0 ? 6 + bodyHeight : 0)
+                + (approvalDetailsHeight > 0 ? 12 + approvalDetailsHeight : 0) + actions
         }
         bodyHeight = item.kind == .assistant ? response.height(for: width) : body.height(for: width)
-        detailHeight = detail.isHidden ? 0 : detail.height(for: max(1, width - 24))
-        if item.kind == .approval {
-            decisionsHeight = decisionButtons.isEmpty ? 0 : placeDecisions(width: width, apply: false) + 16
-            let actions: CGFloat = item.isComplete || item.questionnaire != nil ? 0 : item.interaction != nil ? decisionsHeight : 42
-            return 24 + bodyHeight + (detail.isHidden ? 0 : detailHeight + 14) + actions
-        }
+        detailHeight = 0
         changesHeight = item.kind == .assistant && !changes.isHidden ? changes.preferredHeight(for: width) : 0
         return bodyHeight + (changesHeight > 0 ? 16 + changesHeight : 0) + (copy.isHidden ? 0 : 28)
     }
+
+    /// Room under a long message's text for its fold button, which sits below the text,
+    /// never on its faded last line, so the two never overlap.
+    private var expandRoom: CGFloat { expandMessage.isHidden ? 0 : messageExpanded ? 26 : 22 }
 
     /// The images and file cards above a user message's text.
     private var stackHeight: CGFloat {
@@ -471,7 +568,10 @@ final class AgentMessageRow: AgentTimelineRow, NSTextViewDelegate {
                 AgentMessageShape.apply(to: bubble, topRight: AgentMessageShape.joinedRadius)
             } else { bubble.cornerRadius = AgentMessageShape.radius; bubble.layer?.mask = nil }
             response.frame = NSRect(x: left + 14, y: bubbleY + 7, width: max(1, bubbleWidth - 28), height: bodyHeight)
-            expandMessage.frame = NSRect(x: max(left, width - 146), y: response.frame.maxY + 4, width: min(140, bubbleWidth), height: 24)
+            // The button sits under the text: folded, right below the fade, whose last line is
+            // already clear, so its label never draws over the text.
+            let expandY = response.frame.maxY + (messageExpanded ? 4 : 0)
+            expandMessage.frame = NSRect(x: max(left, width - 146), y: expandY, width: min(140, bubbleWidth), height: 24)
             response.layoutSubtreeIfNeeded()
             response.wantsLayer = true
             response.layer?.masksToBounds = true
@@ -490,15 +590,16 @@ final class AgentMessageRow: AgentTimelineRow, NSTextViewDelegate {
             timestamp.frame = NSRect(x: max(0, width - 150 - actionsWidth), y: copy.frame.minY + 4, width: 150, height: 18)
             timestamp.alignment = .right
         } else if item.kind == .approval {
-            permissionTitle.frame = NSRect(x: 0, y: 0, width: width, height: 18)
-            body.frame = NSRect(x: 0, y: 24, width: width, height: bodyHeight)
-            detail.frame = NSRect(x: 12, y: body.frame.maxY + 12, width: max(1, width - 24), height: detailHeight)
-            let actionsY = detail.isHidden ? body.frame.maxY + 12 : detail.frame.maxY + 12
-            deny.frame = NSRect(x: 0, y: actionsY, width: 62, height: 26)
-            allowAlways.frame = NSRect(x: 70, y: actionsY, width: allowAlways.isHidden ? 0 : 108, height: 26)
-            allow.frame = NSRect(x: allowAlways.isHidden ? 70 : allowAlways.frame.maxX + 8, y: actionsY, width: 66, height: 26)
-            decisionsTop = actionsY
-            _ = placeDecisions(width: width, apply: true)
+            let padding = Self.approvalPadding
+            let inner = max(1, width - padding * 2)
+            approvalCard.frame = NSRect(x: 0, y: 0, width: width, height: bounds.height)
+            permissionTitle.frame = NSRect(x: padding, y: padding, width: inner, height: 18)
+            body.frame = NSRect(x: padding, y: permissionTitle.frame.maxY + (bodyHeight > 0 ? 6 : 0), width: inner, height: bodyHeight)
+            approvalDetails.frame = NSRect(x: padding, y: body.frame.maxY + (approvalDetailsHeight > 0 ? 12 : 0), width: inner, height: approvalDetailsHeight)
+            approvalDetails.layoutSubtreeIfNeeded()
+            decisionsTop = approvalDetails.frame.maxY + 14
+            for button in [deny, allowAlways, allow, moreDecisions] where button.isHidden { button.frame = .zero }
+            _ = placeDecisions(width: inner, apply: true)
         } else if item.kind == .assistant {
             response.frame = NSRect(x: 0, y: 0, width: width, height: bodyHeight)
             response.layoutSubtreeIfNeeded()
@@ -508,8 +609,9 @@ final class AgentMessageRow: AgentTimelineRow, NSTextViewDelegate {
             let timestampWidth = timestamp.isHidden ? 0 : min(max(0, width - 40), ceil(timestamp.attributedStringValue.size().width) + 4)
             timestamp.frame = NSRect(x: 0, y: footerY + 8, width: timestampWidth, height: 18)
             timestamp.alignment = .left
-            copy.frame = NSRect(x: timestampWidth + (timestampWidth > 0 ? 4 : -4), y: footerY + 4, width: 28, height: 24)
-            replyResponse.frame = NSRect(x: copy.frame.maxX + 2, y: footerY + 4, width: 28, height: 24)
+            // The icons' centers sit on the time's x-height, close beside it.
+            copy.frame = NSRect(x: timestampWidth + (timestampWidth > 0 ? -2 : -4), y: footerY + 3, width: 28, height: 24)
+            replyResponse.frame = NSRect(x: copy.frame.maxX, y: footerY + 3, width: 28, height: 24)
         } else {
             body.frame = NSRect(x: 0, y: 0, width: width, height: bodyHeight)
         }
@@ -557,43 +659,192 @@ final class AgentMessageRow: AgentTimelineRow, NSTextViewDelegate {
         deny.isEnabled = enabled && pending
         decisionsEnabled = enabled
         decisionButtons.forEach { $0.isEnabled = enabled && pending }
+        moreDecisions.isEnabled = enabled && pending
     }
 
     private var decisionsEnabled = true
     private var decisionsTop: CGFloat = 0
 
-    /// The offered decisions as buttons, in the provider's order, with their consequences as help.
-    private func updateDecisionButtons(_ decisions: [AgentApprovalDecision], item: AgentChatItem) {
-        let titles = decisions.map(\.label)
-        if decisionButtons.map(\.title) != titles {
-            decisionButtons.forEach { $0.removeFromSuperview() }
-            let primary = decisions.firstIndex { $0.kind.allows }
-            decisionButtons = decisions.enumerated().map { index, decision in
-                let button = PillButton(decision.label, style: index == primary ? .primary : decision.kind == .cancel ? .destructive : .normal)
-                button.translatesAutoresizingMaskIntoConstraints = true
-                addSubview(button)
-                return button
-            }
-        }
-        for (button, decision) in zip(decisionButtons, decisions) {
-            button.toolTip = decision.consequence
-            button.setAccessibilityHelp(decision.consequence)
-            button.isEnabled = decisionsEnabled
-            button.onPress = { [weak self] in self?.onApprovalChoice?(item.id, .decision(decision.id)) }
+    /// How strongly a decision's button reads: the one-time allowance leads in the accent,
+    /// the first refusal sits beside it as a bordered button, other refusals (lasting ones,
+    /// ending the turn) follow as quiet buttons that always show, and standing grants follow
+    /// as quiet buttons, or in the More menu when they don't fit. A refusal never hides.
+    enum DecisionTier: Equatable { case primary, decline, refusal, secondary }
+
+    /// The tier of each decision, in the provider's order. Only the first one-time allowance
+    /// and the first refusal, a plain one when offered, else ending the turn, else a lasting
+    /// one, earn the main row; a standing grant never leads.
+    static func decisionTiers(_ decisions: [AgentApprovalDecision]) -> [DecisionTier] {
+        let primary = decisions.firstIndex { $0.kind.allows && !persists($0.kind) }
+        let decline = [AgentApprovalDecision.Kind.decline, .cancel, .declineAlways].lazy
+            .compactMap { kind in decisions.firstIndex { $0.kind == kind } }.first
+        return decisions.indices.map { index in
+            if index == primary { return .primary }
+            if index == decline { return .decline }
+            return isRefusal(decisions[index].kind) ? .refusal : .secondary
         }
     }
 
-    /// Lays the decision buttons out in rows that fit `width`; returns their height.
-    private func placeDecisions(width: CGFloat, apply: Bool) -> CGFloat {
-        guard !decisionButtons.isEmpty else { return 0 }
-        var x: CGFloat = 0, y: CGFloat = 0
-        for button in decisionButtons {
-            let buttonWidth = min(width, ceil(button.fittingSize.width) + 8)
-            if x > 0, x + buttonWidth > width { x = 0; y += 34 }
-            if apply { button.frame = NSRect(x: x, y: decisionsTop + y, width: buttonWidth, height: 26) }
-            x += buttonWidth + 8
+    /// Whether a decision refuses the request, for now or for good.
+    static func isRefusal(_ kind: AgentApprovalDecision.Kind) -> Bool {
+        kind == .decline || kind == .cancel || kind == .declineAlways
+    }
+
+    /// The offered decisions as buttons, in the provider's order, with their consequences as help.
+    private func updateDecisionButtons(_ decisions: [AgentApprovalDecision], item: AgentChatItem) {
+        let titles = decisions.map { Self.decisionLabel($0, item: item) }
+        let tiers = Self.decisionTiers(decisions)
+        if decisionButtons.map(\.title) != titles || decisionTiers != tiers {
+            decisionButtons.forEach { $0.removeFromSuperview() }
+            // None takes Return: a key press must never grant or refuse on its own.
+            decisionButtons = zip(titles, tiers).map { title, tier in
+                let button = PillButton(title, style: tier == .primary ? .primary : tier == .decline ? .normal : .plain)
+                // The lead also reads by weight, which holds when an inactive window greys its accent.
+                if tier == .primary { button.font = AppFont.system(13, weight: .semibold) }
+                button.translatesAutoresizingMaskIntoConstraints = true
+                button.lineBreakMode = .byTruncatingMiddle
+                addSubview(button)
+                return button
+            }
+            decisionTiers = tiers
         }
-        return y + 26
+        offeredDecisions = decisions
+        for (button, decision) in zip(decisionButtons, decisions) {
+            let help = decision.kind == .allowSession && item.grant != nil ? Self.alwaysAllowHelp(item) : decision.consequence
+            button.toolTip = help
+            button.setAccessibilityHelp(help)
+            button.isEnabled = decisionsEnabled
+            button.onPress = { [weak self] in self?.onApprovalChoice?(item.id, .decision(decision.id)) }
+        }
+        moreDecisions.isEnabled = decisionsEnabled
+    }
+
+    private var decisionTiers: [DecisionTier] = []
+    private var offeredDecisions: [AgentApprovalDecision] = []
+    /// Holds the secondary decisions when they don't fit beside or below the main ones.
+    private let moreDecisions: PillButton = {
+        let button = PillButton("More", style: .plain)
+        button.translatesAutoresizingMaskIntoConstraints = true
+        button.image = AppIcon.chevronDown.image(size: 10, scale: AppIcon.inlineScale)
+        button.imagePosition = .imageTrailing
+        button.setAccessibilityLabel("More choices")
+        button.toolTip = "Standing grants and other choices"
+        button.isHidden = true
+        return button
+    }()
+
+    /// Whether a decision answers later requests too, rather than only this one.
+    static func persists(_ kind: AgentApprovalDecision.Kind) -> Bool {
+        kind == .allowSession || kind == .allowAlways || kind == .declineAlways
+    }
+
+    /// A decision's button title: a Claude standing grant names what it covers; others
+    /// keep the provider's label. Labels are plain text, so Markdown code marks go.
+    static func decisionLabel(_ decision: AgentApprovalDecision, item: AgentChatItem) -> String {
+        let label = decision.kind == .allowSession && item.grant != nil ? alwaysAllowTitle(item) : decision.label
+        return label.replacingOccurrences(of: "`", with: "")
+    }
+
+    /// The approval's buttons and their tiers, in the order they lay out: the provider's
+    /// offer, else Allow, Deny and Always Allow.
+    private var approvalButtons: [(button: PillButton, tier: DecisionTier)] {
+        guard let item, item.kind == .approval, !item.isComplete, item.questionnaire == nil else { return [] }
+        if item.interaction != nil { return Array(zip(decisionButtons, decisionTiers)) }
+        return [(allow, DecisionTier.primary), (deny, .decline), (allowAlways, .secondary)].filter { !$0.button.isHidden }
+    }
+
+    static let decisionHeight: CGFloat = 28
+    static let decisionRowGap: CGFloat = 6
+
+    /// Lays the approval's buttons out at their own widths, leading edge first: the main
+    /// decisions and the quiet ones on one row when all fit; else the quiet ones on a row
+    /// of their own; else the standing grants behind More, refusals staying out. Past that,
+    /// rows filled in order. No button stretches to the card's width while it has room.
+    /// Returns their height.
+    private func placeDecisions(width: CGFloat, apply: Bool) -> CGFloat {
+        let buttons = approvalButtons
+        guard !buttons.isEmpty else {
+            if apply { moreDecisions.isHidden = true }
+            return 0
+        }
+        let gap: CGFloat = 8, height = Self.decisionHeight, rowGap = Self.decisionRowGap
+        func buttonWidth(_ button: NSButton, tier: DecisionTier) -> CGFloat {
+            min(width, max(tier == .secondary ? 44 : 72, ceil(button.fittingSize.width) + (tier == .secondary ? 0 : 4)))
+        }
+        func rowWidth(_ widths: [CGFloat]) -> CGFloat { widths.reduce(0, +) + gap * CGFloat(max(0, widths.count - 1)) }
+        let main = buttons.filter { $0.tier == .primary || $0.tier == .decline }
+        let refusals = buttons.filter { $0.tier == .refusal }
+        let secondary = buttons.filter { $0.tier == .secondary }
+        let mainWidths = main.map { buttonWidth($0.button, tier: $0.tier) }
+        let refusalWidths = refusals.map { buttonWidth($0.button, tier: .secondary) }
+        let secondaryWidths = secondary.map { buttonWidth($0.button, tier: .secondary) }
+        let moreWidth = buttonWidth(moreDecisions, tier: .secondary)
+        // The legacy card's Always Allow uses `isHidden` to say whether it is offered, so
+        // only offered decisions fold into More; refusals never do.
+        let canFold = item?.interaction != nil && secondary.count > 1
+        typealias Entry = (view: NSButton, width: CGFloat)
+        var rows: [[Entry]]
+        var folded = false
+        let mainRow: [Entry] = zip(main, mainWidths).map { ($0.button, $1) }
+        let refusalRow: [Entry] = zip(refusals, refusalWidths).map { ($0.button, $1) }
+        let secondaryRow: [Entry] = zip(secondary, secondaryWidths).map { ($0.button, $1) }
+        let more: [Entry] = [(moreDecisions, moreWidth)]
+        /// `entries` in rows filled in order, each button at most the card's width.
+        func flow(_ entries: [Entry]) -> [[Entry]] {
+            var rows: [[Entry]] = [[]]
+            for entry in entries {
+                let entry = (view: entry.view, width: min(entry.width, width))
+                if let last = rows.last, !last.isEmpty, rowWidth(last.map(\.width) + [entry.width]) > width { rows.append([]) }
+                rows[rows.count - 1].append(entry)
+            }
+            return rows
+        }
+        let quiet = refusalRow + secondaryRow
+        if rowWidth(mainWidths + refusalWidths + secondaryWidths) <= width {
+            rows = [mainRow + quiet]
+        } else if rowWidth(mainWidths) <= width, rowWidth(quiet.map(\.width)) <= width {
+            rows = [mainRow, quiet]
+        } else if canFold, rowWidth(mainWidths + refusalWidths + [moreWidth]) <= width {
+            rows = [mainRow + refusalRow + more]
+            folded = true
+        } else if canFold, rowWidth(mainWidths) <= width {
+            rows = [mainRow] + flow(refusalRow + more)
+            folded = true
+        } else {
+            // Too narrow to pair them as above: rows filled in order, More holding what folds.
+            folded = canFold
+            rows = flow(mainRow + refusalRow + (canFold ? more : secondaryRow))
+        }
+        rows.removeAll { $0.isEmpty }
+        if apply {
+            moreDecisions.isHidden = !folded
+            if folded { for entry in secondary { entry.button.isHidden = true; entry.button.frame = .zero } }
+            else if item?.interaction != nil { for entry in secondary { entry.button.isHidden = false } }
+            var y = decisionsTop
+            for row in rows {
+                var x = Self.approvalPadding
+                for entry in row {
+                    entry.view.frame = NSRect(x: x, y: y, width: entry.width, height: height)
+                    x += entry.width + gap
+                }
+                y += height + rowGap
+            }
+        }
+        return CGFloat(rows.count) * height + CGFloat(max(0, rows.count - 1)) * rowGap
+    }
+
+    /// The secondary decisions folded into More, as a menu under it.
+    private func showMoreDecisions() {
+        guard let item = pendingApproval else { return }
+        let menu = NSMenu()
+        for (decision, tier) in zip(offeredDecisions, decisionTiers) where tier == .secondary {
+            let entry = ClosureMenuItem(Self.decisionLabel(decision, item: item)) { [weak self] in
+                self?.onApprovalChoice?(item.id, .decision(decision.id))
+            }
+            entry.toolTip = decision.kind == .allowSession && item.grant != nil ? Self.alwaysAllowHelp(item) : decision.consequence
+            menu.addItem(entry)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: moreDecisions.isFlipped ? moreDecisions.bounds.maxY + 4 : -4), in: moreDecisions)
     }
 
     /// A request's text with what it asks for, how far an allowance reaches and who asked.
@@ -625,6 +876,7 @@ final class AgentMessageRow: AgentTimelineRow, NSTextViewDelegate {
         guard timestampDate != date else { return }
         timestampDate = date
         updateTimestampText()
+        updateAccessibility()
     }
 
     private func updateTimestampText() {
@@ -724,6 +976,9 @@ final class AgentActivityRow: AgentTimelineRow {
     private var expanded = false
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
+        setAccessibilityRoleDescription("tool call")
         addSubview(tool)
         tool.onHeightChanged = { [weak self] in self?.onDisclosure?() }
         tool.onOpenToolDiff = { [weak self] id, activity in self?.onOpenToolDiff?(id, activity) }
@@ -757,7 +1012,10 @@ final class AgentActivityRow: AgentTimelineRow {
         tool.fetchAttachment = fetchAttachment
         tool.onPreviewAttachments = onPreviewAttachments
         tool.onHTMLDocument = onHTMLDocument
-        if let item { tool.update(item, expanded: expanded, theme: theme) }
+        if let item {
+            tool.update(item, expanded: expanded, theme: theme)
+            setAccessibilityLabel(tool.accessibilitySummary)
+        }
     }
     override func preferredHeight(for width: CGFloat) -> CGFloat { tool.height(for: width) }
     override func layoutRow(width: CGFloat) { tool.frame = bounds; tool.layoutSubtreeIfNeeded() }
@@ -774,73 +1032,6 @@ final class AgentActivityRow: AgentTimelineRow {
     }
 }
 
-/// The bottom of a running turn: the sidebar's working glyph and the turn's live working
-/// time in whole seconds, plus a retry or rate-limit note when one explains the wait.
-/// The time holds while the agent waits for the user.
-@MainActor
-final class AgentWorkingRow: AgentTimelineRow {
-    var turn: AgentChatTurn? { didSet { if oldValue != turn { refresh() } } }
-    /// The provider's note, worked out when the transcript's entries are built, so a
-    /// tick only formats the time.
-    var activity: String? { didSet { if oldValue != activity { refresh() } } }
-    private let glyph = ActivityGlyph()
-    private let label = makeLabel("", font: AppFont.digits(13))
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        label.translatesAutoresizingMaskIntoConstraints = true
-        label.lineBreakMode = .byTruncatingTail
-        label.setAccessibilityLabel("Agent working time")
-        addSubview(glyph)
-        addSubview(label)
-    }
-    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        guard window != nil else { AgentSecondTicker.shared.unsubscribe(self); return }
-        // Only this label changes on each tick: no layout or row measurement.
-        AgentSecondTicker.shared.subscribe(self) { [weak self] in self?.refresh() }
-        refresh()
-    }
-    private func refresh() {
-        var text = AgentTurnTime.seconds(turn?.workingTime(at: Date()) ?? 0)
-        if let activity { text += " · " + activity }
-        if label.stringValue != text { label.stringValue = text }
-    }
-    override func update(_ items: [AgentChatItem]) { refresh() }
-    override func preferredHeight(for width: CGFloat) -> CGFloat { 28 }
-    override func layoutRow(width: CGFloat) {
-        glyph.frame = NSRect(x: 2, y: 8, width: 12, height: 12)
-        label.frame = NSRect(x: 24, y: 4, width: max(0, width - 24), height: 20)
-    }
-    override func themeDidChange() {
-        glyph.style = .dots(theme.accent)
-        label.textColor = theme.fgDim
-        refresh()
-    }
-
-    /// The working line's note: a retry, rate limit or usage warning, which explain a
-    /// long wait. What the agent is running shows in its own row, not here.
-    static func describe(_ activity: AgentChatActivity?) -> String? {
-        guard let activity else { return nil }
-        let time = activity.resumesAt.map { date -> String in
-            let formatter = DateFormatter()
-            formatter.timeStyle = .short
-            formatter.dateStyle = Calendar.current.isDateInToday(date) ? .none : .short
-            return formatter.string(from: date)
-        }
-        switch activity.kind {
-        case .retrying:
-            return ["Retrying" + (activity.attempt.map { " (attempt \($0))" } ?? ""), activity.message].compactMap { $0 }.joined(separator: " · ")
-        case .rateLimited:
-            return "Rate limited" + (time.map { " · resumes at \($0)" } ?? "")
-        case .rateLimitWarning:
-            return [activity.message, time.map { "resets at \($0)" }].compactMap { $0 }.joined(separator: " · ")
-        default:
-            return nil
-        }
-    }
-}
-
 /// How the conversation writes a turn's times.
 enum AgentTurnTime {
     /// A running turn, in whole seconds: `40s`, `3m 05s`, `1h 03m 05s`.
@@ -851,12 +1042,14 @@ enum AgentTurnTime {
         return String(format: "%dh %02dm %02ds", total / 3600, total % 3600 / 60, total % 60)
     }
 
-    /// A finished turn: `2s`, `3m, 0s`, `1h, 3m`.
+    /// A finished turn: `2s`, `3m`, `3m 5s`, `1h`, `1h 3m`. A zero second or minute part
+    /// is left out rather than spelled `0s`.
     static func duration(_ seconds: TimeInterval) -> String {
         let total = Int(max(0, seconds).rounded())
         if total < 60 { return "\(total)s" }
-        if total < 3600 { return "\(total / 60)m, \(total % 60)s" }
-        return "\(total / 3600)h, \(total % 3600 / 60)m"
+        if total < 3600 { return total % 60 == 0 ? "\(total / 60)m" : "\(total / 60)m \(total % 60)s" }
+        let minutes = total % 3600 / 60
+        return minutes == 0 ? "\(total / 3600)h" : "\(total / 3600)h \(minutes)m"
     }
 
     /// When a turn ended: the time today, the weekday and time this week, else the date.

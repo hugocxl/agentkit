@@ -10,7 +10,7 @@ final class AgentMarkdownPaletteTests: XCTestCase {
 
     func testRenderedTextAndRulesUseSelectedAgentTheme() throws {
         _ = NSApplication.shared
-        let scheme = ColorScheme(background: RGBColor(0x102030), foreground: RGBColor(0xD0E0F0), palette: [4: RGBColor(0xAA33BB)])
+        let scheme = AgentColorScheme(background: RGBColor(0x102030), foreground: RGBColor(0xD0E0F0), palette: [4: RGBColor(0xAA33BB)])
         let theme = AgentTheme(catalog: ThemeCatalog(entries: [ThemeEntry(name: "Custom", scheme: scheme)]), darkTheme: "Custom", systemIsDark: true)
         let colors = AgentMarkdownPalette(theme: theme)
         let content = AgentMarkdown.render(source, theme: theme)

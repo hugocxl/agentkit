@@ -85,6 +85,9 @@ extension AgentPaneController {
                 self.accept(result, generation: generation)
             } catch {
                 guard !self.disposed, generation == self.connectionGeneration else { return self.endSendNowTask() }
+                if agentErrorCode(error) == .unsupported {
+                    self.withdrawCapability(after: .deliverQueued(session: self.session, id: entry.id, expectedRevision: entry.revision))
+                }
                 // Refused before it began, as when the response ended or the queue changed.
                 // Where the prompt is now tells what happened; it is never asked for again.
                 self.composerWork.sendNow?.refusal = error.localizedDescription

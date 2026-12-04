@@ -55,14 +55,22 @@ open class ThemedView: NSView {
                 .sink { [weak self] _ in self?.needsDisplay = true }
         }
         // @Published emits before storing the new palette. Renderers read the
-        // theme's color properties, so deliver after that mutation has completed.
+        // theme's color properties, so deliver after that mutation has completed. On the
+        // run loop, not the main queue: a change made inside a main-queue job that then
+        // runs the run loop, as a modal session or a test does, never drains the queue.
         paletteObservation = Publishers.Merge4(theme.$palette.dropFirst().map { _ in () }, theme.$interface.dropFirst().map { _ in () }, theme.$accessibility.dropFirst().map { _ in () }, theme.$style.dropFirst().map { _ in () })
-            .receive(on: DispatchQueue.main)
+            .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.applyTheme() }
+        // Returning to a window (an inspector shown again, a tab switched back) with the
+        // look it last drew in costs nothing: re-theming would re-render every mounted row.
+        guard ThemeState(theme) != appliedState else { return }
         applyTheme()
     }
 
+    private var appliedState: ThemeState?
+
     private func applyTheme() {
+        appliedState = ThemeState(theme)
         themeDidChange()
         guard let onColorsChange else { return }
         let colors = ThemeColors(theme)
@@ -92,7 +100,7 @@ final class PaletteObserver {
         observation = Publishers.Merge3(theme.$palette.dropFirst().map { _ in () },
                                         theme.$interface.dropFirst().map { _ in () },
                                         theme.$accessibility.dropFirst().map { _ in () })
-            .receive(on: DispatchQueue.main)
+            .receive(on: RunLoop.main)
             .sink { _ in update() }
         update()
     }
@@ -180,7 +188,7 @@ extension NSTextField {
 
 private struct ThemeColors: Equatable {
     let palette: ChromePalette
-    let scheme: ColorScheme
+    let scheme: AgentColorScheme
 
     @MainActor
     init(_ theme: AgentTheme) {
@@ -189,12 +197,32 @@ private struct ThemeColors: Equatable {
     }
 }
 
+/// Everything a themed view draws from, to tell whether it must theme again.
+private struct ThemeState: Equatable {
+    let theme: ObjectIdentifier
+    let palette: ChromePalette
+    let scheme: AgentColorScheme
+    let interface: Appearance
+    let accessibility: AccessibilityOptions
+    let style: AgentStyle
+
+    @MainActor
+    init(_ theme: AgentTheme) {
+        self.theme = ObjectIdentifier(theme)
+        palette = theme.palette
+        scheme = theme.scheme
+        interface = theme.interface
+        accessibility = theme.accessibility
+        style = theme.style
+    }
+}
+
 extension AgentTheme {
-    /// Fires on the main queue once the theme's palette, interface or accessibility changed in
+    /// Fires on the main run loop once the theme's palette, interface or accessibility changed in
     /// place, as for the system appearance, after the new values are stored.
     var changes: AnyPublisher<Void, Never> {
         Publishers.Merge3($palette.dropFirst().map { _ in () }, $interface.dropFirst().map { _ in () }, $accessibility.dropFirst().map { _ in () })
-            .receive(on: DispatchQueue.main)
+            .receive(on: RunLoop.main)
             .eraseToAnyPublisher()
     }
 }

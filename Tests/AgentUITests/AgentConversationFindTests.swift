@@ -274,13 +274,16 @@ final class AgentConversationFindTests: XCTestCase {
         let clip = pane.transcriptScroll.contentView
         clip.scroll(to: NSPoint(x: 0, y: 400))
         pane.transcriptScroll.reflectScrolledClipView(clip)
-        let position = clip.bounds.origin
+        // Where a message in view sits on screen: Find adds room above the first message,
+        // which moves the document, never the text being read.
+        let anchor = try XCTUnwrap(items.map(\.id).first { pane.transcript.frameForEntry($0).map { $0.minY >= clip.bounds.minY } == true })
+        let position = try XCTUnwrap(pane.transcript.frameForEntry(anchor)).minY - clip.bounds.minY
         pane.performFind(.open)
         pane.layoutSubtreeIfNeeded()
-        XCTAssertEqual(clip.bounds.origin, position)
+        XCTAssertEqual(try XCTUnwrap(pane.transcript.frameForEntry(anchor)).minY - clip.bounds.minY, position, accuracy: 0.5)
         pane.performFind(.close)
         pane.layoutSubtreeIfNeeded()
-        XCTAssertEqual(clip.bounds.origin, position)
+        XCTAssertEqual(try XCTUnwrap(pane.transcript.frameForEntry(anchor)).minY - clip.bounds.minY, position, accuracy: 0.5)
     }
 
     func testMatchInsideAFoldedWorkGroupExpandsIt() throws {
@@ -294,18 +297,20 @@ final class AgentConversationFindTests: XCTestCase {
             .init(id: "answer", kind: .assistant, text: "Done with the haystack."),
         ]
         let pane = makePane(items, turns: [turn])
-        XCTAssertNil(pane.transcript.entryID(showing: "commentary"))
+        XCTAssertEqual(pane.transcript.entryID(showing: "commentary"), "commentary", "Prose between lines of work is never folded")
+        XCTAssertNil(pane.transcript.entryID(showing: "tool"))
         pane.performFind(.open)
         type("haystack", in: pane)
-        XCTAssertNotEqual(pane.transcript.rowStates["work:prompt"]?.expanded, true, "Matches outside a group leave it folded")
+        XCTAssertNotEqual(pane.transcript.rowStates["work:tool"]?.expanded, true, "Matches outside a line leave it closed")
         type("needle", in: pane)
-        XCTAssertEqual(pane.findBar?.counter, "1 of 2", "Tool output is searched too")
-        XCTAssertEqual(pane.transcript.rowStates["work:prompt"]?.expanded, true)
-        XCTAssertEqual(pane.transcript.entryID(showing: "commentary"), "commentary")
+        XCTAssertEqual(pane.findBar?.counter, "1 of 2", "Tool output inside a closed line is searched too")
+        XCTAssertNotEqual(pane.transcript.rowStates["work:tool"]?.expanded, true, "The first match is in the prose")
         XCTAssertEqual(painted(pane).flatMap(\.texts), ["needle"])
-        // The tool's match opens its row.
+        // The tool's match opens the line, then the tool's own row.
         XCTAssertTrue(pane.performFind(.next))
         XCTAssertEqual(pane.findBar?.counter, "2 of 2")
+        XCTAssertEqual(pane.transcript.rowStates["work:tool"]?.expanded, true)
+        XCTAssertEqual(pane.transcript.entryID(showing: "tool"), "activity:tool")
         XCTAssertEqual(pane.transcript.rowStates["activity:tool"]?.toolExpandedIDs, ["tool"])
     }
 

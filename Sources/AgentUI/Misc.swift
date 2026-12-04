@@ -103,9 +103,13 @@ public final class FlippedView: NSView {
     public override var isFlipped: Bool { true }
 }
 
+/// The old name, which made SwiftUI's `ScrollView` ambiguous beside `import AgentKit`.
+@available(*, deprecated, renamed: "AgentScrollView")
+public typealias ScrollView = AgentScrollView
+
 /// A scroll view with overlay scrollers and no background of its own, whose
 /// document view fills its width.
-public final class ScrollView: NSScrollView {
+public final class AgentScrollView: NSScrollView {
     public let content = FlippedView()
 
     public override init(frame frameRect: NSRect) {

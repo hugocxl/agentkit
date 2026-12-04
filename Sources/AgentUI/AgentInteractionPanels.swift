@@ -33,7 +33,7 @@ final class AgentSurfaceCard: ThemedView {
         layer.cornerCurve = .continuous
         layer.masksToBounds = true
         layer.borderWidth = Metrics.border
-        layer.borderColor = theme.fg.withAlphaComponent(theme.palette.isLight ? 0.10 : 0.12).cgColor
+        layer.borderColor = theme.fg(alpha: theme.palette.isLight ? 0.10 : 0.12).cgColor
         // Enough of the theme's composer color to keep text legible over a busy transcript,
         // while the conversation still reads through the glass; the composer and the
         // panels above it are one glass.
@@ -157,7 +157,7 @@ final class AgentPanelLine: ThemedView {
         icon.color = tone == .accent ? theme.accent : theme.fgDim
         title.textColor = theme.fg
         detail.textColor = theme.fgDim
-        highlight.layer?.backgroundColor = hovered ? theme.fg.withAlphaComponent(0.05).cgColor : nil
+        highlight.layer?.backgroundColor = hovered ? theme.fg(alpha: 0.05).cgColor : nil
     }
 
     override func themeDidChange() {
@@ -261,7 +261,10 @@ final class AgentQueueView: ThemedView {
         isHidden = prompts.isEmpty
         let visible = CGFloat(min(prompts.count, Self.visibleRows))
         preferredHeight = prompts.isEmpty ? 0 : headerHeight + visible * Self.rowHeight + Self.inset * 2
-        title.stringValue = "Paused · Queued prompts wait until you resume"
+        // Short enough for an inspector column; the rest is a hover away.
+        title.stringValue = "Queue paused"
+        title.toolTip = "Queued messages wait until you resume them."
+        resume.toolTip = "Send the queued messages, in order, once the agent is free"
         title.isHidden = !paused
         pauseIcon.isHidden = !paused
         resume.isHidden = !paused
@@ -300,7 +303,7 @@ final class AgentQueueView: ThemedView {
             let earlier = prompt.state == .queued ? prompts.prefix(offset).last(where: { $0.state == .queued }) : nil
             for button in row.actions { button.isEnabled = enabled }
             row.actions[0].onPress = { [weak self] in self?.onEdit?(prompt) }
-            row.actions[1].isHidden = earlier == nil
+            row.offered = [true, earlier != nil, true, true]
             row.actions[1].onPress = { [weak self] in if let earlier { self?.onMove?(prompt, earlier.id) } }
             row.actions[2].onPress = { [weak self] in self?.onDeliver?(prompt) }
             let deliveryLabel = row.needsReview ? "Review and retry delivery" : "Send now"
@@ -356,12 +359,27 @@ private final class AgentQueueRow: NSView {
     let text = makeLabel("", font: AgentPanelMetrics.titleFont)
     let detail = makeLabel("", font: AgentPanelMetrics.detailFont)
     let status = makeLabel("", font: AgentPanelMetrics.detailFont)
+    /// Says "Needs review" as a mark when the row is too narrow for the words.
+    private let statusIcon = NSImageView()
+    /// Holds the actions as a menu when the row is too narrow for four buttons and a
+    /// readable prompt; the prompt's text gets the room.
+    private let more = AgentIconButton(icon: .ellipsis, label: "Queued prompt actions", iconSize: 13)
+    /// Below this the prompt's text would truncate to a word or two beside full controls.
+    static let readableText: CGFloat = 150
     var needsReview = false
+    /// Which actions apply to this prompt now, in `actions` order: Move earlier only
+    /// when a queued prompt is ahead of it.
+    var offered: [Bool] = [] { didSet { if offered != oldValue { needsLayout = true } } }
+    private var offeredActions: [AgentIconButton] {
+        actions.enumerated().filter { offered.indices.contains($0.offset) ? offered[$0.offset] : true }.map(\.element)
+    }
     var actionFocused = false { didSet { updateHover() } }
     var actions: [AgentIconButton] = [] {
         didSet {
             oldValue.forEach { $0.removeFromSuperview() }
             actions.forEach { addSubview($0); $0.translatesAutoresizingMaskIntoConstraints = true }
+            // More follows the actions it holds, in the view and keyboard order.
+            addSubview(more)
             updateHover()
         }
     }
@@ -377,10 +395,28 @@ private final class AgentQueueRow: NSView {
         layer?.cornerRadius = AgentPanelMetrics.rowRadius
         layer?.cornerCurve = .continuous
         text.lineBreakMode = .byTruncatingTail
-        for view in [icon, text, detail, status] as [NSView] {
+        statusIcon.setAccessibilityElement(true)
+        statusIcon.setAccessibilityRole(.staticText)
+        statusIcon.setAccessibilityLabel("Needs review")
+        more.onPress = { [weak self] in self?.showActionsMenu() }
+        more.onFocusChange = { [weak self] focused in self?.actionFocused = focused }
+        more.translatesAutoresizingMaskIntoConstraints = true
+        for view in [icon, text, detail, status, statusIcon] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = true
             addSubview(view)
         }
+    }
+
+    /// The row's actions as a menu under More, each as its button names it.
+    private func showActionsMenu() {
+        let menu = NSMenu()
+        for button in offeredActions {
+            let item = ClosureMenuItem(button.accessibilityLabel() ?? button.title, enabled: button.isEnabled) { [weak button] in
+                button?.onPress?()
+            }
+            menu.addItem(item)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: more.bounds.maxY + 4), in: more)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
@@ -399,8 +435,9 @@ private final class AgentQueueRow: NSView {
     private func updateHover() {
         // Hidden actions stay in the accessibility tree and keyboard loop; only their ink fades.
         actions.forEach { $0.alphaValue = showsActions ? 1 : 0 }
+        more.alphaValue = showsActions ? 1 : 0
         needsLayout = true
-        layer?.backgroundColor = hovered ? theme.fg.withAlphaComponent(0.05).cgColor : nil
+        layer?.backgroundColor = hovered ? theme.fg(alpha: 0.05).cgColor : nil
     }
 
     private var showsActions: Bool { hovered || needsReview || actionFocused }
@@ -411,30 +448,55 @@ private final class AgentQueueRow: NSView {
         text.textColor = theme.fg
         detail.textColor = theme.fgDim
         status.textColor = needsReview ? theme.warning : theme.fgMuted
+        statusIcon.image = AppIcon.triangleAlert.image(size: 13, color: theme.warning)
+        statusIcon.toolTip = status.toolTip ?? "Needs review"
         actions.forEach { $0.chatTheme = theme }
+        more.chatTheme = theme
         updateHover()
     }
 
     override func layout() {
         super.layout()
         let button: CGFloat = 26
+        let metrics = AgentPanelMetrics.self
+        let offered = offeredActions
+        let labels = [status, detail].filter { !$0.stringValue.isEmpty }
+        // The full row: every action as a button and the state in words. When that leaves
+        // the prompt less than a readable width, the actions fold into More, the state
+        // becomes a mark and the attachment count goes to the tooltip.
+        let fullWidth = CGFloat(offered.count) * button + 6 + labels.reduce(0) { $0 + $1.singleLineWidth + metrics.textGap }
+        let compact = bounds.width - metrics.textX - fullWidth < Self.readableText
+        let y = floor((bounds.height - button) / 2)
         var right = bounds.width - 3
-        for view in actions.reversed() where !view.isHidden {
+        if compact {
             right -= button
-            view.frame = NSRect(x: right, y: floor((bounds.height - button) / 2), width: button, height: button)
+            more.frame = NSRect(x: right, y: y, width: button, height: button)
+            for view in offered { view.frame = .zero }
+        } else {
+            for view in offered.reversed() {
+                right -= button
+                view.frame = NSRect(x: right, y: y, width: button, height: button)
+            }
         }
+        more.isHidden = !compact
+        for view in actions { view.isHidden = compact || !offered.contains(view) }
         // Hidden actions give their room back to the prompt's text.
         right = showsActions ? right - 6 : bounds.width - 10
-        let metrics = AgentPanelMetrics.self
-        for label in [status, detail] where !label.stringValue.isEmpty {
+        statusIcon.isHidden = !(compact && needsReview)
+        if !statusIcon.isHidden {
+            right -= 16
+            statusIcon.frame = NSRect(x: right, y: floor((bounds.height - 16) / 2), width: 16, height: 16)
+            right -= metrics.textGap
+        }
+        for label in labels where !compact {
             let width = label.singleLineWidth
             let height = ceil(label.intrinsicContentSize.height)
             right -= width
             label.frame = NSRect(x: right, y: floor((bounds.height - height) / 2), width: width, height: height)
             right -= metrics.textGap
         }
-        status.isHidden = status.stringValue.isEmpty
-        detail.isHidden = detail.stringValue.isEmpty
+        status.isHidden = status.stringValue.isEmpty || compact
+        detail.isHidden = detail.stringValue.isEmpty || compact
         icon.frame = NSRect(x: metrics.iconX, y: floor((bounds.height - metrics.iconSide) / 2), width: metrics.iconSide, height: metrics.iconSide)
         let textHeight = ceil(text.intrinsicContentSize.height)
         text.frame = NSRect(x: metrics.textX, y: floor((bounds.height - textHeight) / 2), width: max(0, right - metrics.textX), height: textHeight)

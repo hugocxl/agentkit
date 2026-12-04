@@ -56,14 +56,14 @@ final class AgentSelectionToolbar: ThemedView {
 
     override func updateLayer() {
         layer?.backgroundColor = theme.floating.cgColor
-        layer?.borderColor = theme.fg.withAlphaComponent(0.12).cgColor
+        layer?.borderColor = theme.fg(alpha: 0.12).cgColor
     }
 
     override func themeDidChange() {
         cite.setTitleColor(theme.fg)
         copy.setTitleColor(theme.fg)
         cite.contentTintColor = theme.accent
-        divider.layer?.backgroundColor = theme.fg.withAlphaComponent(0.14).cgColor
+        divider.layer?.backgroundColor = theme.fg(alpha: 0.14).cgColor
         needsDisplay = true
     }
 }

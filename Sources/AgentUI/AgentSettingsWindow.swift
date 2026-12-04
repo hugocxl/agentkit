@@ -73,6 +73,12 @@ public final class AgentSettingsWindowController: NSWindowController, NSWindowDe
     /// Shows the Add Provider form.
     public func addProvider() { navigation.addingProvider = true }
 
+    /// Coming back to settings is when a sign-in or install finished in Terminal or a
+    /// browser is most likely, so the providers that need it are checked again.
+    public func windowDidBecomeKey(_ notification: Notification) {
+        model?.recheck()
+    }
+
     public func windowWillClose(_ notification: Notification) {
         // The view stops reading the backend once it leaves the window.
         contentViewController = nil

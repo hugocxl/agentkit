@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.21.1 - 2026-12-04
+
+### Changed
+
+- Tool calls show as one live line, replies render faster and the conversation fits narrow columns.
+
 ## 1.21.0 - 2026-12-04
 
 ### Changed

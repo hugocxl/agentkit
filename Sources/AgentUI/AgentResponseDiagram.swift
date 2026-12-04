@@ -100,6 +100,9 @@ final class AgentDiagramCache {
         Family(type: AgentPieDiagram.self, label: "Pie chart"),
         Family(type: AgentGanttDiagram.self, label: "Gantt chart", widthDependent: true),
         Family(type: AgentXYChartDiagram.self, label: "XY chart", widthDependent: true),
+        Family(type: AgentERDiagram.self, label: "ER diagram"),
+        Family(type: AgentMindmapDiagram.self, label: "Mindmap", widthDependent: true),
+        Family(type: AgentTimelineDiagram.self, label: "Timeline", widthDependent: true),
     ]
 
     static func parseUncached(_ source: String) -> AgentDiagramParse {
@@ -107,7 +110,7 @@ final class AgentDiagramCache {
             return .failure(AgentDiagramError(message: "The diagram is empty.", line: nil))
         }
         guard let family = families.first(where: { $0.type.keywords.contains(header.keyword) }) else {
-            return .failure(AgentDiagramError(message: "“\(header.word)” diagrams aren't drawn here, so this shows the source.",
+            return .failure(AgentDiagramError(message: "“\(header.word)” diagrams aren't drawn here.",
                                               line: header.line, unsupported: true))
         }
         do {
@@ -176,7 +179,8 @@ final class AgentResponseDiagram: AgentResponseSection {
     let sourceButton = PillButton("Source", style: .plain)
     let copy = PillButton("", style: .plain)
     let expand = PillButton("", style: .plain)
-    let scroll = AgentPassThroughScrollView()
+    /// Scrolls a diagram wider than the column, with a fade and a position bar saying so.
+    let scroll = AgentTableScrollView()
     let canvas = AgentDiagramCanvas()
     let text = AgentRichTextView(frame: .zero)
     let errorLabel = makeLabel("", font: AppFont.system(11))
@@ -194,6 +198,15 @@ final class AgentResponseDiagram: AgentResponseSection {
     private var sourceHeight: CGFloat = 0
     private var copyReset: Task<Void, Never>?
     private var toggleBackground: NSColor = .clear
+    /// The family's name; the header shows its first word when the whole name doesn't fit.
+    private(set) var fullTitle = ""
+
+    /// `title`, or its first word when `title` is wider than `width`.
+    static func title(_ title: String, fitting width: CGFloat, font: NSFont?) -> String {
+        guard let font, let first = title.split(separator: " ").first, String(first) != title,
+              (title as NSString).size(withAttributes: [.font: font]).width > width else { return title }
+        return String(first)
+    }
     /// The preview of a diagram outside any conversation.
     private(set) static var preview: AgentMediaPreviewWindow?
 
@@ -286,10 +299,10 @@ final class AgentResponseDiagram: AgentResponseSection {
         layoutWidth = nil
         switch parse {
         case .document(_, let label, _):
-            titleLabel.stringValue = label
+            fullTitle = label; titleLabel.stringValue = label
             setAccessibilityLabel(label)
         default:
-            titleLabel.stringValue = "mermaid"
+            fullTitle = "mermaid"; titleLabel.stringValue = "mermaid"
             setAccessibilityLabel("Mermaid diagram")
         }
         if let error, error.unsupported {
@@ -303,13 +316,13 @@ final class AgentResponseDiagram: AgentResponseSection {
         titleLabel.textColor = theme.fgMuted
         let muted = theme.fgMuted
         for button in [diagramButton, sourceButton, copy, expand] { button.contentTintColor = muted }
-        toggleBackground = theme.fg.withAlphaComponent(0.08)
+        toggleBackground = theme.fg(alpha: 0.08)
         text.setContent(Self.highlightedSource(source, theme: theme))
         text.delegate = delegate
         text.selectedTextAttributes = [.backgroundColor: theme.accent.withAlphaComponent(0.22)]
         canvas.layout = nil
         canvas.needsDisplay = true
-        layer?.backgroundColor = theme.fg.withAlphaComponent(0.04).cgColor
+        layer?.backgroundColor = theme.fg(alpha: 0.04).cgColor
         layer?.borderColor = theme.border.withAlphaComponent(0.65).cgColor
         refreshMode()
     }
@@ -337,11 +350,24 @@ final class AgentResponseDiagram: AgentResponseSection {
         return layout
     }
 
+    /// The smallest a diagram is drawn to fit the column: its labels stay readable. A diagram
+    /// that would need to shrink more keeps its natural size and scrolls sideways.
+    static let minimumFitScale: CGFloat = 0.8
+
+    /// The scale `layout` is drawn at in `contentWidth`.
+    static func fitScale(_ layout: AgentDiagramLayout, contentWidth: CGFloat) -> CGFloat {
+        let width = ceil(layout.size.width)
+        guard width > contentWidth, width > 0 else { return 1 }
+        let scale = contentWidth / width
+        return scale >= minimumFitScale ? scale : 1
+    }
+
     override func height(for width: CGFloat) -> CGFloat {
         let contentWidth = max(1, width - Self.inset * 2)
         if showsDiagram, let layout = diagramLayout(contentWidth: contentWidth) {
-            let overflow = ceil(layout.size.width) > contentWidth
-            return Self.headerHeight + 8 + ceil(layout.size.height) + Self.inset + (overflow ? 10 : 0)
+            let scale = Self.fitScale(layout, contentWidth: contentWidth)
+            let overflow = floor(ceil(layout.size.width) * scale) > contentWidth
+            return Self.headerHeight + 8 + ceil(ceil(layout.size.height) * scale) + Self.inset + (overflow ? 10 : 0)
         }
         sourceHeight = text.height(for: contentWidth)
         if source.hasSuffix("\n"), let manager = text.layoutManager, manager.extraLineFragmentTextContainer != nil {
@@ -361,13 +387,18 @@ final class AgentResponseDiagram: AgentResponseSection {
         diagramButton.frame = NSRect(x: max(0, sourceButton.frame.minX - 2 - diagramWidth), y: 7, width: diagramWidth, height: side)
         let titleEnd = sourceButton.isHidden ? copy.frame.minX : diagramButton.frame.minX
         titleLabel.frame = NSRect(x: 13, y: 11, width: max(0, titleEnd - 13 - 8), height: 16)
+        // A narrow header names the family in one word rather than truncating its name.
+        titleLabel.stringValue = Self.title(fullTitle, fitting: titleLabel.frame.width, font: titleLabel.font)
         let contentWidth = max(1, width - Self.inset * 2)
         let top = Self.headerHeight + 8
         if showsDiagram, let layout = diagramLayout(contentWidth: contentWidth) {
+            let scale = Self.fitScale(layout, contentWidth: contentWidth)
             scroll.frame = NSRect(x: Self.inset, y: top, width: contentWidth, height: max(0, bounds.height - top - Self.inset))
             canvas.layout = layout
-            canvas.frame = NSRect(x: 0, y: 0, width: max(contentWidth, ceil(layout.size.width)), height: ceil(layout.size.height))
+            canvas.scale = scale
+            canvas.frame = NSRect(x: 0, y: 0, width: max(contentWidth, ceil(ceil(layout.size.width) * scale)), height: ceil(ceil(layout.size.height) * scale))
             canvas.needsDisplay = true
+            scroll.indicatorColor = theme.fgMuted.withAlphaComponent(0.35)
         } else {
             text.frame = NSRect(x: Self.inset, y: top, width: contentWidth, height: sourceHeight)
             errorLabel.frame = NSRect(x: Self.inset, y: text.frame.maxY + 8, width: contentWidth, height: 16)
@@ -535,12 +566,15 @@ final class AgentResponseDiagram: AgentResponseSection {
 @MainActor
 final class AgentDiagramCanvas: NSView {
     var layout: AgentDiagramLayout?
+    /// Below 1 when a slightly wide diagram is drawn smaller to fit the column.
+    var scale: CGFloat = 1
     override var isFlipped: Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let layout, let context = NSGraphicsContext.current?.cgContext else { return }
         context.saveGState()
-        context.translateBy(x: max(0, ((bounds.width - layout.size.width) / 2).rounded()), y: 0)
+        context.translateBy(x: max(0, ((bounds.width - layout.size.width * scale) / 2).rounded()), y: 0)
+        context.scaleBy(x: scale, y: scale)
         layout.draw(context)
         context.restoreGState()
     }

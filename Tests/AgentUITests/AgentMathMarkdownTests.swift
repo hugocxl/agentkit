@@ -105,12 +105,29 @@ final class AgentMathMarkdownTests: XCTestCase {
         XCTAssertTrue(first.isEqual(to: second))
     }
 
-    func testInlineMathKeepsFixedLineHeight() {
+    func testInlineMathKeepsFixedLineHeightUnlessItWouldBeCutOff() throws {
         let response = AgentResponseView(frame: .zero)
         response.setContent("Plain line one", theme: theme)
         let plain = response.height(for: 400)
-        response.setContent("Line $\\frac{a}{b}$ one", theme: theme)
-        XCTAssertEqual(response.height(for: 400), plain, accuracy: 0.5)
+        response.setContent("Line $x$ one", theme: theme)
+        XCTAssertEqual(response.height(for: 400), plain, accuracy: 0.5, "Math that fits keeps the line's height")
+        // A fraction at the top of a paragraph had its numerator cut off by the text's
+        // bounds; its line grows to hold it, as CSS grows a line for an inline block.
+        response.setContent("Line $\\frac{a}{b}$ one\n\nNext", theme: theme)
+        let grown = response.height(for: 400)
+        XCTAssertGreaterThan(grown, plain + 22.75)
+        let text = try XCTUnwrap(response.textViews.first)
+        let manager = try XCTUnwrap(text.layoutManager), container = try XCTUnwrap(text.textContainer)
+        let storage = try XCTUnwrap(text.textStorage)
+        let (attachment, _) = try XCTUnwrap(attachments(storage).first)
+        let index = (storage.string as NSString).range(of: "\u{FFFC}").location
+        let glyph = manager.glyphIndexForCharacter(at: index)
+        let line = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        // The line's text baseline: an attachment glyph's location is its bottom edge.
+        let baseline = line.minY + manager.location(forGlyphAt: 0).y
+        XCTAssertGreaterThanOrEqual(baseline - attachment.bounds.maxY, line.minY - 0.5, "The numerator stays inside its line")
+        XCTAssertLessThanOrEqual(baseline - attachment.bounds.minY, line.maxY + 0.5, "The denominator stays inside its line")
+        XCTAssertEqual(manager.usedRect(for: container).height, grown, accuracy: 1)
     }
 
     func testInlineMathInHeadingsListsAndTables() throws {

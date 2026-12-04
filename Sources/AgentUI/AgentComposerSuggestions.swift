@@ -144,9 +144,23 @@ final class AgentComposerSuggestionsView: NSView, NSTableViewDataSource, NSTable
     private var theme: AgentTheme = .shared
     private var isUpdatingItems = false
     private let rowHeight: CGFloat = 26
-    /// How far the popup extends under the composer card, which hides its lower edge.
-    static let tuck: CGFloat = 12
-    var preferredHeight: CGFloat { CGFloat(max(1, min(items.count, 8))) * rowHeight + 4 + Self.tuck }
+    /// Between the popover's lower edge and the composer's top: it floats clear of the
+    /// card, so no row runs under it.
+    static let gap: CGFloat = 6
+    /// The most rows shown before the list scrolls.
+    static let maximumRows = 8
+    var preferredHeight: CGFloat { height(rows: Self.maximumRows) }
+
+    /// The popover's height showing at most `rows` rows, with its padding.
+    func height(rows: Int) -> CGFloat { CGFloat(max(1, min(items.count, rows))) * rowHeight + Self.padding * 2 }
+
+    /// The height showing as many whole rows as fit `room`, at least one.
+    func height(fitting room: CGFloat) -> CGFloat {
+        height(rows: max(1, Int((room - Self.padding * 2) / rowHeight)))
+    }
+
+    /// Between the popover's edge and its rows.
+    static let padding: CGFloat = 4
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -202,20 +216,14 @@ final class AgentComposerSuggestionsView: NSView, NSTableViewDataSource, NSTable
         // into NSScrollView, whose scroller calculations can produce infinity.
         glass.frame = bounds
         fill.frame = bounds
-        // Only the top corners round; the lower edge is hidden under the composer.
-        if let layer {
-            layer.maskedCorners = layer.contentsAreFlipped()
-                ? [.layerMinXMinYCorner, .layerMaxXMinYCorner]
-                : [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
-        }
         guard bounds.width.isFinite, bounds.height.isFinite,
-              bounds.width > 8, bounds.height > 8 + Self.tuck else {
+              bounds.width > 8, bounds.height > 8 else {
             scrollView.frame = .zero
             emptyLabel.frame = .zero
             return
         }
-        // The list ends exactly at the composer's top edge, so rows clip where they meet it.
-        scrollView.frame = NSRect(x: 4, y: 4, width: bounds.width - 8, height: bounds.height - 4 - Self.tuck)
+        let padding = Self.padding
+        scrollView.frame = NSRect(x: padding, y: padding, width: bounds.width - padding * 2, height: bounds.height - padding * 2)
         emptyLabel.frame = NSRect(x: 12, y: 9, width: max(0, bounds.width - 24), height: 16)
         let contentSize = scrollView.contentSize
         let width = contentSize.width.isFinite ? max(0, contentSize.width) : 0
@@ -350,6 +358,7 @@ private final class AgentComposerSuggestionCell: NSTableCellView {
         titleLabel.lineBreakMode = .byTruncatingMiddle
         subtitleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.maximumNumberOfLines = 1
+        subtitleLabel.cell?.truncatesLastVisibleLine = true
         subtitleLabel.maximumNumberOfLines = 1
         icon.imageScaling = .scaleProportionallyDown
         setAccessibilityElement(true)
@@ -363,6 +372,8 @@ private final class AgentComposerSuggestionCell: NSTableCellView {
         subtitleLabel.stringValue = item.subtitle
         subtitleLabel.textColor = theme.fgMuted
         subtitleLabel.isHidden = item.subtitle.isEmpty
+        // A file's folder keeps both ends, its root and its nearest folder, when it truncates.
+        subtitleLabel.lineBreakMode = item.kind == .file ? .byTruncatingMiddle : .byTruncatingTail
         if item.kind == .file {
             icon.image = FileIcon.image(for: item.id, theme: theme, size: 16)
             icon.contentTintColor = nil
