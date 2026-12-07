@@ -26,7 +26,7 @@ One Swift package, four library products:
 Add `https://github.com/hugocxl/agentkit.git` in Xcode's package dependencies, or add:
 
 ```swift
-.package(url: "https://github.com/hugocxl/agentkit.git", from: "1.22.2")
+.package(url: "https://github.com/hugocxl/agentkit.git", from: "1.22.3")
 ```
 
 Add the `AgentKit` product to your target:

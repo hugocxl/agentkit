@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.22.3 - 2026-12-07
+
+### Changed
+
+- AgentKit builds against the latest icons release.
+
 ## 1.22.2 - 2026-12-04
 
 ### Fixed

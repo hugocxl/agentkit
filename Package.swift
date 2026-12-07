@@ -12,7 +12,7 @@ let package = Package(
         .library(name: "AgentUI", targets: ["AgentUI"]),
         .library(name: "AgentKit", targets: ["AgentKit"]),
     ],
-    dependencies: [.package(url: "https://github.com/hugocxl/icons.git", from: "1.0.0")],
+    dependencies: [.package(url: "https://github.com/hugocxl/icons.git", from: "1.0.4")],
     targets: [
         .executableTarget(name: "AgentKitExample", dependencies: ["AgentKit"], path: "Examples/ConversationApp", swiftSettings: swift5),
         .target(name: "AgentCore", resources: [.copy("Resources/Themes")], swiftSettings: swift5),
