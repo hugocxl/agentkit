@@ -1,2 +1,2 @@
 /// The version of the AgentKit package, also reported to CLI providers.
-public enum AgentKitVersion { public static let current = "1.22.3" }
+public enum AgentKitVersion { public static let current = "1.23.0" }

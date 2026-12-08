@@ -406,6 +406,12 @@ final class AgentSessions: @unchecked Sendable {
     private let directoryCheck = AgentLocked<@Sendable (String) throws -> Void>({ _ in })
     private let deletedHandler = AgentLocked<@Sendable (SessionId) -> Void>({ _ in })
     private let activeWorkHandler = AgentLocked<@Sendable (Bool) -> Void>({ _ in })
+    private let turnContextHandler = AgentLocked<(@Sendable (SessionId) async -> String?)?>(nil)
+    /// Optional per-turn ambient context prepended to wire prompts without altering the visible message or static system prompt.
+    var turnContext: (@Sendable (SessionId) async -> String?)? {
+        get { turnContextHandler.value }
+        set { turnContextHandler.value = newValue }
+    }
     /// Saves already asked for of each conversation, so the writer skips superseded ones.
     private let saves = AgentSaveSequence()
     /// How often a conversation that changed is saved while its agent works. Its status
@@ -1804,7 +1810,7 @@ final class AgentSessions: @unchecked Sendable {
             let failure: Error?
             do {
                 switch request {
-                case .send(_, let text, _, _, _, _, _):
+                case .send(let session, let text, _, _, _, _, _):
                     try await accessTask?.value
                     _ = await baseline?.value()
                     armSubmissionTimeout()
@@ -1815,7 +1821,7 @@ final class AgentSessions: @unchecked Sendable {
                     let skillRequest = invocation?.name.hasPrefix("skill:") == true
                     let nativeSkill = skillRequest ? turnAttachments?.attachments.first(where: { $0.id == "native-skill" }) : nil
                     if let staging = turnAttachments?.staging { staged = try await staging.value() }
-                    let delivered: String
+                    var delivered: String
                     if let nativeSkill {
                         delivered = "/" + String(decoding: nativeSkill.data, as: UTF8.self) + " " + (invocation?.arguments ?? "")
                     } else if skillRequest {
@@ -1827,6 +1833,13 @@ final class AgentSessions: @unchecked Sendable {
                             return handoff.prompt(for: text, archive: archive)
                         }
                     } else { delivered = text }
+                    if invocation == nil, let contextProvider = self.turnContext,
+                       let rawContext = await contextProvider(session) {
+                        let trimmed = rawContext.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            delivered = "<context>\n\(trimmed)\n</context>\n\n\(delivered)"
+                        }
+                    }
                     try await runtime.send(text: delivered, model: model, reasoningEffort: effort, attachments: staged.filter { nativeSkill == nil || $0.attachment.id != "native-skill" })
                 case .setAccess: try await accessTask?.value
                 case .approve(_, let request, let allow, let always, let reason):

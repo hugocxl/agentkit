@@ -783,9 +783,7 @@ internal final class AcpApplicationToolRunner: @unchecked Sendable {
         case "ping":
             respondResult([:])
         case "tools/list":
-            let definitions = tools.definitions.map {
-                ["name": $0.name, "description": $0.description, "inputSchema": $0.inputSchema.foundationValue] as [String: Any]
-            }
+            let definitions = tools.definitions.map { tools.mcpToolDictionary(for: $0) }
             respondResult(["tools": definitions])
         case "tools/call":
             let arguments: AgentJSONValue
@@ -861,7 +859,7 @@ internal final class AcpApplicationToolRunner: @unchecked Sendable {
         calls[call.id] = PendingCall(call: call, item: item, context: context, replies: [reply])
         callOrder.append(call.id)
         onEvent(.item(item))
-        if tools.concurrentTools.contains(call.name) {
+        if tools.canRunConcurrently(call) {
             start(call.id)
         } else {
             serialQueue.append(call.id)

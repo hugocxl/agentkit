@@ -427,6 +427,15 @@ internal final class AgentRuntime: @unchecked Sendable {
             self.reasoningEffort = reasoningEffort
         }
         if provider == .codex { try AgentProviderLaunch.prepareShadowHome(config) }
+        if provider == .codex, applicationTools != nil {
+            // Application dynamicTools must route directly instead of through Codex's optional code-mode worker.
+            arguments += [
+                "-c", "features.code_mode.enabled=false",
+                "-c", "features.code_mode_host=false",
+                "-c", "features.code_mode_only=false",
+                "-c", #"features.code_mode.direct_only_tool_namespaces=["functions"]"#,
+            ]
+        }
         if provider == .codex, applicationOnly {
             arguments += ["-c", "features.shell_tool=false", "-c", "features.multi_agent=false", "-c", "web_search=\"disabled\""]
         }
@@ -1804,9 +1813,11 @@ extension AgentRuntime {
         case "initialize":
             try write(reply(["protocolVersion": params["protocolVersion"] ?? "2025-06-18", "capabilities": ["tools": [:]],
                              "serverInfo": ["name": "agentkit", "version": AgentKitVersion.current]]))
+        case "ping":
+            try write(reply([:]))
         case "tools/list":
-            let definitions = applicationTools?.definitions.map {
-                ["name": $0.name, "description": $0.description, "inputSchema": $0.inputSchema.foundationValue] as [String: Any]
+            let definitions = applicationTools.map { tools in
+                tools.definitions.map { tools.mcpToolDictionary(for: $0) }
             } ?? []
             try write(reply(["tools": definitions]))
         case "tools/call":
@@ -1861,7 +1872,7 @@ extension AgentRuntime {
             applicationCalls[call.id] = ApplicationCall(call: call, item: item, context: context, replies: [reply])
             applicationCallOrder.append(call.id)
             onEvent(.item(item))
-            if tools.concurrentTools.contains(call.name) { startApplicationTool(call.id) }
+            if tools.canRunConcurrently(call) { startApplicationTool(call.id) }
             else { applicationQueue.append(call.id); drainApplicationTools() }
         } catch { fail(error) }
     }

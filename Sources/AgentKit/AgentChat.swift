@@ -108,6 +108,15 @@ public final class AgentChat {
     }
     /// The app's own tools for this chat's conversations; change them with `setTools(_:)`.
     @ObservationIgnored public private(set) var tools: AgentToolConfiguration?
+    /// Fresh per-turn ambient context (such as playhead, selection, or active day) prepended
+    /// on the wire without altering the visible message or invalidating static system-prompt caches.
+    @ObservationIgnored public var turnContext: (@Sendable () async -> String?)? {
+        didSet {
+            if let workspace, let session = conversation?.connection.session {
+                workspace.setTurnContext(turnContext, for: session)
+            }
+        }
+    }
 
     /// Told what happens to the chat's conversations, in order, on the main actor: a new one
     /// about to start, one shown or closed, the shown one's turns starting and ending, and the
@@ -450,8 +459,12 @@ public final class AgentChat {
 
     /// Gives `session` this chat's tools and instructions, unless an app's workspace keeps its own.
     private func configure(_ session: SessionId, in workspace: AgentWorkspace) throws {
-        guard ownsConfiguration else { return }
+        guard ownsConfiguration else {
+            if let turnContext { workspace.setTurnContext(turnContext, for: session) }
+            return
+        }
         try workspace.configure(session, instructions: instructions, tools: guarded(tools, for: session))
+        workspace.setTurnContext(turnContext, for: session)
     }
 
     /// The shown conversation configured again, after its instructions changed.

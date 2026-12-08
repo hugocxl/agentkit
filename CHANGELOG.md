@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.23.0 - 2026-12-08
+
+### Added
+
+- Host apps can declare MCP tool annotations, per-call concurrency, and per-turn context.
+
 ## 1.22.3 - 2026-12-07
 
 ### Changed

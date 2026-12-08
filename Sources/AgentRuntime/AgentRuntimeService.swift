@@ -92,6 +92,9 @@ public final class AgentRuntimeService: @unchecked Sendable {
     private let serviceTools: AgentToolConfiguration?
     /// Tools a host gave single conversations in place of the service's, with their signatures.
     private let conversationTools = AgentLocked<[SessionId: (tools: AgentToolConfiguration?, signature: String?)]>([:])
+    /// Ambient per-turn context supplied to providers on each user turn without mutating static system instructions.
+    private let defaultTurnContext = AgentLocked<(@Sendable () async -> String?)?>(nil)
+    private let conversationTurnContexts = AgentLocked<[SessionId: @Sendable () async -> String?]>([:])
     /// Held while any conversation works, so the Mac doesn't idle-sleep mid-turn.
     let sleepAssertion = AgentSleepAssertion(reason: "Agents are working")
     private let keepAwake = OSAllocatedUnfairLock(initialState: true)
@@ -304,6 +307,11 @@ public final class AgentRuntimeService: @unchecked Sendable {
             }
             return tools.map { (factory: factory($0.calling(from: session)), signature: toolSignature) }
         }
+        let defaultContext = defaultTurnContext, sessionContexts = conversationTurnContexts
+        sessions.turnContext = { session in
+            let provider = sessionContexts.value[session] ?? defaultContext.value
+            return await provider?()
+        }
         sessions.otherProvidersMayRun = { [discoveries] in discoveries.mayRun(in: $0) }
         sessions.otherProviderProcesses = { [discoveries] in discoveries.processIDs() }
         sessions.capturesCheckpoints = !applicationToolsOnly
@@ -368,6 +376,23 @@ public final class AgentRuntimeService: @unchecked Sendable {
     /// Gives conversation `session` the service's tools again, from its provider's next start.
     public func removeTools(for session: SessionId) {
         conversationTools.withValue { $0[session] = nil }
+    }
+
+    /// Ambient live context prepended to each user prompt on the wire (keeping the visible message
+    /// and static system instructions unchanged for prompt caching).
+    public var turnContext: (@Sendable () async -> String?)? {
+        get { defaultTurnContext.value }
+        set { defaultTurnContext.value = newValue }
+    }
+
+    /// Sets a per-turn context provider for a single conversation in place of the service's default.
+    public func setTurnContext(_ context: (@Sendable () async -> String?)?, for session: SessionId) {
+        conversationTurnContexts.withValue { $0[session] = context }
+    }
+
+    /// Removes any conversation-specific turn context provider for `session`.
+    public func removeTurnContext(for session: SessionId) {
+        conversationTurnContexts.withValue { $0[session] = nil }
     }
 
     /// Whether `session` runs tools of its own rather than the service's.

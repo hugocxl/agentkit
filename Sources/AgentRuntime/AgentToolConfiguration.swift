@@ -22,16 +22,21 @@ public struct AgentToolConfiguration: Sendable {
     public var access: Access
     /// Only snapshot reads and cancellation/status operations belong here.
     public var concurrentTools: Set<String>
+    /// Optional per-call concurrency check for meta-dispatchers whose read-only calls depend on arguments.
+    public var isConcurrent: (@Sendable (AgentToolCall) -> Bool)?
     /// Bounds a host invocation, not background work it explicitly schedules.
     public var executionTimeout: TimeInterval
     /// Runs one call of a registered tool and returns its result.
     public var handle: @Sendable (AgentToolCall) async -> AgentToolResult
     /// Tools `handle` runs, with the access, the reads that may run beside other calls and the time a call may take.
     public init(_ definitions: [AgentToolDefinition], access: Access = .applicationOnly,
-                concurrentTools: Set<String> = [], executionTimeout: TimeInterval = 30,
+                concurrentTools: Set<String> = [],
+                isConcurrent: (@Sendable (AgentToolCall) -> Bool)? = nil,
+                executionTimeout: TimeInterval = 30,
                 handle: @escaping @Sendable (AgentToolCall) async -> AgentToolResult) {
         self.definitions = definitions; self.access = access; self.handle = handle
-        self.concurrentTools = concurrentTools; self.executionTimeout = executionTimeout
+        self.concurrentTools = concurrentTools; self.isConcurrent = isConcurrent
+        self.executionTimeout = executionTimeout
     }
     func validate() throws {
         guard executionTimeout.isFinite, executionTimeout > 0,
@@ -61,9 +66,35 @@ public struct AgentToolConfiguration: Sendable {
         }
         return tools
     }
+    func canRunConcurrently(_ call: AgentToolCall) -> Bool {
+        concurrentTools.contains(call.name) || (isConcurrent?(call) ?? false)
+    }
+
+    func mcpToolDictionary(for tool: AgentToolDefinition) -> [String: Any] {
+        var entry: [String: Any] = [
+            "name": tool.name,
+            "description": tool.description,
+            "inputSchema": tool.inputSchema.foundationValue,
+        ]
+        if let annotations = tool.annotations?.mcpDictionary {
+            entry["annotations"] = annotations
+        } else if concurrentTools.contains(tool.name) {
+            entry["annotations"] = ["readOnlyHint": true, "openWorldHint": false]
+        }
+        return entry
+    }
+
     var codexDefinitions: [[String: Any]] {
-        definitions.map { ["type": "function", "name": $0.name, "description": $0.description,
-                           "inputSchema": $0.inputSchema.foundationValue] }
+        definitions.map { tool in
+            var entry: [String: Any] = [
+                "type": "function",
+                "name": tool.name,
+                "description": tool.description,
+                "inputSchema": tool.inputSchema.foundationValue,
+            ]
+            if tool.deferLoading == true { entry["deferLoading"] = true }
+            return entry
+        }
     }
 }
 

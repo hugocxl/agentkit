@@ -239,7 +239,25 @@ public final class AgentWorkspace: @unchecked Sendable {
     /// Gives conversation `session` the workspace's own instructions and tools again.
     public func removeConfiguration(for session: SessionId) {
         runtime.removeTools(for: session)
+        runtime.removeTurnContext(for: session)
         conversationInstructions.withValue { $0[session] = nil }
+    }
+
+    /// Ambient live context prepended to each user prompt on the wire without mutating
+    /// static system instructions (preserving provider prompt caches).
+    public var turnContext: (@Sendable () async -> String?)? {
+        get { runtime.turnContext }
+        set { runtime.turnContext = newValue }
+    }
+
+    /// Sets a per-turn context provider for a single conversation in place of the workspace's default.
+    public func setTurnContext(_ context: (@Sendable () async -> String?)?, for session: SessionId) {
+        runtime.setTurnContext(context, for: session)
+    }
+
+    /// Removes any conversation-specific turn context provider for `session`.
+    public func removeTurnContext(for session: SessionId) {
+        runtime.removeTurnContext(for: session)
     }
 
     /// Whether the Mac stays awake, though its display may sleep, while any conversation
