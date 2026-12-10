@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.23.1 - 2026-12-10
+
+### Changed
+
+- The website is easier for search engines and AI assistants to read, with link previews and Markdown docs.
+
 ## 1.23.0 - 2026-12-08
 
 ### Added

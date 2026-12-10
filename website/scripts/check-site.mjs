@@ -182,4 +182,99 @@ for (const [name, doc] of docs) {
 }
 for (const [, property] of css.matchAll(/var\((--[\w-]+)/g)) assert.match(property, /^--ds-/, `site.css: ${property}`);
 
+// ─── Search engines and assistants ──────────────────────────────────────
+const origin = "https://hugocxl.github.io/agentkit/";
+const exists = (url) => url.startsWith(origin) && existsSync(`${site}/${url.slice(origin.length) || "index.html"}`);
+const seen = { titles: new Set(), descriptions: new Set() };
+const sitemap = readFileSync(`${site}/sitemap.xml`, "utf8");
+const content = (doc, selector) => doc.querySelector(selector)?.getAttribute("content") ?? "";
+for (const name of pages) {
+  const doc = docs.get(name);
+  const url = origin + (name === "index.html" ? "" : name);
+  const title = doc.title;
+  const description = content(doc, 'meta[name="description"]');
+  assert.ok(title.length >= 30 && title.length <= 65, `${name}: title is ${title.length} characters`);
+  assert.ok(description.length >= 110 && description.length <= 160, `${name}: description is ${description.length} characters`);
+  assert.ok(!seen.titles.has(title) && !seen.descriptions.has(description), `${name}: title and description are its own`);
+  seen.titles.add(title);
+  seen.descriptions.add(description);
+  assert.equal(doc.documentElement.lang, "en", `${name}: lang`);
+  assert.equal(doc.querySelectorAll("h1").length, 1, `${name}: one h1`);
+  // Headings never skip a level: tiles and index entries that follow the h1 directly are h2, and h3 only sits under an h2.
+  let level = 0;
+  for (const heading of doc.querySelectorAll("h1, h2, h3, h4, h5, h6")) {
+    const next = Number(heading.tagName[1]);
+    assert.ok(next <= level + 1, `${name}: ${heading.tagName.toLowerCase()} "${heading.textContent.trim()}" follows an h${level}`);
+    level = next;
+  }
+  assert.ok(!doc.querySelector('meta[name="robots"]'), `${name}: indexable`);
+  assert.equal(doc.querySelector('link[rel="canonical"]').href, url, `${name}: canonical`);
+  assert.equal(content(doc, 'meta[property="og:url"]'), url, `${name}: og:url`);
+  assert.equal(content(doc, 'meta[property="og:title"]'), title, `${name}: og:title`);
+  assert.equal(content(doc, 'meta[property="og:description"]'), description, `${name}: og:description`);
+  for (const property of ["og:type", "og:site_name", "og:locale", "og:image:width", "og:image:height", "og:image:alt"]) {
+    assert.ok(content(doc, `meta[property="${property}"]`), `${name}: ${property}`);
+  }
+  assert.equal(content(doc, 'meta[name="twitter:card"]'), "summary_large_image", `${name}: twitter:card`);
+  for (const image of [content(doc, 'meta[property="og:image"]'), content(doc, 'meta[name="twitter:image"]')]) {
+    assert.ok(exists(image), `${name}: social image ${image}`);
+  }
+  // The social image is the size its tags say: a PNG keeps width and height at bytes 16 and 20.
+  const png = readFileSync(`${site}/${content(doc, 'meta[property="og:image"]').slice(origin.length)}`);
+  assert.equal(`${png.readUInt32BE(16)}x${png.readUInt32BE(20)}`, `${content(doc, 'meta[property="og:image:width"]')}x${content(doc, 'meta[property="og:image:height"]')}`, `${name}: social image size`);
+  assert.ok(sitemap.includes(`<loc>${url}</loc>`), `${name}: in sitemap.xml`);
+
+  // Structured data parses, names this page, and only points at pages that exist.
+  const blocks = [...doc.querySelectorAll('script[type="application/ld+json"]')];
+  assert.equal(blocks.length, 1, `${name}: one JSON-LD block`);
+  const graph = JSON.parse(blocks[0].textContent)["@graph"];
+  const types = graph.map((node) => node["@type"]);
+  if (name === "index.html") assert.deepEqual(types, ["WebSite", "Person", "SoftwareSourceCode"], "home structured data");
+  else {
+    assert.ok(["TechArticle", "WebPage"].includes(types[0]) && types[1] === "BreadcrumbList", `${name}: structured data ${types}`);
+    assert.equal(graph[0].url, url, `${name}: structured data url`);
+    const trail = graph[1].itemListElement;
+    assert.deepEqual(trail.map((item) => item.position), trail.map((_, index) => index + 1), `${name}: breadcrumb positions`);
+    assert.equal(trail.at(-1).item, url, `${name}: breadcrumb ends here`);
+    for (const item of trail) assert.ok(exists(item.item), `${name}: breadcrumb ${item.item}`);
+  }
+  const software = graph.find((node) => node["@type"] === "SoftwareSourceCode") ?? graph[0].about;
+  assert.equal(software.version, version, `${name}: structured data version`);
+  for (const time of doc.querySelectorAll("time")) assert.match(time.getAttribute("datetime") ?? "", /^\d{4}-\d{2}-\d{2}$/, `${name}: time datetime`);
+}
+assert.equal((sitemap.match(/<url>/g) ?? []).length, pages.length, "sitemap.xml lists the indexable pages and nothing else");
+assert.equal((sitemap.match(/<lastmod>\d{4}-\d{2}-\d{2}<\/lastmod>/g) ?? []).length, pages.length, "sitemap.xml lastmod");
+JSON.parse(readFileSync(`${site}/site.webmanifest`, "utf8")).icons.forEach((icon) => assert.ok(existsSync(`${site}/${icon.src}`), `manifest: ${icon.src}`));
+
+// The 404 page is kept out of search and works from any depth.
+const missing = new JSDOM(readFileSync(`${site}/404.html`, "utf8")).window.document;
+assert.equal(content(missing, 'meta[name="robots"]'), "noindex", "404: noindex");
+assert.equal(missing.querySelector("base")?.getAttribute("href"), "/agentkit/", "404: base");
+assert.ok(!missing.querySelector('link[rel="canonical"]') && !sitemap.includes("404"), "404: not canonical, not in the sitemap");
+for (const a of missing.querySelectorAll("a[href]")) {
+  const href = a.getAttribute("href");
+  if (local(href)) assert.ok(existsSync(`${site}/${href === "./" ? "index.html" : href}`), `404: missing ${href}`);
+}
+
+// llms.txt follows llmstxt.org: a name, a summary in a blockquote, then sections of links that all resolve.
+const llms = readFileSync(`${site}/llms.txt`, "utf8");
+assert.match(llms, /^# AgentKit\n\n> .+\n/, "llms.txt: name and summary");
+assert.ok(llms.includes(version), "llms.txt: version");
+const llmsLinks = [...llms.matchAll(/^- \[[^\]]+\]\(([^)]+)\): .+$/gm)].map((match) => match[1]);
+assert.ok(llmsLinks.length >= 6, "llms.txt: links");
+for (const link of llmsLinks) if (link.startsWith(origin)) assert.ok(exists(link), `llms.txt: missing ${link}`);
+// Each Markdown page is served beside its HTML, with no link left relative to the repository.
+const full = readFileSync(`${site}/llms-full.txt`, "utf8");
+for (const name of pages.filter((page) => page !== "index.html")) {
+  const markdown = readFileSync(`${site}/${name}.md`, "utf8");
+  assert.ok(llmsLinks.includes(`${origin}${name}.md`), `llms.txt: ${name}.md`);
+  assert.equal(docs.get(name).querySelector('link[rel="alternate"][type="text/markdown"]')?.getAttribute("href"), `${name}.md`, `${name}: Markdown alternate`);
+  for (const [, href] of markdown.matchAll(/\]\(([^)\s]+)\)/g)) {
+    assert.match(href, /^(https?:|mailto:|#)/, `${name}.md: relative link ${href}`);
+    if (href.startsWith(origin)) assert.ok(exists(href.split("#")[0]), `${name}.md: missing ${href}`);
+  }
+  assert.ok(full.includes(markdown.trim()), `llms-full.txt: ${name}.md`);
+}
+assert.ok(full.includes(home.querySelector(".ds-hero > p:not([class])").textContent.trim()), "llms-full.txt: home page");
+
 console.log(`Site verified: ${pages.length} pages, ${links} local links.`);
