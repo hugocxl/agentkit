@@ -8,7 +8,7 @@
     "build:images": "node scripts/build-images.mjs"
   },
   "devDependencies": {
-    "@hugocxl/design": "^0.8.1",
+    "@hugocxl/design": "^0.9.0",
     "@hugocxl/icons": "^0.2.52",
     "@hugocxl/vectors": "^0.1.38",
     "jsdom": "26.1.0",

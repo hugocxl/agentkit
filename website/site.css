@@ -4,3 +4,23 @@
 
 /* Docs: long inline identifiers and URLs wrap instead of widening a phone screen. */
 .ds-section :where(p, li) > code { overflow-wrap: anywhere }
+
+/* The hero's picture is the screen: on a phone it is cut square, from the left, to keep the
+   conversation large enough to read. */
+@media (max-width: 640px) {
+  figure.ds-wide > .ds-media { aspect-ratio: 1 }
+  figure.ds-wide > .ds-media > img { object-position: 100% 50% }
+}
+
+/* A section beside its picture: the words on the canvas in one half, a close-up on a card in the
+   other (data-picture="start" puts the picture first). One column on phones, words first. */
+.ds-section.ds-wide > figure { margin-top: var(--ds-space-6) }
+.ds-section.ds-wide > figure > .ds-media { aspect-ratio: 5 / 4 }
+@media (min-width: 641px) {
+  .ds-section.ds-wide:has(> figure) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: 1fr auto auto 1fr; column-gap: var(--ds-space-8) }
+  .ds-section.ds-wide > h2 { grid-area: 2 / 1 }
+  .ds-section.ds-wide > p { grid-area: 3 / 1 }
+  .ds-section.ds-wide > figure { grid-area: 1 / 2 / -1 / 2; margin-top: 0 }
+  .ds-section.ds-wide[data-picture="start"] > :is(h2, p) { grid-column: 2 }
+  .ds-section.ds-wide[data-picture="start"] > figure { grid-column: 1 }
+}

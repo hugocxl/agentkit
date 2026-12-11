@@ -10,6 +10,13 @@
         <p>AgentKit puts a full AI conversation inside your macOS app, powered by the Claude Code, Codex or other agent CLI already installed on the Mac.</p>
         <p class="ds-actions"><a class="ds-button" href="docs.html">{{icon book-open}}Read the docs</a><a class="ds-more" href="changelog.html">Version {{version}}{{icon arrow-right}}</a></p>
       </section>
+      <figure class="ds-wide">
+        {{picture hero 2000x1333 widths="800 1000 1400 2000" sizes="(min-width: 40rem) min(100vw, 62rem), 150vw" alt="A Mac app with a document on the left and an AgentKit conversation in its inspector: a request, a line summing up the agent's edits, and a reply with a heading, Swift code and a table, above the composer" eager}}
+      </figure>
+      <section class="ds-section" id="ai-first">
+        <h2>Built for AI-first apps</h2>
+        <p>Your app describes what it can do, and the agent does it through your own tools. <span class="ds-muted">AgentKit brings the conversation, streaming, model selection, tool results and sessions, and the same tools work with Claude Code and Codex.</span></p>
+      </section>
       <ul class="ds-grid ds-wide" data-columns="3">
         <li>
           <span class="ds-label">Fig 0.1</span>
@@ -30,17 +37,19 @@
           <p>Claude Code, Codex, Gemini CLI and other ACP agents, as installed on the Mac.</p>
         </li>
       </ul>
-      <section class="ds-section" id="ai-first">
-        <h2>Built for AI-first apps</h2>
-        <p>Your app describes what it can do, and the agent does it through your own tools. <span class="ds-muted">AgentKit brings the conversation, streaming, model selection, tool results and sessions, and the same tools work with Claude Code and Codex.</span></p>
-      </section>
-      <section class="ds-section" id="conversation">
+      <section class="ds-section ds-wide" id="conversation">
         <h2>Everything a conversation needs</h2>
         <p>Streaming replies with Markdown, code, tables, math and diagrams. A composer with attachments, model and reasoning choices, approvals, questions and a prompt queue. <span class="ds-muted">Replies stream in as they are written, and long conversations load their earlier messages as people scroll back. Conversations and drafts are saved, so people pick up where they left off after a relaunch.</span></p>
+        <figure>
+          {{picture reply 1680x1344 widths="840 1680" sizes="(min-width: 40rem) min(50vw, 31rem), 100vw" alt="A reply in close-up: a heading, a sentence with bold text, a Swift code block with its copy button, and a table"}}
+        </figure>
       </section>
-      <section class="ds-section" id="in-charge">
+      <section class="ds-section ds-wide" id="in-charge" data-picture="start">
         <h2>Your app stays in charge</h2>
         <p>When your app hands the agent its own tools, the provider's built-in tools are switched off or kept read-only. <span class="ds-muted">Your app checks every request and makes each change through its own editing and undo. When it quits, AgentKit saves the conversation and stops the agent.</span></p>
+        <figure>
+          {{picture approval 1680x1344 widths="840 1680" sizes="(min-width: 40rem) min(50vw, 31rem), 100vw" alt="An approval card in close-up: the agent asks to run a command, with Allow once, Deny and Always allow"}}
+        </figure>
       </section>
       <section class="ds-section" id="local">
         <h2>Runs on what is already there</h2>

@@ -11,6 +11,7 @@ scripts/bundle-example.sh         # build build/AgentKit Example.app (isolated i
 scripts/stop.sh                   # quit this checkout's example app
 swift test --filter AgentReplayTests   # replay recorded provider sessions against scripted processes
 cd website && npm ci && npm run build:site && npm run check:site
+website/scripts/pictures.sh <hugocxl.com checkout> [library]   # re-render the home page's pictures
 ```
 
 A change is finished only when `scripts/validate.sh` passes. If a task opened the example app, run `scripts/stop.sh` before finishing.

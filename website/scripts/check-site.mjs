@@ -138,6 +138,24 @@ assert.ok(hero.querySelector("h1 > .ds-accent:last-child"), "hero accent phrase 
 assert.ok(hero.querySelector('.ds-actions > a.ds-more > svg.ds-icon[data-icon="arrow-right"]:last-child'), "hero secondary button");
 assert.match(hero.querySelector(".ds-more").textContent, new RegExp(`Version ${version.replaceAll(".", "\\.")}`));
 assert.equal(home.querySelectorAll(".ds-accent").length, 1);
+// Pictures are scarce: the screen under the hero, then a close-up only beside the words of the
+// section it illustrates. Each has a file per theme, shown by data-theme-only, and only the
+// hero's light one loads with the page.
+const pictures = [...home.querySelectorAll(".ds-media:has(img)")];
+assert.ok(pictures.length <= 3, "pictures are scarce");
+assert.ok(pictures[0]?.matches(".ds-hero + figure.ds-wide > .ds-media"), "the screen follows the hero");
+for (const media of pictures) {
+  assert.ok(media.matches("figure.ds-wide > .ds-media, .ds-section.ds-wide:has(> h2 + p) > figure:last-child > .ds-media"), "picture under the hero or beside its words");
+  const [light, dark] = media.children;
+  assert.deepEqual([...media.children].map((img) => img.dataset.themeOnly), ["light", "dark"], "picture per theme");
+  assert.equal(light.alt, dark.alt, "one description per picture");
+  assert.equal(dark.getAttribute("loading"), "lazy", "the dark picture waits");
+  assert.ok(media === pictures[0] ? light.getAttribute("fetchpriority") === "high" : light.getAttribute("loading") === "lazy", "only the hero loads with the page");
+  for (const img of media.children) {
+    assert.ok(img.getAttribute("width") && img.getAttribute("height") && img.getAttribute("sizes"), "picture size");
+    for (const file of img.getAttribute("srcset").split(", ")) assert.ok(assets.includes(file.split(" ")[0]), `picture file ${file}`);
+  }
+}
 const grid = home.querySelector(".ds-grid");
 assert.equal(grid.children.length, Number(grid.dataset.columns), "grid columns");
 assert.equal(home.querySelector(".ds-button").getAttribute("href"), "docs.html");

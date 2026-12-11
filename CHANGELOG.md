@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.23.2 - 2026-12-11
+
+### Changed
+
+- The website shows AgentKit at work in a Mac app, with pictures of the conversation, a reply and an approval.
+
 ## 1.23.1 - 2026-12-10
 
 ### Changed

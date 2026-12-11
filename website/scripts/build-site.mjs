@@ -367,6 +367,17 @@ const replaceAsync = async (text, pattern, replace) => {
   const parts = await Promise.all([...text.matchAll(pattern)].map((match) => replace(...match)));
   return text.replace(pattern, () => parts.shift());
 };
+// {{picture NAME WxH widths="…" sizes="…" alt="…" [eager]}}: the picture's light and dark files
+// from assets/pictures/ (scripts/pictures.sh), each shown in its own theme by data-theme-only.
+// Only the light one may load with the page; the hidden one waits its turn.
+const picture = (_, name, width, height, widths, sizes, alt, eager) => {
+  const img = (theme) => {
+    const files = widths.split(" ").map((w) => `assets/pictures/${name}-${theme}-${w}.webp ${w}w`);
+    const loading = eager && theme === "light" ? 'fetchpriority="high"' : 'loading="lazy"';
+    return `<img data-theme-only="${theme}" src="${files.at(-1).split(" ")[0]}" srcset="${files.join(", ")}" sizes="${sizes}" width="${width}" height="${height}" alt="${alt}" ${loading}>`;
+  };
+  return `<div class="ds-media">${img("light")}${img("dark")}</div>`;
+};
 // The nav item for the page itself carries aria-current="page".
 const masthead = (page) =>
   partial("masthead").replace(/(<nav[\s\S]*?<\/nav>)/, (nav) => nav.replace(`href="${page}"`, `href="${page}" aria-current="page"`));
@@ -377,7 +388,8 @@ async function render(page, template, values) {
       return partial("head").replace(/\{\{(\w+)\}\}/g, (__, key) => attributes[key] ?? "");
     })
     .replace("{{masthead}}", masthead(page))
-    .replace("{{footer}}", partial("footer"));
+    .replace("{{footer}}", partial("footer"))
+    .replace(/\{\{picture ([\w-]+) (\d+)x(\d+) widths="([^"]*)" sizes="([^"]*)" alt="([^"]*)"( eager)?\}\}/g, picture);
   html = await replaceAsync(html, /\{\{icon ([\w-]+)\}\}/g, (_, name) => icon(name));
   html = await replaceAsync(html, /\{\{vector ([\w-]+)\}\}/g, (_, name) => vector(name));
   html = html.replace(/\{\{([\w-]+)\}\}/g, (match, key) => (key in values ? values[key] : match));
